@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -109,9 +110,12 @@ fun MomentsTab() {
     }
 
     val authorName = profile.nickname.ifBlank { "我" }
-    val captionMap = remember(moments) {
+    val captionMap = remember(moments, authorName) {
         moments.flatMap { moment ->
-            moment.images.map { att -> att.path to "${moment.authorName.ifBlank { authorName }} / ${att.name.ifBlank { "图片" }}" }
+            val author = moment.authorName.ifBlank { authorName }
+            moment.images.mapIndexed { index, att ->
+                att.path to "${index + 1} / ${moment.images.size} · $author / ${att.name.ifBlank { "图片" }}"
+            }
         }.toMap()
     }
 
@@ -272,7 +276,7 @@ fun MomentsTab() {
                         path = path,
                         modifier = Modifier.fillMaxSize(),
                         contentDescription = "动态图片",
-                        contentScale = ContentScale.Fit,
+                        contentScale = ContentScale.Crop,
                         maxSize = 1600,
                     )
                 }
@@ -443,10 +447,11 @@ private fun MomentCard(
                             }
                         },
                     ) {
+                        val rawRatio = if (att.width > 0 && att.height > 0) att.width.toFloat() / att.height.toFloat() else 4f / 3f
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(190.dp)
+                                .aspectRatio(rawRatio.coerceIn(0.8f, 1.7f))
                                 .mochiLightboxSource(lightbox, key = att.path, cornerRadius = 20.dp)
                                 .clip(ui.feice.mochi.shape.MochiRoundedRectangle(20.dp))
                                 .clickable { lightbox.open(att.path) },
@@ -455,20 +460,24 @@ private fun MomentCard(
                                 path = att.path,
                                 modifier = Modifier.fillMaxSize(),
                                 contentDescription = "动态图片",
-                                maxSize = 768,
+                                contentScale = ContentScale.Crop,
+                                maxSize = 1024,
                             )
                         }
                     }
                 } else {
+                    // 对齐官方 EditableGridPage：默认 104dp 行高、12dp 间距、26dp 连续圆角与分组底色；
+                    // 2–4 张按 2×2 排布，5–9 张按 3×3 九宫格排布，点按由格子 morph 进 MochiLightbox。
+                    val twoColumns = moment.images.size in 2..4
                     MochiEditableGrid(
                         items = moment.images.toImmutableList(),
                         key = { it.id },
                         onMove = { _, _ -> },
                         editing = false,
                         onItemClick = { att -> lightbox.open(att.path) },
-                        minColumnWidth = 88.dp,
-                        rowHeight = 96.dp,
-                        spacing = 6.dp,
+                        minColumnWidth = if (twoColumns) 130.dp else 88.dp,
+                        rowHeight = 104.dp,
+                        spacing = 12.dp,
                     ) { att, _ ->
                         MochiContextMenu(
                             items = persistentListOf(
@@ -509,7 +518,8 @@ private fun MomentCard(
                                     path = att.path,
                                     modifier = Modifier.fillMaxSize(),
                                     contentDescription = "动态图片",
-                                    maxSize = 512,
+                                    contentScale = ContentScale.Crop,
+                                    maxSize = 768,
                                 )
                             }
                         }

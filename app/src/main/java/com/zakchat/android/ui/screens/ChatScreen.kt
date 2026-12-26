@@ -209,6 +209,10 @@ fun ChatScreen(conversationId: String) {
     val imageMap = remember(messages) {
         messages.flatMap { it.attachments }.filter { it.isImage }.associateBy { it.path }
     }
+    val imageIndexMap = remember(messages) {
+        val all = messages.flatMap { it.attachments }.filter { it.isImage }.distinctBy { it.path }
+        all.mapIndexed { index, att -> att.path to (index + 1 to all.size) }.toMap()
+    }
     val peerNote = (contact?.note ?: virtual?.note).orEmpty()
     val peerAvatar = when (conversation.kind) {
         ConversationKind.Group -> null
@@ -610,9 +614,13 @@ fun ChatScreen(conversationId: String) {
             caption = { key ->
                 val path = key as? String
                 val attachment = if (path != null) imageMap[path] else null
+                val position = if (path != null) imageIndexMap[path] else null
                 if (attachment != null) {
                     Text(
-                        text = attachment.name.ifBlank { "图片" },
+                        text = buildString {
+                            if (position != null) append("${position.first} / ${position.second} · ")
+                            append(attachment.name.ifBlank { "图片" })
+                        },
                         color = Color.White,
                         style = MochiTheme.textStyles.footnote,
                     )
@@ -626,7 +634,7 @@ fun ChatScreen(conversationId: String) {
                         path = path,
                         modifier = Modifier.fillMaxSize(),
                         contentDescription = "图片预览",
-                        contentScale = ContentScale.Fit,
+                        contentScale = ContentScale.Crop,
                         maxSize = 1600,
                     )
                 }
@@ -980,49 +988,57 @@ private fun MessageBubbleBlock(
                     }
 
                     MessageKind.Image -> {
+                        // 对齐官方 MessageBubbleDemo / CarouselPage：气泡 contentPadding=0，1 张走 4:3 单图，
+                        // 多张走 MochiCarousel 默认参数（相邻卡片 peek、28dp 连续圆角、底部 MochiPageControl），每页均可 morph 进 Lightbox。
                         MochiMessageBubble(
                             outgoing = message.outgoing,
                             position = position,
-                            contentPadding = PaddingValues(4.dp),
+                            contentPadding = PaddingValues(0.dp),
                         ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                replyQuote?.invoke()
+                            Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                                if (replyQuote != null) {
+                                    Box(Modifier.padding(start = 10.dp, end = 10.dp, top = 8.dp)) {
+                                        replyQuote.invoke()
+                                    }
+                                }
                                 val images = message.attachments.filter { it.isImage }
                                 if (images.size == 1) {
                                     val att = images.first()
                                     Box(
                                         modifier = Modifier
-                                            .size(width = 210.dp, height = 160.dp)
-                                            .mochiLightboxSource(lightbox, key = att.path, cornerRadius = 14.dp)
-                                            .clip(MochiRoundedRectangle(14.dp))
+                                            .size(width = 220.dp, height = 160.dp)
+                                            .mochiLightboxSource(lightbox, key = att.path, cornerRadius = 16.dp)
+                                            .clip(MochiRoundedRectangle(16.dp))
                                             .clickable { lightbox.open(att.path) },
                                     ) {
                                         MediaImage(
                                             path = att.path,
                                             modifier = Modifier.fillMaxSize(),
                                             contentDescription = "图片",
-                                            maxSize = 512,
+                                            contentScale = ContentScale.Crop,
+                                            maxSize = 768,
                                         )
                                     }
                                 } else {
                                     MochiCarousel(
                                         pageCount = images.size,
-                                        height = 204.dp,
-                                        modifier = Modifier.width(236.dp),
-                                        showPageControl = images.size > 1,
+                                        height = 220.dp,
+                                        modifier = Modifier.width(276.dp),
+                                        showPageControl = true,
                                     ) { page ->
                                         val att = images[page]
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxSize()
-                                                .mochiLightboxSource(lightbox, key = att.path, cornerRadius = 24.dp)
+                                                .mochiLightboxSource(lightbox, key = att.path, cornerRadius = 28.dp)
                                                 .clickable { lightbox.open(att.path) },
                                         ) {
                                             MediaImage(
                                                 path = att.path,
                                                 modifier = Modifier.fillMaxSize(),
                                                 contentDescription = "图片 ${page + 1}",
-                                                maxSize = 512,
+                                                contentScale = ContentScale.Crop,
+                                                maxSize = 768,
                                             )
                                         }
                                     }
@@ -1032,7 +1048,7 @@ private fun MessageBubbleBlock(
                                         text = message.text,
                                         style = MochiTheme.textStyles.body,
                                         color = LocalContentColor.current,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                     )
                                 }
                             }

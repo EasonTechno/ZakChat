@@ -36,6 +36,9 @@ import ui.feice.mochi.basic.MochiBarIconButton
 import ui.feice.mochi.basic.MochiButton
 import ui.feice.mochi.basic.MochiButtonStyle
 import ui.feice.mochi.basic.MochiCardStack
+import ui.feice.mochi.basic.MochiDialog
+import ui.feice.mochi.basic.MochiDialogAction
+import ui.feice.mochi.basic.MochiDialogActionRole
 import ui.feice.mochi.basic.MochiListTextFieldRow
 import ui.feice.mochi.basic.MochiSheet
 import ui.feice.mochi.basic.MochiSheetContent
@@ -49,6 +52,7 @@ import ui.feice.mochi.chart.MochiChartPoint
 import ui.feice.mochi.effect.privacy.MochiPrivacyStyle
 import ui.feice.mochi.effect.privacy.mochiPrivacy
 import ui.feice.mochi.icons.MochiLucideIcon
+import ui.feice.mochi.list.MochiListButton
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.list.MochiListStatusChip
@@ -56,6 +60,7 @@ import ui.feice.mochi.navigation.MochiLazyLargeTitleScaffold
 import ui.feice.mochi.shape.MochiRoundedRectangle
 import ui.feice.mochi.theme.MochiTheme
 import ui.feice.mochi.theme.emphasized
+import kotlinx.coroutines.launch
 import java.util.Calendar
 
 private data class MeInfoCard(
@@ -74,6 +79,7 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
     val toast = LocalToast.current
     val clipboard = LocalClipboardManager.current
     val browser = LocalBrowser.current
+    val scope = rememberCoroutineScope()
     val browserSheet = rememberMochiSheetState()
     var browserUrl by rememberSaveable { mutableStateOf("") }
     val profile by graph.auth.profile.collectAsState()
@@ -94,6 +100,7 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
 
     var idHidden by rememberSaveable { mutableStateOf(true) }
     var cardsExpanded by rememberSaveable { mutableStateOf(false) }
+    var confirmLogout by rememberSaveable { mutableStateOf(false) }
 
     val displayName = profile.nickname.ifBlank { "未设置昵称" }
     val cards = remember(mediaSize, settings.apiBaseUrl) {
@@ -161,6 +168,11 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                 )
                 Text(
                     text = profile.bio.ifBlank { "写一句个性签名，让好友认识你" },
+                    style = MochiTheme.textStyles.footnote,
+                    color = MochiTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = profile.email.ifBlank { "本地账号" },
                     style = MochiTheme.textStyles.footnote,
                     color = MochiTheme.colorScheme.onSurfaceVariant,
                 )
@@ -323,6 +335,26 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                 )
             }
         }
+        item(key = "me-account") {
+            MochiListSection(header = "账号", footer = "注册与登录使用主流邮箱；资料完整性（昵称 + 头像）保存在本机并同步服务端。") {
+                MochiListRow(
+                    title = "邮箱",
+                    value = profile.email.ifBlank { "旧版本地账号" },
+                    leading = { MochiLucideIcon("mail") },
+                )
+                MochiListRow(
+                    title = "资料状态",
+                    value = if (profile.profileCompleted) "已完成" else "待完善",
+                    leading = { MochiLucideIcon("badge-check") },
+                )
+                MochiListButton(
+                    text = "退出登录",
+                    destructive = true,
+                    centered = true,
+                    onClick = { confirmLogout = true },
+                )
+            }
+        }
         item(key = "me-developer") {
             MochiListSection(header = "开发者", footer = "组件展示用于逐项验收 mochi 组件与设计系统。") {
                 MochiListRow(
@@ -381,4 +413,18 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
             }
         }
     }
+
+    MochiDialog(
+        visible = confirmLogout,
+        onDismissRequest = { confirmLogout = false },
+        title = "退出登录？",
+        message = "退出后需要重新使用邮箱与密码登录；本机聊天记录与好友不会删除。",
+        actions = persistentListOf(
+            MochiDialogAction("取消", MochiDialogActionRole.Cancel),
+            MochiDialogAction("退出登录", MochiDialogActionRole.Destructive) {
+                confirmLogout = false
+                scope.launch { graph.auth.logout() }
+            },
+        ),
+    )
 }

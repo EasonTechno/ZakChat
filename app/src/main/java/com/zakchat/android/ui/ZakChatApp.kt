@@ -18,6 +18,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.AppGraph
 import com.zakchat.android.data.model.Appearance
+import com.zakchat.android.data.repository.AuthState
 import com.zakchat.android.ui.glue.LocalBrowser
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
@@ -25,6 +26,7 @@ import com.zakchat.android.ui.glue.LocalToast
 import com.zakchat.android.ui.glue.Routes
 import com.zakchat.android.ui.screens.AboutScreen
 import com.zakchat.android.ui.screens.AppearanceScreen
+import com.zakchat.android.ui.screens.AuthScreen
 import com.zakchat.android.ui.screens.ChatScreen
 import com.zakchat.android.ui.screens.ContactProfileScreen
 import com.zakchat.android.ui.screens.FriendRequestsScreen
@@ -36,6 +38,7 @@ import com.zakchat.android.ui.screens.MessagesTab
 import com.zakchat.android.ui.screens.MomentComposeScreen
 import com.zakchat.android.ui.screens.MomentsTab
 import com.zakchat.android.ui.screens.NotificationsScreen
+import com.zakchat.android.ui.screens.OnboardingScreen
 import com.zakchat.android.ui.screens.ProfileEditScreen
 import com.zakchat.android.ui.screens.ServerConfigScreen
 import com.zakchat.android.ui.screens.ShowcaseScreen
@@ -110,9 +113,14 @@ fun ZakChatApp(graph: AppGraph) {
     }
 
     MochiTheme(controller = controller, materials = materials) {
+        val authState by graph.auth.state.collectAsState()
         val nav = rememberMochiNavigator(Routes.MAIN)
         val toast = rememberMochiToastState()
         val browser = rememberMochiBrowserState()
+        val readyKey = (authState as? AuthState.Ready)?.profile?.id
+        LaunchedEffect(readyKey) {
+            if (readyKey != null) nav.popToRootImmediately()
+        }
         CompositionLocalProvider(
             LocalGraph provides graph,
             LocalNav provides nav,
@@ -125,8 +133,12 @@ fun ZakChatApp(graph: AppGraph) {
                         MochiPrivacyScreen(enabled = true) {
                             Box(Modifier.fillMaxSize().background(MochiDefaults.groupedBackground())) {
                                 Box(Modifier.fillMaxSize().mochiSheetBackdrop(browser.sheetState)) {
-                                    MochiNavHost(navigator = nav, modifier = Modifier.fillMaxSize()) { route ->
-                                        ZakChatRoute(route)
+                                    when (authState) {
+                                        is AuthState.LoggedOut -> AuthScreen()
+                                        is AuthState.NeedsProfile -> OnboardingScreen()
+                                        is AuthState.Ready -> MochiNavHost(navigator = nav, modifier = Modifier.fillMaxSize()) { route ->
+                                            ZakChatRoute(route)
+                                        }
                                     }
                                     MochiToastHost(toast)
                                 }

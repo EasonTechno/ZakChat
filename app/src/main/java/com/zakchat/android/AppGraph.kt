@@ -24,8 +24,10 @@ import com.zakchat.android.data.repository.LocalSettingsRepository
 import com.zakchat.android.data.repository.LocalVirtualContactRepository
 import com.zakchat.android.data.repository.MediaRepository
 import com.zakchat.android.data.repository.MomentRepository
+import com.zakchat.android.data.repository.LocalVirtualSocialRepository
 import com.zakchat.android.data.repository.SettingsRepository
 import com.zakchat.android.data.repository.VirtualContactRepository
+import com.zakchat.android.data.repository.VirtualSocialRepository
 import com.zakchat.android.domain.VirtualContactEngine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -118,13 +120,22 @@ class MomentDraftStore {
 class AppGraph(val application: Application) {
     val store = LocalStore(application)
     val settings: SettingsRepository = LocalSettingsRepository(application)
-    val api: ZakChatApi = HttpZakChatApi { settings.settings.value.apiBaseUrl }
+    val api: ZakChatApi = HttpZakChatApi(
+        baseUrlProvider = { settings.settings.value.apiBaseUrl },
+        tokenProvider = { store.kvGet(LocalAuthRepository.KEY_ACCESS_TOKEN) },
+    )
     val auth: AuthRepository = LocalAuthRepository(store, api)
     val chat: ChatRepository = LocalChatRepository(store, api)
     val contacts: ContactRepository = LocalContactRepository(store, api)
     val groups: GroupRepository = LocalGroupRepository(store, api)
     val moments: MomentRepository = LocalMomentRepository(store, api) { auth.profile.value }
     val virtualContacts: VirtualContactRepository = LocalVirtualContactRepository(store, api)
+    val virtualSocial: VirtualSocialRepository = LocalVirtualSocialRepository(
+        store = store,
+        api = api,
+        contactsProvider = { contacts.contacts.value },
+        virtualsProvider = { virtualContacts.virtualContacts.value },
+    )
     val media: MediaRepository = LocalMediaRepository(application)
     // G2：Coil 仅作为非 UI 图片加载基础设施（默认内存缓存 + 磁盘缓存），图片展示仍由 mochi 内容槽承载
     val imageLoader: ImageLoader = ImageLoader.Builder(application).build()

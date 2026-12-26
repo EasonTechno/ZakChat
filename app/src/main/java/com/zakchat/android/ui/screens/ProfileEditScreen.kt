@@ -27,6 +27,7 @@ import kotlinx.coroutines.launch
 import ui.feice.mochi.basic.MochiBarButton
 import ui.feice.mochi.basic.MochiListTextFieldRow
 import ui.feice.mochi.basic.Text
+import ui.feice.mochi.icons.MochiLucideIcon
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.navigation.MochiBackButton
@@ -60,8 +61,10 @@ fun ProfileEditScreen() {
         }
     }
 
+    val canSave = nickname.trim().isNotEmpty() && !avatarPath.isNullOrBlank() && !saving
+
     fun save() {
-        if (saving) return
+        if (!canSave) return
         saving = true
         scope.launch {
             graph.auth.updateProfile { current ->
@@ -81,7 +84,7 @@ fun ProfileEditScreen() {
         title = "编辑资料",
         navigationIcon = { MochiBackButton() },
         actions = {
-            MochiBarButton(text = "保存", enabled = !saving, onClick = { save() })
+            MochiBarButton(text = "保存", enabled = canSave, onClick = { save() })
         },
     ) {
         item(key = "profile-hero") {
@@ -99,7 +102,12 @@ fun ProfileEditScreen() {
             }
         }
         item(key = "profile-fields") {
-            MochiListSection(header = "个人资料", footer = "昵称与签名会显示在朋友圈与评论中，仅保存在本机。") {
+            MochiListSection(header = "个人资料", footer = "昵称与头像为必填项；昵称、签名与头像会显示在聊天、群聊与朋友圈。") {
+                MochiListRow(
+                    title = "邮箱",
+                    value = profile.email.ifBlank { "本地账号" },
+                    leading = { MochiLucideIcon("mail") },
+                )
                 MochiListRow(
                     title = "头像",
                     subtitle = "从系统相册选择",

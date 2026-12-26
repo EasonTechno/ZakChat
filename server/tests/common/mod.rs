@@ -15,6 +15,7 @@ use zakchat_server::realtime::{CompositeTransport, HubTransport, RealtimeTranspo
 use zakchat_server::repos::Repos;
 use zakchat_server::routes::build_router;
 use zakchat_server::runtime::build_execution_runtime_with;
+use zakchat_server::services::mail::{build_email_sender, EmailSender};
 use zakchat_server::services::reply::{ReplyEngine, StubReplyEngine, ToolRegistry};
 use zakchat_server::services::sandbox::SandboxOrchestrator;
 use zakchat_server::services::sandbox_docker::{
@@ -82,6 +83,7 @@ pub async fn build_test_app_with_transport(
         vec![Arc::new(HubTransport::new(ws_hub.clone())), extra];
     let realtime: Arc<dyn RealtimeTransport> = Arc::new(CompositeTransport::new(transports));
     let storage = Arc::new(S3Presigner::from_config(&config.s3).expect("valid s3 config"));
+    let email_sender = build_email_sender(&config);
     let state = Arc::new(AppState::new(
         config,
         repos,
@@ -95,6 +97,7 @@ pub async fn build_test_app_with_transport(
         runtime.vc_queue,
         runtime.contact_lock,
         runtime.sandbox_jwt,
+        email_sender,
     ));
     let router = build_router(state.clone());
     TestApp { state, router }
@@ -108,6 +111,7 @@ pub async fn test_app_with_runtime(config: Config) -> TestApp {
     let ws_hub = Arc::new(WsHub::new());
     let realtime: Arc<dyn RealtimeTransport> = Arc::new(HubTransport::new(ws_hub.clone()));
     let storage = Arc::new(S3Presigner::from_config(&config.s3).expect("valid s3 config"));
+    let email_sender = build_email_sender(&config);
     let state = Arc::new(AppState::new(
         config,
         repos,
@@ -121,6 +125,7 @@ pub async fn test_app_with_runtime(config: Config) -> TestApp {
         runtime.vc_queue,
         runtime.contact_lock,
         runtime.sandbox_jwt,
+        email_sender,
     ));
     let router = build_router(state.clone());
     TestApp { state, router }
@@ -140,6 +145,7 @@ pub async fn test_app_with_fake_docker(config: Config, backend: Arc<FakeDockerBa
     let ws_hub = Arc::new(WsHub::new());
     let realtime: Arc<dyn RealtimeTransport> = Arc::new(HubTransport::new(ws_hub.clone()));
     let storage = Arc::new(S3Presigner::from_config(&config.s3).expect("valid s3 config"));
+    let email_sender = build_email_sender(&config);
     let state = Arc::new(AppState::new(
         config,
         repos,
@@ -153,6 +159,38 @@ pub async fn test_app_with_fake_docker(config: Config, backend: Arc<FakeDockerBa
         runtime.vc_queue,
         runtime.contact_lock,
         runtime.sandbox_jwt,
+        email_sender,
+    ));
+    let router = build_router(state.clone());
+    TestApp { state, router }
+}
+
+/// Test app with a custom email sender (e.g. recording fake or Resend client
+/// pointed at a local mock HTTP server).
+pub async fn build_test_app_with_email(
+    config: Config,
+    engine: Arc<dyn ReplyEngine>,
+    email_sender: Arc<dyn EmailSender>,
+) -> TestApp {
+    let repos = Repos::memory();
+    let runtime = build_execution_runtime_with(&config, &repos, None).expect("test runtime");
+    let ws_hub = Arc::new(WsHub::new());
+    let realtime: Arc<dyn RealtimeTransport> = Arc::new(HubTransport::new(ws_hub.clone()));
+    let storage = Arc::new(S3Presigner::from_config(&config.s3).expect("valid s3 config"));
+    let state = Arc::new(AppState::new(
+        config,
+        repos,
+        None,
+        storage,
+        realtime,
+        ws_hub,
+        engine,
+        Arc::new(ToolRegistry::default()),
+        runtime.sandbox_orchestrator,
+        runtime.vc_queue,
+        runtime.contact_lock,
+        runtime.sandbox_jwt,
+        email_sender,
     ));
     let router = build_router(state.clone());
     TestApp { state, router }
@@ -170,6 +208,7 @@ pub async fn build_test_app_with(
     let ws_hub = Arc::new(WsHub::new());
     let realtime: Arc<dyn RealtimeTransport> = Arc::new(HubTransport::new(ws_hub.clone()));
     let storage = Arc::new(S3Presigner::from_config(&config.s3).expect("valid s3 config"));
+    let email_sender = build_email_sender(&config);
     let vc_queue = queue.unwrap_or(runtime.vc_queue);
     let state = Arc::new(AppState::new(
         config,
@@ -184,6 +223,7 @@ pub async fn build_test_app_with(
         vc_queue,
         runtime.contact_lock,
         runtime.sandbox_jwt,
+        email_sender,
     ));
     let router = build_router(state.clone());
     TestApp { state, router }

@@ -19,6 +19,7 @@ use zakchat_server::realtime::{
 use zakchat_server::repos::Repos;
 use zakchat_server::routes::build_router;
 use zakchat_server::runtime::build_execution_runtime_with;
+use zakchat_server::services::mail::build_email_sender;
 use zakchat_server::services::reply::ToolRegistry;
 use zakchat_server::services::sandbox::SandboxOrchestrator;
 use zakchat_server::services::sandbox_proxy::{
@@ -92,8 +93,10 @@ async fn main() -> Result<()> {
         runner = %config.sandbox_runner,
         role = %role,
         redis = config.redis_url.is_some(),
+        mail_enabled = config.mail_enabled,
         "execution runtime configured"
     );
+    let email_sender = build_email_sender(&config);
     let state = Arc::new(AppState::new(
         config.clone(),
         repos,
@@ -107,6 +110,7 @@ async fn main() -> Result<()> {
         runtime.vc_queue,
         runtime.contact_lock,
         runtime.sandbox_jwt,
+        email_sender,
     ));
     let cancel = CancellationToken::new();
     let worker_handles = if matches!(role.as_str(), "all" | "worker") {

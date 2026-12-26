@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::error::{AppError, AppResult};
 use crate::models::attachment::Attachment;
 use crate::models::conversation::{Conversation, ConversationMember};
+use crate::models::email_code::{EmailCode, EmailCodePurpose};
 use crate::models::friend::{Friendship, FriendshipStatus};
 use crate::models::group::{Group, GroupMember, GroupRole};
 use crate::models::message::Message;
@@ -96,6 +97,7 @@ pub struct PgRepos {
     pub virtual_contacts: PgVirtualContactRepo,
     pub sync: PgSyncRepo,
     pub groups: PgGroupRepo,
+    pub email_codes: PgEmailCodeRepo,
 }
 
 impl PgRepos {
@@ -110,7 +112,8 @@ impl PgRepos {
             moments: PgMomentRepo { pool: pool.clone() },
             virtual_contacts: PgVirtualContactRepo { pool: pool.clone() },
             sync: PgSyncRepo { pool: pool.clone() },
-            groups: PgGroupRepo { pool },
+            groups: PgGroupRepo { pool: pool.clone() },
+            email_codes: PgEmailCodeRepo { pool },
         }
     }
 }
@@ -149,6 +152,10 @@ pub struct PgSyncRepo {
 }
 #[derive(Clone)]
 pub struct PgGroupRepo {
+    pool: PgPool,
+}
+#[derive(Clone)]
+pub struct PgEmailCodeRepo {
     pool: PgPool,
 }
 
@@ -440,6 +447,15 @@ impl UserRepo for PgUserRepo {
         now: DateTime<Utc>,
     ) -> AppResult<u64> {
         let r = sqlx::query("UPDATE sessions SET revoked_at=$3, revoked_reason=$4 WHERE user_id=$1 AND device_id<>$2 AND revoked_at IS NULL").bind(user_id).bind(keep_device_id).bind(now).bind(reason).execute(&self.pool).await?;
+        Ok(r.rows_affected())
+    }
+    async fn revoke_all_sessions(
+        &self,
+        user_id: Uuid,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> AppResult<u64> {
+        let r = sqlx::query("UPDATE sessions SET revoked_at=$2, revoked_reason=$3 WHERE user_id=$1 AND revoked_at IS NULL").bind(user_id).bind(now).bind(reason).execute(&self.pool).await?;
         Ok(r.rows_affected())
     }
 }
@@ -2521,4 +2537,99 @@ impl GroupRepo for PgGroupRepo {
 
 pub fn _pg_repos_from_pool(pool: PgPool) -> Repos {
     Repos::postgres(pool)
+}
+
+const EC_COLS: &str =
+    "id, email, purpose, code_hash, expires_at, attempts, consumed_at, ip, created_at";
+
+#[async_trait]
+impl EmailCodeRepo for PgEmailCodeRepo {
+    async fn create_code(&self, code: EmailCode) -> AppResult<EmailCode> {
+        let sql = format!(
+            "INSERT INTO email_codes ({EC_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING {EC_COLS}"
+        );
+        Ok(sqlx::query_as::<_, EmailCode>(&sql)
+            .bind(code.id)
+            .bind(&code.email)
+            .bind(code.purpose)
+            .bind(&code.code_hash)
+            .bind(code.expires_at)
+            .bind(code.attempts)
+            .bind(code.consumed_at)
+            .bind(&code.ip)
+            .bind(code.created_at)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    async fn find_latest_code(
+        &self,
+        email: &str,
+        purpose: EmailCodePurpose,
+    ) -> AppResult<Option<EmailCode>> {
+        let sql = format!(
+            "SELECT {EC_COLS} FROM email_codes WHERE email=$1 AND purpose=$2 ORDER BY created_at DESC, id DESC LIMIT 1"
+        );
+        Ok(sqlx::query_as::<_, EmailCode>(&sql)
+            .bind(email)
+            .bind(purpose)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    async fn latest_code_for_email(&self, email: &str) -> AppResult<Option<EmailCode>> {
+        let sql = format!(
+            "SELECT {EC_COLS} FROM email_codes WHERE email=$1 ORDER BY created_at DESC, id DESC LIMIT 1"
+        );
+        Ok(sqlx::query_as::<_, EmailCode>(&sql)
+            .bind(email)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    async fn list_codes_since(
+        &self,
+        email: &str,
+        since: DateTime<Utc>,
+    ) -> AppResult<Vec<EmailCode>> {
+        let sql = format!(
+            "SELECT {EC_COLS} FROM email_codes WHERE email=$1 AND created_at >= $2 ORDER BY created_at ASC, id ASC"
+        );
+        Ok(sqlx::query_as::<_, EmailCode>(&sql)
+            .bind(email)
+            .bind(since)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    async fn count_codes_for_ip_since(&self, ip: &str, since: DateTime<Utc>) -> AppResult<i64> {
+        Ok(sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM email_codes WHERE ip=$1 AND created_at >= $2",
+        )
+        .bind(ip)
+        .bind(since)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn increment_code_attempts(&self, id: Uuid) -> AppResult<Option<EmailCode>> {
+        let sql = format!(
+            "UPDATE email_codes SET attempts = attempts + 1 WHERE id=$1 RETURNING {EC_COLS}"
+        );
+        Ok(sqlx::query_as::<_, EmailCode>(&sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    async fn consume_code(&self, id: Uuid, now: DateTime<Utc>) -> AppResult<bool> {
+        let r = sqlx::query(
+            "UPDATE email_codes SET consumed_at=$2 WHERE id=$1 AND consumed_at IS NULL",
+        )
+        .bind(id)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() > 0)
+    }
 }

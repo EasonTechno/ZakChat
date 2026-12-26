@@ -30,6 +30,9 @@ pub struct RegisterRequest {
     /// Optional; legacy username-only registration still requires it.
     #[serde(default)]
     pub display_name: Option<String>,
+    /// 6-digit email verification code; required when `MAIL_ENABLED=true`.
+    #[serde(default)]
+    pub code: Option<String>,
     pub device: DeviceInput,
 }
 
@@ -277,6 +280,27 @@ pub async fn register(state: &AppState, req: RegisterRequest) -> AppResult<Token
         if state.repos.users.find_by_email(email).await?.is_some() {
             return Err(AppError::conflict("email_taken", "邮箱已被注册"));
         }
+    }
+    if state.config.mail_enabled {
+        let Some(email) = email.as_deref() else {
+            return Err(AppError::validation(
+                "email",
+                "开启邮箱验证时仅支持邮箱注册",
+            ));
+        };
+        let code = req
+            .code
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| AppError::bad_request_code("code_required", "邮箱验证码必填"))?;
+        crate::services::email_code::verify_email_code(
+            state,
+            email,
+            crate::models::email_code::EmailCodePurpose::Register,
+            code,
+        )
+        .await?;
     }
 
     let rain_seed = username.clone().or_else(|| {

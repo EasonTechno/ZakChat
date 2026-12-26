@@ -1,5 +1,6 @@
 pub mod attachment;
 pub mod conversation;
+pub mod email_code;
 pub mod friend;
 pub mod group;
 pub mod message;

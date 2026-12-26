@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::error::AppResult;
 use crate::models::attachment::Attachment;
 use crate::models::conversation::{Conversation, ConversationMember};
+use crate::models::email_code::{EmailCode, EmailCodePurpose};
 use crate::models::friend::Friendship;
 use crate::models::group::{Group, GroupMember};
 use crate::models::message::Message;
@@ -149,6 +150,36 @@ pub trait UserRepo: Send + Sync {
         reason: &str,
         now: DateTime<Utc>,
     ) -> AppResult<u64>;
+    /// Revokes all active refresh-token sessions for a user (password reset).
+    async fn revoke_all_sessions(
+        &self,
+        user_id: Uuid,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> AppResult<u64>;
+}
+
+#[async_trait]
+pub trait EmailCodeRepo: Send + Sync {
+    async fn create_code(&self, code: EmailCode) -> AppResult<EmailCode>;
+    /// Latest code for `(email, purpose)` ordered by `(created_at DESC, id DESC)`.
+    async fn find_latest_code(
+        &self,
+        email: &str,
+        purpose: EmailCodePurpose,
+    ) -> AppResult<Option<EmailCode>>;
+    /// Latest code for `email` across all purposes (for 60s cooldown).
+    async fn latest_code_for_email(&self, email: &str) -> AppResult<Option<EmailCode>>;
+    /// Codes for `email` created at/after `since`, ascending by created_at.
+    async fn list_codes_since(
+        &self,
+        email: &str,
+        since: DateTime<Utc>,
+    ) -> AppResult<Vec<EmailCode>>;
+    async fn count_codes_for_ip_since(&self, ip: &str, since: DateTime<Utc>) -> AppResult<i64>;
+    async fn increment_code_attempts(&self, id: Uuid) -> AppResult<Option<EmailCode>>;
+    /// Marks the code consumed; false if already consumed/missing.
+    async fn consume_code(&self, id: Uuid, now: DateTime<Utc>) -> AppResult<bool>;
 }
 
 #[async_trait]

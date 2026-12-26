@@ -77,6 +77,7 @@ CREATE TYPE distillation_status    AS ENUM ('pending', 'running', 'succeeded', '
 CREATE TYPE sandbox_session_status AS ENUM ('starting', 'running', 'stopped', 'failed', 'removed');
 CREATE TYPE sandbox_stop_reason    AS ENUM ('idle', 'manual', 'restart', 'contact_deleted', 'image_upgrade', 'error');
 CREATE TYPE sandbox_log_stream     AS ENUM ('stdout', 'stderr', 'exec', 'pi', 'system');
+CREATE TYPE email_code_purpose    AS ENUM ('register', 'reset_password');
 ```
 
 > ENUM 演进只允许 `ALTER TYPE ... ADD VALUE`（不删除、不复用旧值）；新增值需同步 `openapi.yaml` 与 `spec.md`。
@@ -138,6 +139,11 @@ CREATE INDEX users_owner_idx            ON users (owner_id) WHERE is_virtual = t
 - 资料：`PATCH /api/v1/me` 支持 `display_name`、`bio`、`avatar_attachment_id` 与 `avatar_url`（附件与 URL 互斥，
   URL 仅 http/https ≤ 2048；`null` 清除头像）。`profile_completed = display_name 非空 AND 最终 avatar_url 非空` 为响应派生字段，
   不落库；仅 `register/login/refresh` 的 `user` 与 `/me`（SelfUser）返回 `email`/`profile_completed`，公开用户资料不返回。
+- 邮箱验证码（`email_codes`，migration `20261226000004_email_codes.sql`）：6 位数字由 CSPRNG 生成，仅存 SHA-256；TTL 600s、单次消费、
+  最多 5 次尝试；同邮箱 60s 冷却、每小时 ≤10 次、可选 IP（`X-Forwarded-For`/`X-Real-IP`）每小时 ≤30 次（超限 429 `rate_limited` +
+  `Retry-After`/`details.retry_after`）。`register` 在 `MAIL_ENABLED=true` 时校验并消费 `register` 码；`reset_password`/`forgot`
+  对不存在/虚拟/已注销邮箱写入不可投递的 decoy 行并返回与存在邮箱相同的 202 响应（防枚举，不调用 Resend）；`reset` 成功后
+  `password_hash` 更新并吊销该用户全部 refresh-token `sessions`（`revoked_reason='password_reset'`）。
 
 -- 3.1.3 devices：每台已登录设备；im_user_id 供实时通道路由
 CREATE TABLE devices (
@@ -182,6 +188,25 @@ CREATE INDEX sessions_family_idx      ON sessions (family_id);
 ```
 
 **虚拟账号不可登录的实现不变量**：`users_shape` 约束保证 `is_virtual=true` 时 `username`、`email`、`password_hash` 为 `NULL`；登录查询按 `lower(email)`（含 `@`）、`lower(username)` 或 `rain_id` 命中后先判 `is_virtual` → 直接 403 `virtual_login_forbidden`；`POST /auth/refresh` 校验 session 所属用户 `is_virtual`（理论不可达，双保险）。
+
+-- 3.1.5 email_codes：邮箱验证码与找回密码（Resend 发信；只存 SHA-256，10 分钟有效，单次消费，最多 5 次尝试）
+CREATE TABLE email_codes (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  email       text NOT NULL,                      -- 归一化小写邮箱（无 FK；reset 防枚举也会写入 decoy 行）
+  purpose     email_code_purpose NOT NULL,        -- register | reset_password
+  code_hash   text NOT NULL,                      -- SHA-256(6 位数字验证码)，不存明文
+  expires_at  timestamptz NOT NULL,               -- created_at + 600s
+  attempts    integer NOT NULL DEFAULT 0,         -- 校验失败次数；>=5 后返回 code_too_many_attempts
+  consumed_at timestamptz,                        -- 成功校验后置位（单次消费）
+  ip          text,                               -- 请求来源 IP（X-Forwarded-For / X-Real-IP，可选限流）
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT email_codes_email_lowercase CHECK (email = lower(btrim(email))),
+  CONSTRAINT email_codes_attempts_range CHECK (attempts >= 0),
+  CONSTRAINT email_codes_code_hash_len CHECK (char_length(code_hash) = 64)
+);
+CREATE INDEX email_codes_lookup_idx  ON email_codes (email, purpose, created_at DESC, id DESC);
+CREATE INDEX email_codes_rate_idx    ON email_codes (email, created_at DESC);
+CREATE INDEX email_codes_ip_rate_idx ON email_codes (ip, created_at DESC) WHERE ip IS NOT NULL;
 
 ### 3.2 好友与群组
 
@@ -724,7 +749,7 @@ ALTER TABLE users
 ## 7. 迁移与容量
 
 - 迁移文件命名：`server/migrations/0001_init.sql`（本文件 §2–§3 全量 DDL，按 §3.7 末尾顺序建表）、后续按功能 `NNNN_<slug>.sql`；CI 在空库重放全部迁移并跑 `sqlx prepare` 校验。
-- 现有迁移：`20261226000001_init.sql`（26 表/20 ENUM）、`20261226000002_p2_runtime.sql`（`vc_triggers.available_at` 与索引）、`20261226000003_email_auth.sql`（email/avatar_url 兼容、约束与索引修复）；均已包含在本仓库，空库按版本顺序执行。
+- 现有迁移：`20261226000001_init.sql`（26 表/20 ENUM）、`20261226000002_p2_runtime.sql`（`vc_triggers.available_at` 与索引）、`20261226000003_email_auth.sql`（email/avatar_url 兼容、约束与索引修复）、`20261226000004_email_codes.sql`（`email_code_purpose` ENUM 与 `email_codes` 表/索引）；均已包含在本仓库，空库按版本顺序执行（当前共 27 张业务表 + `_sqlx_migrations`）。
 - 分区评估：`sync_events`、`sandbox_logs`、`vc_run_events` 增长最快；P3 前单表 + 清理任务足够（预估 100 DAU、50 条消息/人/日 → `sync_events` 约 1.5 万行/日，30 天约 45 万行）；超过 5000 万行时按 `created_at` 月度分区。
 - `memories.embedding` 维度：当前 `VECTOR(1536)`；若供应商 embedding 维度不同（1024/3072 等），在 P2 开工前按选定模型调整迁移，并增加 `embedding_model text` 记录维度来源，检索时按当前模型过滤。**待 owner 确认模型后定稿**。
 - `pg_trgm` 仅用于 `users.display_name` 模糊搜索；消息/朋友圈全文检索不在 P0–P3 范围。

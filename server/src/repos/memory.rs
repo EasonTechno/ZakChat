@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::error::{AppError, AppResult};
 use crate::models::attachment::Attachment;
 use crate::models::conversation::{Conversation, ConversationMember, ConversationType};
+use crate::models::email_code::{EmailCode, EmailCodePurpose};
 use crate::models::friend::{Friendship, FriendshipStatus};
 use crate::models::group::{Group, GroupMember, GroupRole};
 use crate::models::message::{Message, MessageContentType, MessageSource};
@@ -52,6 +53,7 @@ struct MemoryData {
     audit_logs: Vec<NewAuditLog>,
     sync_events: Vec<SyncEvent>,
     next_sync_event_id: i64,
+    email_codes: Vec<EmailCode>,
 }
 
 impl MemoryData {
@@ -112,7 +114,8 @@ pub fn memory_repos() -> Repos {
         moments: Arc::new(MemoryMomentRepo(store.clone())),
         virtual_contacts: Arc::new(MemoryVirtualContactRepo(store.clone())),
         sync: Arc::new(MemorySyncRepo(store.clone())),
-        groups: Arc::new(MemoryGroupRepo(store)),
+        groups: Arc::new(MemoryGroupRepo(store.clone())),
+        email_codes: Arc::new(MemoryEmailCodeRepo(store)),
     }
 }
 
@@ -125,6 +128,7 @@ pub struct MemoryMomentRepo(MemoryStore);
 pub struct MemoryVirtualContactRepo(MemoryStore);
 pub struct MemorySyncRepo(MemoryStore);
 pub struct MemoryGroupRepo(MemoryStore);
+pub struct MemoryEmailCodeRepo(MemoryStore);
 
 #[async_trait]
 impl UserRepo for MemoryUserRepo {
@@ -529,6 +533,26 @@ impl UserRepo for MemoryUserRepo {
             for s in db.sessions.iter_mut().filter(|s| {
                 s.user_id == user_id && s.device_id != keep_device_id && s.revoked_at.is_none()
             }) {
+                s.revoked_at = Some(now);
+                s.revoked_reason = Some(reason.to_string());
+                count += 1;
+            }
+            Ok(count)
+        })
+    }
+    async fn revoke_all_sessions(
+        &self,
+        user_id: Uuid,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> AppResult<u64> {
+        self.0.with(|db| {
+            let mut count = 0;
+            for s in db
+                .sessions
+                .iter_mut()
+                .filter(|s| s.user_id == user_id && s.revoked_at.is_none())
+            {
                 s.revoked_at = Some(now);
                 s.revoked_reason = Some(reason.to_string());
                 count += 1;
@@ -2557,6 +2581,92 @@ impl GroupRepo for MemoryGroupRepo {
                 m.updated_at = now;
             }
             Ok(())
+        })
+    }
+}
+
+#[async_trait]
+impl EmailCodeRepo for MemoryEmailCodeRepo {
+    async fn create_code(&self, code: EmailCode) -> AppResult<EmailCode> {
+        self.0.with(|db| {
+            db.email_codes.push(code.clone());
+            Ok(code)
+        })
+    }
+
+    async fn find_latest_code(
+        &self,
+        email: &str,
+        purpose: EmailCodePurpose,
+    ) -> AppResult<Option<EmailCode>> {
+        self.0.with(|db| {
+            Ok(db
+                .email_codes
+                .iter()
+                .filter(|c| c.email == email && c.purpose == purpose)
+                .max_by_key(|c| (c.created_at, c.id))
+                .cloned())
+        })
+    }
+
+    async fn latest_code_for_email(&self, email: &str) -> AppResult<Option<EmailCode>> {
+        self.0.with(|db| {
+            Ok(db
+                .email_codes
+                .iter()
+                .filter(|c| c.email == email)
+                .max_by_key(|c| (c.created_at, c.id))
+                .cloned())
+        })
+    }
+
+    async fn list_codes_since(
+        &self,
+        email: &str,
+        since: DateTime<Utc>,
+    ) -> AppResult<Vec<EmailCode>> {
+        self.0.with(|db| {
+            let mut rows: Vec<EmailCode> = db
+                .email_codes
+                .iter()
+                .filter(|c| c.email == email && c.created_at >= since)
+                .cloned()
+                .collect();
+            rows.sort_by_key(|c| (c.created_at, c.id));
+            Ok(rows)
+        })
+    }
+
+    async fn count_codes_for_ip_since(&self, ip: &str, since: DateTime<Utc>) -> AppResult<i64> {
+        self.0.with(|db| {
+            Ok(db
+                .email_codes
+                .iter()
+                .filter(|c| c.ip.as_deref() == Some(ip) && c.created_at >= since)
+                .count() as i64)
+        })
+    }
+
+    async fn increment_code_attempts(&self, id: Uuid) -> AppResult<Option<EmailCode>> {
+        self.0.with(|db| {
+            let Some(code) = db.email_codes.iter_mut().find(|c| c.id == id) else {
+                return Ok(None);
+            };
+            code.attempts += 1;
+            Ok(Some(code.clone()))
+        })
+    }
+
+    async fn consume_code(&self, id: Uuid, now: DateTime<Utc>) -> AppResult<bool> {
+        self.0.with(|db| {
+            let Some(code) = db.email_codes.iter_mut().find(|c| c.id == id) else {
+                return Ok(false);
+            };
+            if code.consumed_at.is_some() {
+                return Ok(false);
+            }
+            code.consumed_at = Some(now);
+            Ok(true)
         })
     }
 }

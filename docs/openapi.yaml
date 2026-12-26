@@ -12,6 +12,7 @@ info:
     - 虚拟联系人账号不可登录：`POST /auth/login` 命中虚拟账号返回 403 `virtual_login_forbidden`；`/auth/refresh` 同理拒绝。
     - 邮箱注册/登录：`POST /auth/register` 接受 `email`（主流邮箱域名白名单，trim + 小写归一化；非白名单域名返回 400 `email_domain_not_allowed`，重复返回 409 `email_taken`）与 `password`，`display_name` 可选；兼容旧 `username` 注册。`POST /auth/login` 接受 `email`/`identifier`/`username`（邮箱大小写不敏感）或既有 username/rain_id；错误统一 401 `invalid_credentials`。
     - 资料完成度：`profile_completed = display_name 非空且最终 avatar_url 非空`，仅 `register/login/refresh` 的 `user` 与 `/me`（SelfUser）返回 `email` / `profile_completed`；公开用户资料不返回 email。
+    - 邮箱验证码（Resend）：`POST /auth/email-code` 发送 6 位数字验证码（只存 SHA-256、10 分钟有效、单次消费、最多 5 次尝试；同邮箱 60s 冷却、每小时 ≤10 次，可选 IP 每小时 ≤30 次）。`MAIL_ENABLED=true` 时 `POST /auth/register` 必须携带 `code`（`400 code_required/code_invalid/code_expired/code_too_many_attempts`）；`MAIL_ENABLED=false` 时沿用无码注册（测试/本地兼容）。找回密码走 `/auth/password/forgot` + `/auth/password/reset`（成功后吊销全部 refresh tokens）；对不存在邮箱返回相同 202 防枚举但不发信。
     - 列表分页：`cursor`（不透明）+ `limit`；消息历史使用 `before_seq`/`after_seq` + `limit`，结果按 `seq DESC` 返回。
     - 幂等：发送消息以 `(sender_id, client_msg_id)` 幂等；重复提交返回 200（首次 201）。加好友对虚拟联系人自动通过并返回 200。
     - 媒体：先 `POST /media/uploads` 获取预签名 PUT，直传对象存储后调用 `POST /media/uploads/{attachment_id}/complete`；附件在消息/动态 DTO 中带短时签名 `url`。
@@ -59,6 +60,7 @@ paths:
         gmail.com、outlook.com、hotmail.com、live.com、icloud.com、me.com、yahoo.com、sina.com、sohu.com、139.com、189.cn，
         可通过服务端 `AUTH_EMAIL_DOMAINS` 配置）；服务端 trim 并转小写。`display_name` 省略时为空串（`profile_completed=false`）。
         旧客户端仍可仅传 `username` + `display_name`。密码、邮箱/用户名冲突分别返回对应错误。
+        `MAIL_ENABLED=true`（生产）时必须同时提供 `code`（6 位数字邮箱验证码）；`MAIL_ENABLED=false` 时忽略/无需 `code`（测试/本地兼容）。
       security: []
       requestBody:
         required: true
@@ -72,18 +74,132 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/TokenPair'}
         '400':
-          description: 邮箱域名不在主流邮箱白名单（`email_domain_not_allowed`）
+          description: |
+            邮箱域名不在白名单（`email_domain_not_allowed`）或验证码错误（`code_required` / `code_invalid` / `code_expired` / `code_too_many_attempts`）
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorEnvelope'}
-              example:
-                error:
-                  code: email_domain_not_allowed
-                  message: '仅支持主流邮箱域名（qq.com、foxmail.com、163.com、126.com、yeah.net、gmail.com、outlook.com、hotmail.com、live.com、icloud.com、me.com、yahoo.com、sina.com、sohu.com、139.com、189.cn）'
-                  details: {}
-                  request_id: req_email_domain
+              examples:
+                emailDomainNotAllowed:
+                  value:
+                    error:
+                      code: email_domain_not_allowed
+                      message: '仅支持主流邮箱域名（qq.com、foxmail.com、163.com、126.com、yeah.net、gmail.com、outlook.com、hotmail.com、live.com、icloud.com、me.com、yahoo.com、sina.com、sohu.com、139.com、189.cn）'
+                      details: {}
+                      request_id: req_email_domain
+                codeRequired:
+                  value:
+                    error: {code: code_required, message: 邮箱验证码必填, details: {}, request_id: req_code_required}
+                codeInvalid:
+                  value:
+                    error: {code: code_invalid, message: 验证码错误或无效, details: {}, request_id: req_code_invalid}
+                codeExpired:
+                  value:
+                    error: {code: code_expired, message: 验证码已过期，请重新获取, details: {}, request_id: req_code_expired}
+                codeTooManyAttempts:
+                  value:
+                    error: {code: code_too_many_attempts, message: 验证码尝试次数过多，请重新获取, details: {}, request_id: req_code_attempts}
         '409':
           description: 邮箱已注册（`email_taken`）或用户名/rain_id 冲突（`username_taken` / `rain_id_taken`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503':
+          description: 邮件服务不可用/未配置/发送失败（`mail_disabled` / `mail_not_configured` / `mail_send_failed`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+  /api/v1/auth/email-code:
+    post:
+      tags: [Auth]
+      operationId: sendEmailCode
+      summary: 发送邮箱验证码（注册 / 重置密码）
+      description: |
+        生成 6 位数字验证码（密码学随机，仅存 SHA-256，10 分钟有效、单次消费、最多 5 次尝试）并通过 Resend 发送中文 HTML+文本邮件。
+        `register`：校验邮箱格式 + 主流域名白名单 + 尚未注册（已注册 409 `email_taken`）。
+        `reset_password`：不暴露邮箱是否存在——不存在/虚拟/已注销邮箱同样返回 202 与相同响应体但不实际发信。
+        限流：同邮箱 60s 冷却、每小时 ≤10 次；携带 `X-Forwarded-For` / `X-Real-IP` 时每 IP 每小时 ≤30 次；超限 429 `rate_limited`，
+        `Retry-After` 响应头与 `error.details.retry_after`（秒）同时返回。
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SendEmailCodeRequest'}
+      responses:
+        '202':
+          description: 已受理（`sent=true`；reset_password 对任意合法邮箱响应一致）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EmailCodeResponse'}
+        '400':
+          description: 邮箱域名不在白名单（`email_domain_not_allowed`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '409':
+          description: 注册用途下邮箱已注册（`email_taken`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503':
+          description: 邮件服务不可用/未配置/发送失败（`mail_disabled` / `mail_not_configured` / `mail_send_failed`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+  /api/v1/auth/password/forgot:
+    post:
+      tags: [Auth]
+      operationId: forgotPassword
+      summary: 发送找回密码验证码（等价 email-code reset_password）
+      description: |
+        等价 `POST /auth/email-code {purpose: "reset_password"}`：仅邮箱存在且为有效真人账号时实际发送重置密码邮件；
+        不存在/虚拟/已注销邮箱返回相同 202 响应体但不发信（防枚举），并同样计入 60s 冷却/每小时限额。
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ForgotPasswordRequest'}
+      responses:
+        '202':
+          description: 已受理（防枚举，响应与存在邮箱一致）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EmailCodeResponse'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503':
+          description: 邮件服务不可用/未配置/发送失败（`mail_disabled` / `mail_not_configured` / `mail_send_failed`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+  /api/v1/auth/password/reset:
+    post:
+      tags: [Auth]
+      operationId: resetPassword
+      summary: 校验验证码并重置密码（吊销全部 refresh tokens）
+      description: 校验 `reset_password` 验证码（单次消费）后更新 `password_hash` 并吊销该用户全部 refresh-token 会话（旧密码与旧 refresh token 立即失效）；虚拟联系人/已注销账号不可重置。
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResetPasswordRequest'}
+      responses:
+        '204':
+          description: 密码已重置，全部 refresh tokens 已吊销
+        '400':
+          description: 验证码错误/过期/尝试过多（`code_invalid` / `code_expired` / `code_too_many_attempts`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '403':
+          description: 虚拟账号不可重置（`virtual_login_forbidden`）或账号已停用（`account_disabled`）
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorEnvelope'}
@@ -1981,13 +2097,13 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/ErrorEnvelope'}
     RateLimited:
-      description: 频率或配额超限（`rate_limited` / `quota_exceeded`）
+      description: 频率或配额超限（`rate_limited` / `quota_exceeded`）；限流场景带 `Retry-After` 头与 `details.retry_after`
+      headers:
+        Retry-After:
+          schema: {type: integer}
       content:
         application/json:
           schema: {$ref: '#/components/schemas/ErrorEnvelope'}
-          headers:
-            Retry-After:
-              schema: {type: integer}
     SandboxUnavailable:
       description: 沙箱不可用（`sandbox_unavailable`）
       content:
@@ -2047,6 +2163,13 @@ components:
         - username_taken
         - email_taken
         - email_domain_not_allowed
+        - code_required
+        - code_invalid
+        - code_expired
+        - code_too_many_attempts
+        - mail_disabled
+        - mail_not_configured
+        - mail_send_failed
         - rain_id_taken
         - already_friends
         - friend_request_exists
@@ -2151,7 +2274,36 @@ components:
         username: {type: string, pattern: '^[a-z0-9_]{3,32}$', deprecated: true, description: 兼容旧客户端（可选）}
         password: {type: string, minLength: 8, maxLength: 72}
         display_name: {type: string, minLength: 1, maxLength: 32, description: 可选；省略或空白（仅 email 注册）时为空串且 profile_completed=false；仅 username 旧路径必填}
+        code:
+          type: string
+          pattern: '^[0-9]{6}$'
+          description: 6 位邮箱验证码；`MAIL_ENABLED=true` 时必填（`code_required`），`MAIL_ENABLED=false` 时忽略
         device: {$ref: '#/components/schemas/DeviceInput'}
+    SendEmailCodeRequest:
+      type: object
+      required: [email, purpose]
+      properties:
+        email: {type: string, format: email, maxLength: 254, description: trim + 小写归一化}
+        purpose: {type: string, enum: [register, reset_password]}
+    EmailCodeResponse:
+      type: object
+      required: [sent, expires_in, resend_after]
+      properties:
+        sent: {type: boolean, description: 请求已受理（reset_password/forgot 对不存在邮箱也返回 true 以保持响应一致、防枚举；实际不发信）}
+        expires_in: {type: integer, const: 600, description: 验证码 10 分钟有效}
+        resend_after: {type: integer, const: 60, description: 同邮箱重发冷却秒数}
+    ForgotPasswordRequest:
+      type: object
+      required: [email]
+      properties:
+        email: {type: string, format: email, maxLength: 254}
+    ResetPasswordRequest:
+      type: object
+      required: [email, code, new_password]
+      properties:
+        email: {type: string, format: email, maxLength: 254}
+        code: {type: string, pattern: '^[0-9]{6}$'}
+        new_password: {type: string, minLength: 8, maxLength: 72}
     LoginRequest:
       type: object
       description: '`identifier` / `email` / `username` 任一提供；邮箱大小写不敏感，兼容既有 username 与 rain_id。'

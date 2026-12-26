@@ -31,6 +31,8 @@ import com.zakchat.android.ui.screens.ChatScreen
 import com.zakchat.android.ui.screens.ContactProfileScreen
 import com.zakchat.android.ui.screens.FriendRequestsScreen
 import com.zakchat.android.ui.screens.GroupCreateScreen
+import com.zakchat.android.ui.screens.GroupMembersScreen
+import com.zakchat.android.ui.screens.GroupSettingsScreen
 import com.zakchat.android.ui.screens.HomeTab
 import com.zakchat.android.ui.screens.ImageEditorScreen
 import com.zakchat.android.ui.screens.MeTab
@@ -183,6 +185,10 @@ private fun ZakChatRoute(route: String) {
         route.startsWith("virtual/") -> VirtualContactProfileScreen(virtualId = route.removePrefix("virtual/"))
         route == Routes.CONTACT_REQUESTS -> FriendRequestsScreen()
         route == Routes.GROUP_NEW -> GroupCreateScreen()
+        route.startsWith("group/") && route.endsWith("/settings") ->
+            GroupSettingsScreen(groupId = route.removePrefix("group/").removeSuffix("/settings"))
+        route.startsWith("group/") && route.endsWith("/members") ->
+            GroupMembersScreen(groupId = route.removePrefix("group/").removeSuffix("/members"))
         route.startsWith("contact/") -> ContactProfileScreen(contactId = route.removePrefix("contact/"))
         route == Routes.MOMENT_COMPOSE -> MomentComposeScreen()
         route == Routes.PROFILE_EDIT -> ProfileEditScreen()

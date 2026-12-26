@@ -128,7 +128,8 @@ fun HomeTab(
     val contacts by graph.contacts.contacts.collectAsState()
     val requests by graph.contacts.requests.collectAsState()
     val virtuals by graph.virtualContacts.virtualContacts.collectAsState()
-    val groups by graph.groups.groups.collectAsState()
+    val allGroups by graph.groups.groups.collectAsState()
+    val groups = remember(allGroups) { allGroups.filter { it.ownerId == com.zakchat.android.data.model.ME_ID || com.zakchat.android.data.model.ME_ID in it.memberIds } }
     val moments by graph.moments.moments.collectAsState()
     val settings by graph.settings.settings.collectAsState()
 

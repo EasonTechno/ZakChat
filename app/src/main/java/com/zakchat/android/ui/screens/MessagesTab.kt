@@ -90,9 +90,12 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
         if (keyword.isEmpty()) people
         else people.filter { it.name.contains(keyword, true) || it.subtitle.contains(keyword, true) }
     }
-    val filteredGroups = remember(groups, keyword) {
-        if (keyword.isEmpty()) groups
-        else groups.filter { it.name.contains(keyword, true) || it.announcement.contains(keyword, true) }
+    val visibleGroups = remember(groups) {
+        groups.filter { it.ownerId == com.zakchat.android.data.model.ME_ID || com.zakchat.android.data.model.ME_ID in it.memberIds }
+    }
+    val filteredGroups = remember(visibleGroups, keyword) {
+        if (keyword.isEmpty()) visibleGroups
+        else visibleGroups.filter { it.name.contains(keyword, true) || it.announcement.contains(keyword, true) }
     }
     val allLetters = remember(people) { people.map { indexLetter(it.name) }.distinct().sorted() }
     val groupedPeople = remember(filteredPeople) {
@@ -107,9 +110,9 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
     } else {
         buildString {
             if (peopleCount > 0) append("$peopleCount 位好友")
-            if (groups.isNotEmpty()) {
+            if (visibleGroups.isNotEmpty()) {
                 if (isNotEmpty()) append(" / ")
-                append("${groups.size} 个群聊")
+                append("${visibleGroups.size} 个群聊")
             }
         }.ifBlank { null }
     }

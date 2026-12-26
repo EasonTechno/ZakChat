@@ -20,8 +20,12 @@ import coil.request.SuccessResult
 import coil.size.Scale
 import com.zakchat.android.AppGraph
 import com.zakchat.android.data.model.Attachment
+import com.zakchat.android.data.model.Contact
+import com.zakchat.android.data.model.Group
+import com.zakchat.android.data.model.ME_ID
 import com.zakchat.android.data.model.Message
 import com.zakchat.android.data.model.MessageKind
+import com.zakchat.android.data.model.VirtualContact
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -61,6 +65,8 @@ object Routes {
 
     fun chat(id: String) = "chat/$id"
     fun contact(id: String) = "contact/$id"
+    fun groupSettings(id: String) = "group/$id/settings"
+    fun groupMembers(id: String) = "group/$id/members"
     fun virtualProfile(id: String) = "virtual/$id"
     fun virtualUnlock(id: String) = "virtual/$id/unlock"
     fun virtualPanel(id: String) = "virtual/$id/panel"
@@ -175,6 +181,58 @@ fun GroupAvatarFor(
             max = max,
         )
     }
+}
+
+enum class GroupMemberRole(val label: String) {
+    Owner("群主"),
+    Admin("管理员"),
+    Member("成员"),
+}
+
+data class GroupMemberInfo(
+    val id: String,
+    val name: String,
+    val avatarPath: String?,
+    val role: GroupMemberRole,
+    val isVirtual: Boolean,
+    val isMe: Boolean,
+)
+
+/** 解析群成员（含群主与我）并按角色排序：群主 → 管理员 → 成员 → 昵称。 */
+fun groupMembersOf(
+    group: Group,
+    contacts: List<Contact>,
+    virtuals: List<VirtualContact>,
+    meName: String,
+    meAvatar: String?,
+): List<GroupMemberInfo> {
+    val ids = (group.memberIds + group.ownerId).distinct()
+    return ids.map { id ->
+        val role = when {
+            id == group.ownerId -> GroupMemberRole.Owner
+            id in group.adminIds -> GroupMemberRole.Admin
+            else -> GroupMemberRole.Member
+        }
+        when {
+            id == ME_ID -> GroupMemberInfo(
+                id = id,
+                name = meName.ifBlank { "我" },
+                avatarPath = meAvatar,
+                role = role,
+                isVirtual = false,
+                isMe = true,
+            )
+            else -> {
+                val virtual = virtuals.firstOrNull { it.id == id }
+                val contact = contacts.firstOrNull { it.id == id }
+                when {
+                    virtual != null -> GroupMemberInfo(id, virtual.name, virtual.avatarPath, role, isVirtual = true, isMe = false)
+                    contact != null -> GroupMemberInfo(id, contact.name, contact.avatarPath, role, isVirtual = false, isMe = false)
+                    else -> GroupMemberInfo(id, "已注销成员", null, role, isVirtual = true, isMe = false)
+                }
+            }
+        }
+    }.sortedWith(compareBy({ it.role.ordinal }, { it.name.lowercase() }))
 }
 
 fun initialsOf(name: String): String {

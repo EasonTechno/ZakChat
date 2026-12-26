@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -42,6 +43,9 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.AppGraph
@@ -58,6 +62,8 @@ import com.zakchat.android.ui.glue.LocalBrowser
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
 import com.zakchat.android.ui.glue.GroupAvatarFor
+import com.zakchat.android.ui.glue.GroupMemberInfo
+import com.zakchat.android.ui.glue.GroupMemberRole
 import com.zakchat.android.ui.glue.LocalToast
 import com.zakchat.android.ui.glue.MediaImage
 import com.zakchat.android.ui.glue.MochiAvatarFor
@@ -67,6 +73,7 @@ import com.zakchat.android.ui.glue.formatBytes
 import com.zakchat.android.ui.glue.formatDuration
 import com.zakchat.android.ui.glue.formatFullTime
 import com.zakchat.android.ui.glue.formatGroupStamp
+import com.zakchat.android.ui.glue.groupMembersOf
 import com.zakchat.android.ui.glue.hostOf
 import com.zakchat.android.ui.glue.messagePreviewText
 import com.zakchat.android.ui.glue.senderNameOf
@@ -98,6 +105,7 @@ import ui.feice.mochi.basic.MochiMessageBubbleDefaults
 import ui.feice.mochi.basic.MochiMessagePosition
 import ui.feice.mochi.basic.MochiMessageRow
 import ui.feice.mochi.basic.MochiRemovableChip
+import ui.feice.mochi.basic.MochiSearchBar
 import ui.feice.mochi.basic.MochiShareAction
 import ui.feice.mochi.basic.MochiShareContact
 import ui.feice.mochi.basic.MochiSharePreview
@@ -137,20 +145,27 @@ import ui.feice.mochi.theme.MochiDefaults
 import ui.feice.mochi.theme.MochiTheme
 import ui.feice.mochi.theme.emphasized
 
-private data class ChatMember(
-    val id: String,
-    val name: String,
-    val avatarPath: String?,
-    val subtitle: String,
-)
-
-private fun resolveMembers(group: Group?, contacts: List<Contact>, virtuals: List<VirtualContact>): List<ChatMember> {
-    if (group == null) return emptyList()
-    return group.memberIds.mapNotNull { id ->
-        virtuals.firstOrNull { it.id == id }?.let {
-            ChatMember(it.id, it.name, it.avatarPath, it.note.ifBlank { it.bio }.ifBlank { "好友" })
-        } ?: contacts.firstOrNull { it.id == id }?.let {
-            ChatMember(it.id, it.name, it.avatarPath, it.note.ifBlank { it.bio }.ifBlank { "好友" })
+private fun highlightMentions(text: String, mentions: List<String>, color: Color): AnnotatedString {
+    val names = (mentions + Regex("@([\\p{L}\\p{N}_]+)").findAll(text).map { it.groupValues[1] })
+        .filter { it.isNotBlank() }
+        .distinct()
+    if (names.isEmpty()) return AnnotatedString(text)
+    val ranges = mutableListOf<Pair<Int, Int>>()
+    names.forEach { name ->
+        val token = "@$name"
+        var from = 0
+        while (true) {
+            val at = text.indexOf(token, from)
+            if (at < 0) break
+            ranges += at to (at + token.length)
+            from = at + token.length
+        }
+    }
+    if (ranges.isEmpty()) return AnnotatedString(text)
+    return buildAnnotatedString {
+        append(text)
+        ranges.forEach { (startIdx, endIdx) ->
+            addStyle(SpanStyle(color = color, fontWeight = FontWeight.SemiBold), startIdx, endIdx)
         }
     }
 }
@@ -210,7 +225,11 @@ fun ChatScreen(conversationId: String) {
     }
 
     val title = conversationLabel(conversation).first
-    val members = remember(group, contacts, virtuals) { resolveMembers(group, contacts, virtuals) }
+    val members: List<GroupMemberInfo> = remember(group, contacts, virtuals, profile) {
+        group?.let { groupMembersOf(it, contacts, virtuals, profile.nickname, profile.avatarPath) }.orEmpty()
+    }
+    val memberById = remember(members) { members.associateBy { it.id } }
+    val groupDissolved = group?.dissolved == true
     val messages = remember(allMessages, conversationId) { allMessages.filter { it.conversationId == conversationId } }
     val attachments = draftMap[conversationId].orEmpty()
     val imageMap = remember(messages) {
@@ -227,18 +246,11 @@ fun ChatScreen(conversationId: String) {
         ConversationKind.Direct -> contact?.avatarPath ?: conversation.avatarPath
     }
     val subtitle = when (conversation.kind) {
-        ConversationKind.Group -> "${(group?.let { (it.memberIds + it.ownerId).distinct().size } ?: (members.size + 1))} 人 · 群聊"
+        ConversationKind.Group -> if (groupDissolved) "${members.size} 人 · 已解散" else "${members.size} 人 · 群聊"
         ConversationKind.Direct, ConversationKind.Virtual -> peerNote.ifBlank { "好友" }
     }
-    val groupMemberNames = remember(group, contacts, virtuals, profile) {
-        group?.let { g ->
-            (g.memberIds + g.ownerId).distinct().mapNotNull { id ->
-                when {
-                    id == ME_ID -> profile.nickname.ifBlank { "我" }
-                    else -> virtuals.firstOrNull { it.id == id }?.name ?: contacts.firstOrNull { it.id == id }?.name
-                }
-            }.ifEmpty { listOf(g.name) }
-        } ?: emptyList()
+    val groupMemberNames = remember(members, group) {
+        members.map { it.name }.ifEmpty { listOfNotNull(group?.name) }
     }
 
     var draft by rememberSaveable(conversationId) { mutableStateOf(conversation.draft) }
@@ -252,35 +264,42 @@ fun ChatScreen(conversationId: String) {
     val listState = rememberLazyListState()
     val backdrop = rememberMochiBackdrop()
     val lightbox = rememberMochiLightboxState()
-    val membersSheet = rememberMochiSheetState()
+    val mentionSheet = rememberMochiSheetState()
     val shareSheet = rememberMochiSheetState()
     val shareOptionsSheet = rememberMochiSheetState()
     val context = LocalContext.current
     val browser = LocalBrowser.current
     val favoriteIds by graph.favorites.ids.collectAsState()
     var forwardMessage by remember { mutableStateOf<Message?>(null) }
-    var announcementDraft by remember(conversationId, group?.announcement) { mutableStateOf(group?.announcement.orEmpty()) }
     val replyTo = replyToId?.let { id -> messages.firstOrNull { it.id == id } }
     val openPeerProfile: () -> Unit = {
         when (conversation.kind) {
             ConversationKind.Virtual -> virtual?.let { nav.push(Routes.virtualProfile(it.id)) }
             ConversationKind.Direct -> contact?.let { nav.push(Routes.contact(it.id)) }
-            ConversationKind.Group -> membersSheet.show()
+            ConversationKind.Group -> group?.let { nav.push(Routes.groupSettings(it.id)) }
         }
     }
 
     val mentionMatch = remember(draft) { Regex("@([\\p{L}\\p{N}_]*)$").find(draft) }
     val mentionQuery = mentionMatch?.groupValues?.getOrNull(1).orEmpty()
     val mentionActive = group != null && mentionMatch != null
+    val mentionCandidates = remember(members) {
+        members.filter { !it.isMe && it.name != "已注销成员" }
+    }
     val mentionSuggestions = if (mentionActive) {
-        members.filter { it.name.contains(mentionQuery, ignoreCase = true) && it.name !in mentionNames }
+        mentionCandidates.filter { it.name.contains(mentionQuery, ignoreCase = true) && it.name !in mentionNames }
     } else {
         emptyList()
     }
 
     fun applyMention(name: String) {
-        val match = Regex("@([\\p{L}\\p{N}_]*)$").find(draft) ?: return
-        draft = draft.substring(0, match.range.first) + "@$name "
+        val match = Regex("@([\\p{L}\\p{N}_]*)$").find(draft)
+        draft = if (match != null) {
+            draft.substring(0, match.range.first) + "@$name "
+        } else {
+            val prefix = if (draft.isNotEmpty() && !draft.endsWith(" ") && !draft.endsWith("\n")) "$draft " else draft
+            "$prefix@$name "
+        }
         if (name !in mentionNames) mentionNames.add(name)
     }
 
@@ -317,6 +336,7 @@ fun ChatScreen(conversationId: String) {
     }
 
     fun sendDraft() {
+        if (groupDissolved) return
         val text = draft.trim()
         val pending = attachments
         if (text.isEmpty() && pending.isEmpty()) return
@@ -368,10 +388,15 @@ fun ChatScreen(conversationId: String) {
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .onSizeChanged { composerHeightPx = it.height },
-                    placeholder = if (group != null) "发消息，输入 @ 提及成员" else "发消息…",
-                    canSend = draft.isNotBlank() || attachments.isNotEmpty(),
-                    trayExpanded = trayExpanded,
-                    onTrayExpandedChange = { trayExpanded = it },
+                    enabled = !groupDissolved,
+                    placeholder = when {
+                        groupDissolved -> "群聊已解散"
+                        group != null -> "发消息，输入 @ 提及成员"
+                        else -> "发消息…"
+                    },
+                    canSend = !groupDissolved && (draft.isNotBlank() || attachments.isNotEmpty()),
+                    trayExpanded = trayExpanded && !groupDissolved,
+                    onTrayExpandedChange = if (groupDissolved) null else { { trayExpanded = it } },
                     replyBanner = replyTo?.let { reply ->
                         {
                             MochiComposerReplyBanner(
@@ -381,7 +406,9 @@ fun ChatScreen(conversationId: String) {
                             )
                         }
                     },
-                    attachmentsRow = if (attachments.isNotEmpty() || (mentionActive && mentionSuggestions.isNotEmpty())) {
+                    attachmentsRow = if (
+                        attachments.isNotEmpty() || mentionNames.isNotEmpty() || (mentionActive && mentionSuggestions.isNotEmpty())
+                    ) {
                         {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 if (mentionActive && mentionSuggestions.isNotEmpty()) {
@@ -395,8 +422,14 @@ fun ChatScreen(conversationId: String) {
                                         }
                                     }
                                 }
-                                if (attachments.isNotEmpty()) {
+                                if (mentionNames.isNotEmpty() || attachments.isNotEmpty()) {
                                     MochiChipGroup(contentPadding = PaddingValues(0.dp)) {
+                                        mentionNames.toList().forEach { name ->
+                                            MochiRemovableChip(
+                                                label = "@$name",
+                                                onRemove = { mentionNames.remove(name) },
+                                            )
+                                        }
                                         attachments.forEach { att ->
                                             MochiRemovableChip(
                                                 label = attachmentLabel(att),
@@ -410,12 +443,9 @@ fun ChatScreen(conversationId: String) {
                     } else {
                         null
                     },
-                    secondaryAction = if (group != null) {
+                    secondaryAction = if (group != null && !groupDissolved) {
                         {
-                            MochiComposerIconButton(onClick = {
-                                if (draft.isNotEmpty() && !draft.endsWith(" ") && !draft.endsWith("\n")) draft += " "
-                                draft += "@"
-                            }) {
+                            MochiComposerIconButton(onClick = { mentionSheet.show() }) {
                                 MochiLucideIcon("at-sign", contentDescription = "提及成员")
                             }
                         }
@@ -494,8 +524,8 @@ fun ChatScreen(conversationId: String) {
                     },
                     actions = {
                         if (conversation.kind == ConversationKind.Group) {
-                            MochiBarIconButton(onClick = { membersSheet.show() }) {
-                                MochiLucideIcon("users-round", contentDescription = "群成员与群公告")
+                            MochiBarIconButton(onClick = { nav.push(Routes.groupSettings(conversation.groupId ?: group?.id ?: "")) }) {
+                                MochiLucideIcon("settings-2", contentDescription = "群设置")
                             }
                         } else {
                             MochiBarIconButton(onClick = openPeerProfile) {
@@ -505,25 +535,37 @@ fun ChatScreen(conversationId: String) {
                     },
                     backdrop = backdrop,
                 )
-                if (group != null && group.announcement.isNotBlank()) {
+                if (group != null && (group.announcement.isNotBlank() || group.dissolved)) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 4.dp)
                             .clip(MochiRoundedRectangle(14.dp))
-                            .background(MochiTheme.colorScheme.secondaryContainer)
-                            .clickable { membersSheet.show() }
+                            .background(
+                                if (group.dissolved) MochiTheme.colorScheme.errorContainer else MochiTheme.colorScheme.secondaryContainer,
+                            )
+                            .clickable { nav.push(Routes.groupSettings(group.id)) }
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        MochiLucideIcon("megaphone", size = 18.dp, tint = MochiTheme.colorScheme.onSecondaryContainer)
-                        MochiMarqueeText(
-                            text = "群公告 / ${group.announcement.replace('\n', ' ')}",
-                            modifier = Modifier.weight(1f),
-                            color = MochiTheme.colorScheme.onSecondaryContainer,
-                            style = MochiTheme.textStyles.footnote,
-                        )
+                        val bannerColor = if (group.dissolved) MochiTheme.colorScheme.onErrorContainer else MochiTheme.colorScheme.onSecondaryContainer
+                        MochiLucideIcon(if (group.dissolved) "circle-alert" else "megaphone", size = 18.dp, tint = bannerColor)
+                        if (group.dissolved) {
+                            Text(
+                                text = "群聊已解散 · 历史记录只读",
+                                style = MochiTheme.textStyles.footnote.emphasized(),
+                                color = bannerColor,
+                                modifier = Modifier.weight(1f),
+                            )
+                        } else {
+                            MochiMarqueeText(
+                                text = "群公告 / ${group.announcement.replace('\n', ' ')}",
+                                modifier = Modifier.weight(1f),
+                                color = bannerColor,
+                                style = MochiTheme.textStyles.footnote,
+                            )
+                        }
                     }
                 }
                 if (messages.isEmpty()) {
@@ -590,18 +632,22 @@ fun ChatScreen(conversationId: String) {
                                         )
                                     }
                                     if (message.kind == MessageKind.System) {
-                                        Text(
+                                        MochiListStatusChip(
                                             text = message.text,
-                                            style = MochiTheme.textStyles.footnote,
-                                            color = MochiTheme.colorScheme.onSurfaceVariant,
                                             modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp),
+                                            containerColor = MochiTheme.colorScheme.surfaceContainerHigh,
+                                            contentColor = MochiTheme.colorScheme.onSurfaceVariant,
                                         )
                                     } else {
+                                        val senderInfo = memberById[message.senderId]
                                         MessageBubbleBlock(
                                             message = message,
                                             position = position,
                                             isLastOutgoing = message.id == lastOutgoingId,
                                             showSender = group != null && !message.outgoing && (position == MochiMessagePosition.Single || position == MochiMessagePosition.First),
+                                            senderAvatarPath = senderInfo?.avatarPath,
+                                            senderRole = senderInfo?.role,
+                                            highlightMentionsInText = group != null,
                                             graph = graph,
                                             lightbox = lightbox,
                                             onReply = { replyToId = it.id },
@@ -653,74 +699,39 @@ fun ChatScreen(conversationId: String) {
         }
     }
 
-    // ---------------------------------------------------------------- 群成员 / 群公告 sheet
-    MochiSheet(state = membersSheet) {
+    // ---------------------------------------------------------------- 群聊 @ 提及成员选择 sheet
+    MochiSheet(state = mentionSheet) {
         MochiSheetHeader(
-            title = if (group != null) "群聊信息" else "会话",
+            title = "提及成员",
             navigationIcon = {
-                MochiBarIconButton(onClick = { membersSheet.hide() }) {
+                MochiBarIconButton(onClick = { mentionSheet.hide() }) {
                     MochiLucideIcon("x", contentDescription = "关闭")
                 }
             },
         )
         MochiSheetContent {
-            if (group != null) {
-                MochiListSection(header = "群聊") {
-                    MochiListRow(
-                        title = group.name,
-                        subtitle = "${members.size + 1} 人 / 群主：我",
-                        leading = { MochiLucideIcon("users-round") },
-                    )
-                }
-                if (group.announcement.isNotBlank()) {
-                    MochiExpandableText(
-                        text = group.announcement,
-                        expandLabel = "展开",
-                        collapseLabel = "收起",
-                        style = MochiTheme.textStyles.footnote,
-                        color = MochiTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                MochiListSection(header = "群公告") {
-                    MochiListTextFieldRow(
-                        value = announcementDraft,
-                        onValueChange = { announcementDraft = it },
-                        label = "公告",
-                        placeholder = "写一条群公告",
-                        singleLine = false,
-                        maxLines = 4,
-                    )
-                    MochiListButton(
-                        text = "保存群公告",
-                        onClick = {
-                            scope.launch {
-                                val updated = graph.groups.updateGroup(group.id, announcement = announcementDraft)
-                                if (updated != null) {
-                                    if (updated.announcement.isNotBlank()) {
-                                        graph.chat.appendSystemMessage(conversationId, "群公告：${updated.announcement.take(80)}")
-                                    }
-                                    toast.show("群公告已更新")
-                                }
-                            }
-                        },
-                    )
-                }
-                Spacer(Modifier.height(4.dp))
-                MochiListSection(header = "群成员", footer = "${members.size + 1} 位成员（含你）") {
-                    MochiListRow(
-                        title = profile.nickname.ifBlank { "我" },
-                        subtitle = "群主 / 我",
-                        leading = { MochiAvatarFor(profile.nickname.ifBlank { "我" }, profile.avatarPath, 36.dp) },
-                    )
-                    members.forEach { member ->
-                        val isVirtual = virtuals.any { it.id == member.id }
+            if (mentionCandidates.isEmpty()) {
+                MochiEmptyState(
+                    title = "没有可提及的成员",
+                    message = "先邀请好友加入群聊。",
+                    icon = { MochiLucideIcon("at-sign", size = 44.dp) },
+                )
+            } else {
+                MochiListSection(header = "群成员", footer = "选择后将在输入框插入 @昵称 并加入提及列表。") {
+                    mentionCandidates.forEach { member ->
                         MochiListRow(
                             title = member.name,
-                            subtitle = member.subtitle,
+                            subtitle = member.role.label,
                             leading = { MochiAvatarFor(member.name, member.avatarPath, 36.dp) },
+                            trailing = if (member.name in mentionNames) {
+                                { MochiListStatusChip(text = "已提及") }
+                            } else {
+                                null
+                            },
                             chevron = true,
                             onClick = {
-                                nav.push(if (isVirtual) Routes.virtualProfile(member.id) else Routes.contact(member.id))
+                                applyMention(member.name)
+                                mentionSheet.hide()
                             },
                         )
                     }
@@ -1150,6 +1161,9 @@ private fun MessageBubbleBlock(
     position: MochiMessagePosition,
     isLastOutgoing: Boolean,
     showSender: Boolean,
+    senderAvatarPath: String?,
+    senderRole: GroupMemberRole?,
+    highlightMentionsInText: Boolean,
     graph: AppGraph,
     lightbox: MochiLightboxState,
     onReply: (Message) -> Unit,
@@ -1162,6 +1176,11 @@ private fun MessageBubbleBlock(
     val browser = LocalBrowser.current
     val firstImagePath = message.attachments.firstOrNull { it.isImage }?.path
     val linkUrl = remember(message.text) { Regex("https?://\\S+").find(message.text)?.value }
+    val mentionColor = MochiTheme.colorScheme.primary
+    val highlightedText = remember(message.text, message.mentions, highlightMentionsInText, mentionColor) {
+        if (!highlightMentionsInText) null else highlightMentions(message.text, message.mentions, mentionColor)
+    }
+    val hasMentionSpans = highlightedText != null && highlightedText.spanStyles.isNotEmpty()
 
     val menuItems = remember(message.id, message.outgoing, message.kind, message.text, linkUrl) {
         val list = mutableListOf<MochiItem>()
@@ -1223,12 +1242,33 @@ private fun MessageBubbleBlock(
             verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             if (showSender) {
-                Text(
-                    text = message.senderName.ifBlank { "群成员" },
-                    style = MochiTheme.textStyles.footnote.emphasized(),
-                    color = MochiTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 8.dp),
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                ) {
+                    MochiAvatarFor(message.senderName.ifBlank { "群成员" }, senderAvatarPath, 20.dp)
+                    Text(
+                        text = message.senderName.ifBlank { "群成员" },
+                        style = MochiTheme.textStyles.footnote.emphasized(),
+                        color = MochiTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (senderRole != null && senderRole != GroupMemberRole.Member) {
+                        MochiListStatusChip(
+                            text = senderRole.label,
+                            containerColor = if (senderRole == GroupMemberRole.Owner) {
+                                MochiTheme.colorScheme.primaryContainer
+                            } else {
+                                MochiTheme.colorScheme.secondaryContainer
+                            },
+                            contentColor = if (senderRole == GroupMemberRole.Owner) {
+                                MochiTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MochiTheme.colorScheme.onSecondaryContainer
+                            },
+                        )
+                    }
+                }
             }
             MochiContextMenu(
                 items = menuItems,
@@ -1302,12 +1342,18 @@ private fun MessageBubbleBlock(
 
                 when (message.kind) {
                     MessageKind.Text -> {
+                        val highlighted = highlightedText
                         if (replyQuote == null) {
                             MochiMessageBubble(
                                 outgoing = message.outgoing,
                                 position = position,
                             ) {
-                                if (message.outgoing) {
+                                if (hasMentionSpans && highlighted != null) {
+                                    BasicText(
+                                        text = highlighted,
+                                        style = MochiTheme.textStyles.body.copy(color = LocalContentColor.current),
+                                    )
+                                } else if (message.outgoing) {
                                     Text(
                                         text = message.text,
                                         style = MochiTheme.textStyles.body,
@@ -1329,7 +1375,12 @@ private fun MessageBubbleBlock(
                             ) {
                                 Column {
                                     replyQuote.invoke()
-                                    if (message.outgoing) {
+                                    if (hasMentionSpans && highlighted != null) {
+                                        BasicText(
+                                            text = highlighted,
+                                            style = MochiTheme.textStyles.body.copy(color = LocalContentColor.current),
+                                        )
+                                    } else if (message.outgoing) {
                                         Text(
                                             text = message.text,
                                             style = MochiTheme.textStyles.body,

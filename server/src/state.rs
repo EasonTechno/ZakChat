@@ -8,6 +8,7 @@ use crate::auth::JwtService;
 use crate::config::Config;
 use crate::realtime::{RealtimeTransport, WsHub};
 use crate::repos::Repos;
+use crate::services::mail::EmailSender;
 use crate::services::reply::{ReplyEngine, ToolRegistry};
 use crate::services::sandbox::SandboxOrchestrator;
 use crate::services::sandbox_token::SandboxJwtService;
@@ -32,6 +33,8 @@ pub struct AppState {
     pub contact_lock: Arc<dyn ContactLock>,
     /// Short-lived `SANDBOX_TOKEN` issuer (shared secret with `sandbox-gateway`).
     pub sandbox_jwt: SandboxJwtService,
+    /// Transactional email sender (Resend in production; fake in tests).
+    pub email_sender: Arc<dyn EmailSender>,
 }
 
 impl AppState {
@@ -49,6 +52,7 @@ impl AppState {
         vc_queue: Arc<dyn VcQueue>,
         contact_lock: Arc<dyn ContactLock>,
         sandbox_jwt: SandboxJwtService,
+        email_sender: Arc<dyn EmailSender>,
     ) -> Self {
         let jwt = JwtService::new(
             &config.jwt_secret,
@@ -69,6 +73,7 @@ impl AppState {
             vc_queue,
             contact_lock,
             sandbox_jwt,
+            email_sender,
         }
     }
 }

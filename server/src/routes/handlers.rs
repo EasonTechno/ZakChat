@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::Utc;
 use serde::Deserialize;
@@ -43,6 +43,9 @@ use crate::routes::extractors::{ApiJson, ApiPath, ApiQuery};
 use crate::services::auth::{
     self, ImTokenResponse, LoginRequest, LogoutRequest, RefreshRequest, RegisterRequest,
     TokenPairResponse,
+};
+use crate::services::email_code::{
+    self, EmailCodeResponse, ForgotPasswordRequest, ResetPasswordRequest, SendEmailCodeRequest,
 };
 use crate::services::user::{self, ChangePasswordRequest, UpdateDeviceRequest, UpdateMeRequest};
 use crate::services::{
@@ -120,6 +123,48 @@ pub async fn register(
         Json(auth::register(&state, req).await?),
     ))
 }
+fn client_ip(headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .or_else(|| headers.get("x-real-ip").and_then(|v| v.to_str().ok()))?;
+    raw.trim()
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| ip.to_string())
+}
+
+pub async fn send_email_code(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<SendEmailCodeRequest>,
+) -> AppResult<(StatusCode, Json<EmailCodeResponse>)> {
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(email_code::send_email_code(&state, req, client_ip(&headers)).await?),
+    ))
+}
+
+pub async fn forgot_password(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<ForgotPasswordRequest>,
+) -> AppResult<(StatusCode, Json<EmailCodeResponse>)> {
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(email_code::forgot_password(&state, req, client_ip(&headers)).await?),
+    ))
+}
+
+pub async fn reset_password(
+    State(state): State<Arc<AppState>>,
+    ApiJson(req): ApiJson<ResetPasswordRequest>,
+) -> AppResult<StatusCode> {
+    email_code::reset_password(&state, req).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn login(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<LoginRequest>,

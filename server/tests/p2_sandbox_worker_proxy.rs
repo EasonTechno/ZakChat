@@ -12,6 +12,7 @@ use zakchat_server::realtime::{HubTransport, RealtimeTransport, WsHub};
 use zakchat_server::repos::Repos;
 use zakchat_server::routes::build_router;
 use zakchat_server::runtime::build_execution_runtime_with;
+use zakchat_server::services::mail::build_email_sender;
 use zakchat_server::services::reply::ToolRegistry;
 use zakchat_server::services::sandbox::SandboxOrchestrator;
 use zakchat_server::services::sandbox_docker::{
@@ -33,6 +34,7 @@ fn build_state(
     let ws_hub = Arc::new(WsHub::new());
     let realtime: Arc<dyn RealtimeTransport> = Arc::new(HubTransport::new(ws_hub.clone()));
     let storage = Arc::new(S3Presigner::from_config(&config.s3).expect("s3"));
+    let email_sender = build_email_sender(&config);
     Arc::new(AppState::new(
         config,
         repos,
@@ -46,6 +48,7 @@ fn build_state(
         runtime.vc_queue,
         runtime.contact_lock,
         runtime.sandbox_jwt,
+        email_sender,
     ))
 }
 

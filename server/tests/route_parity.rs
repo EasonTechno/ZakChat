@@ -12,6 +12,9 @@ async fn every_openapi_operation_is_registered_and_auth_gated() {
     let app = test_app().await;
     let routes: Vec<(&str, &str, bool)> = vec![
     ("POST", "/api/v1/auth/register", true),
+    ("POST", "/api/v1/auth/email-code", true),
+    ("POST", "/api/v1/auth/password/forgot", true),
+    ("POST", "/api/v1/auth/password/reset", true),
     ("POST", "/api/v1/auth/login", true),
     ("POST", "/api/v1/auth/refresh", true),
     ("POST", "/api/v1/auth/logout", false),
@@ -97,7 +100,7 @@ async fn every_openapi_operation_is_registered_and_auth_gated() {
     ("GET", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/sandbox/logs", false),
     ("POST", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/sandbox/exec", false),
     ];
-    assert_eq!(routes.len(), 85, "openapi.yaml declares 85 operations");
+    assert_eq!(routes.len(), 88, "openapi.yaml declares 88 operations");
     for (method, path, public) in routes {
         let method = Method::from_bytes(method.as_bytes()).unwrap();
         let mut builder = Request::builder().method(method).uri(path);

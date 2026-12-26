@@ -12,7 +12,7 @@
 |---|---|---|---|---|
 | **P0** | 方案与契约冻结 | `docs/` 6 份文档；OpenAPI 3.1 契约；组件映射与缺口清单 | 6 份文档合入仓库；`openapi.yaml` 可解析、引用完整、`not_virtual_owner` 等错误码全覆盖；三条文档交叉引用与枚举一致；owner 认领待决策项；工作树干净 | 已完成（本次提交） |
 | **P1** | 壳 + 组件 Showcase + Rust 骨架 | 可安装 Android APK（showcase 全组件 + 主壳 + 静态页壳）；Rust workspace（api/worker/gateway 骨架 + 迁移 + 测试）；dev compose；CI | APK 可装且通过 lint/无 Material3 门禁；showcase 覆盖 §2 全组件并逐项对照官方 demo 截图通过；`cargo test`/`clippy`/`fmt` 绿；空库重放 `server/migrations` 成功；`/healthz` `/readyz` 200 | 约 8–12 人日 |
-| **P2** | 业务主线 + 虚拟联系人闭环 | 全部 REST 接口 + 同步/实时通道 + 沙箱编排 + 网关 + Android 业务页面（聊天/群/朋友圈/分享/虚拟面板） | `spec.md` §2–§9 验收条目自动化/手工可复现通过（含 §9.12 全 19 条）；所有控制面接口非 owner 403 `not_virtual_owner`；虚拟联系人端到端（加好友→发消息→AI 回复→多端同一条）在 staging 跑通 | 约 20–30 人日 |
+| **P2** | 业务主线 + 虚拟联系人闭环 | 全部 REST 接口 + 同步/实时通道 + 沙箱编排（现成 agent CLI 经适配器接入）+ 网关 + Android 业务页面（主页五卡/消息页/聊天/群/朋友圈/分享/**图片编辑器**/虚拟面板） | `spec.md` §2–§9 验收条目自动化/手工可复现通过（含 §9.12 全 19 条）；所有控制面接口非 owner 403 `not_virtual_owner`；虚拟联系人端到端（加好友→发消息→AI 回复→多端同一条）在 staging 跑通；图片编辑器（G1 方案 C）与 §8.3 验收通过；主页五卡与消息页合并验收通过；默认液态玻璃验收通过 | 约 29–41 人日 |
 | **P3** | 联调、逐屏走查与发布候选 | staging（82.156.99.214）稳定运行；RC APK；逐屏走查报告（官方 demo 并排对照 + spec 验收）；已知问题清单 | 逐屏走查全部通过（§5）；P0/P1 级缺陷为 0；性能指标达标（§6）；安全边界检查通过；契约测试与回归通过；文档与实现一致 | 约 10–15 人日 |
 
 依赖顺序：P0 → P1 → P2 → P3；P2 内部按 `mochi-components.md` §7 顺序推进（认证→会话/单聊→通讯录→群→分享→朋友圈→虚拟面板→设置），P2 后端可与 Android 并行（契约优先，mock server 可先用 `openapi.yaml`）。
@@ -33,10 +33,10 @@
 | 文件 | 内容 | 完成标准 |
 |---|---|---|
 | `docs/spec.md` | 产品规格：账号、好友、会话消息、群、朋友圈、媒体、虚拟联系人（统一/持久唯一/像真人/可控/创建管理/记忆蒸馏/沙箱/权限矩阵/触发规则/状态机/空异常态/验收）、控制面板、错误码、NFR、范围边界、待确认问题 | 每条 owner 原始需求可追溯；枚举/字段/错误码/接口路径与其余文档一致；含两条 owner 硬约束 |
-| `docs/architecture.md` | ADR-001..012；实时通信 A/B/C 评估与推荐（指定 MobileIMSDK 接入结论、时序图：发送/群广播/虚拟回复/离线推送/多端同步、风险）；local-first 同步策略；虚拟执行架构与权限矩阵；部署拓扑（82.156.99.214 / compose 服务清单 / 网关 / 网络 / 环境变量）；风险与回退 | 推荐明确；时序图覆盖五个场景；沙箱与密钥边界可据此实现；ADR-003 含回退方案 B 触发条件 |
+| `docs/architecture.md` | ADR-001..013；实时通信 A/B/C 评估与推荐（MobileIMSDK 方案 A 已确认、时序图：发送/群广播/虚拟回复/离线推送/多端同步、风险）；local-first 同步策略；虚拟执行架构与权限矩阵；ADR-013 图片编辑器特批豁免；部署拓扑（82.156.99.214 / compose 服务清单 / 网关 / 网络 / 环境变量）；风险与回退 | 推荐明确；时序图覆盖五个场景；沙箱与密钥边界可据此实现；ADR-003 含回退方案 B 触发条件；owner 决策已回写 |
 | `docs/data-model.md` | 26 张表 DDL（users/devices/sessions/friendships/groups/group_members/conversations/conversation_members/messages/message_attachments/attachments/moments/moments_media/moment_likes/moment_comments/virtual_contacts/virtual_contact_policies/memories/persona_distillations/vc_runs/vc_triggers/vc_run_events/vc_audit_logs/sandbox_sessions/sandbox_logs/sync_events）、ER 图、索引对照、约束、软删与保留、事务边界 | 表/列/枚举与 spec、openapi 对齐；每表有索引与软删策略；`memories.source` 为 ENUM(`manual`,`impersonation`,`ai`)；`users` 含 `is_virtual/owner_id/deleted_at` |
 | `docs/openapi.yaml` | OpenAPI 3.1：85 个操作（Auth/Me/Users/Friends/Conversations/Messages/Groups/Moments/Media/VirtualContacts/Sync），含策略、代发、记忆、蒸馏、Runs/思考日志、沙箱日志/exec、`403 not_virtual_owner` 与统一错误结构 | YAML 可解析；所有 `$ref` 可解析；operationId 唯一；路径/错误码与 spec 一致；`/virtual-login` 403 `virtual_login_forbidden`、自动通过 200/201、403 `not_virtual_owner` 示例齐全 |
-| `docs/mochi-components.md` | 100% mochi 组件总表（55 篇组件文档逐项映射）、逐屏 S01–S14 组合与验收点、多图堆叠专题、官方 demo 对齐验收、mochi 缺口 G1–G11 待决策、P1/P2 实现顺序 | 每屏有「官方 demo 对照」与验收点；缺口单独列出且未默认自写；引用官方文档路径/ demo 页真实存在 |
+| `docs/mochi-components.md` | 100% mochi 组件总表（55 篇组件文档逐项映射）、逐屏 S01–S15 组合与验收点、多图堆叠专题、图片编辑器 §3.1（G1 已批）、官方 demo 对齐验收、mochi 缺口 G1–G11 与 owner 决策（G1=方案 C、G2=Coil 已决，G3–G11 待定）、P1/P2 实现顺序 | 每屏有「官方 demo 对照」与验收点；缺口单独列出且未默认自写；引用官方文档路径/ demo 页真实存在；owner 决策已回写 |
 | `docs/roadmap.md` | 本文件：P0–P3 里程碑、DoD、逐阶段验收、测试策略、风险与待决策 | 每条验收可测试（命令/断言/指标）；含「对齐官方 demo」验收标准 |
 
 ### 3.2 P0 验收清单
@@ -45,26 +45,29 @@
 - [x] 三份入口文档（spec/architecture/data-model）均声明两条 owner 硬约束。
 - [x] `openapi.yaml` 通过语法与 `$ref` 完整性检查（脚本校验：0 missing refs，0 duplicate operationId）。
 - [x] 已核实外部事实（2026-12-26 通过 `gh api`）：mochi-compose README/组件文档/源码（0.7.1、minSdk 23、compileSdk 36、Kotlin 2.3、组件与 demo 页名）；MobileIMSDK 开源服务端（`ServerLauncher`/`ServerEventListener`/`LocalSendHelper`/`QoS4SendDaemonS2C`，TCP 8901）与 Android 客户端（`ClientCoreSDK`/`ChatBaseEvent`/`ChatMessageEvent`/`MessageQoSEvent`/`LocalDataSender`）；方案 C 候选许可（WuKongIM Apache-2.0、Centrifugo Apache-2.0、Tinode GPL-3.0）。
-- [ ] owner 对待确认问题（`spec.md` §14）与 mochi 缺口（`mochi-components.md` §6）给出决策（P1 开工前至少确认 G1/G2/G3/G4/G10、Pi 运行时、LLM 供应商、MobileIMSDK 方案 A）。
+- [x] owner 已确认（2026-12-26）并回写文档：**G1 图片编辑 = 方案 C**（mochi 外壳 + 自写 Compose Canvas 画布，唯一特批豁免，仅 `app/feature/media/editor/canvas/`）；**G2 = Coil 仅作非 UI 图片加载基础设施**；**MobileIMSDK 方案 A**（Android 官方 SDK + Java/Netty sidecar 仅作 S2C 唤醒，Rust REST+Postgres+游标为真相源）；**Pi 运行时 = 现成 agent CLI**（选型 P2 定，P1 保留适配器契约）。
+- [ ] 其余待确认项保持待定（`spec.md` §14.2）：LLM 供应商与 embedding 维度、Elite 开通方式、mochi 其余缺口（G3/G4/G10 与 G5–G9/G11）、离线推送通道、MobileIMSDK TLS/端口细节、服务器/域名/证书、注册策略、群规则、数据保留。
+- [x] 2026-12-26 owner 追加三项需求已写入 `spec.md`（§1/§5.1/§7.5/§12）、`mochi-components.md`（§0/§1/§4 S03/S04/S10/S16/§8）、本文件与 `architecture.md`（ADR-010）：默认液态玻璃（仅模拟器 SwiftShader 启动时回退）、主页 AI 建议五卡（空态/图标头像/无演示数据）、聊天+联系人合并为「消息」页（底部 Tab = 主页/消息/朋友圈/我的）。
 
 ## 4. P1：Android 壳 + 组件 Showcase（可装 APK）+ Rust 骨架 + 迁移 + 测试
 
 ### 4.1 Android 交付与验收
 
-**交付**：`app/` Gradle 多模块工程（`core/{model,network,database,datastore,realtime,sync,ui}`、`feature/{auth,chats,chat,contacts,groups,moments,virtual,profile,settings,media,showcase}`、`app`）；根接线（`mochiEnableEdgeToEdge` + `MochiTheme` + `ProvideMochiOverscroll` + `mochi-nav-typed` 导航 + 全局宿主）；S01 Showcase 全组件；S02–S05、S11、S14 的静态/可交互壳（mock 数据）；可安装 `app-debug.apk`（CI artifact 或 `app/build/outputs/apk/debug/`）。
+**交付**：`app/` Gradle 多模块工程（`core/{model,network,database,datastore,realtime,sync,ui}`、`feature/{auth,home,chats,chat,contacts,groups,moments,virtual,profile,settings,media,showcase}`、`app`）；根接线（`mochiEnableEdgeToEdge` + `MochiTheme(materials = mochiGlassMaterials(...))` + `ProvideMochiOverscroll` + `mochi-nav-typed` 导航 + 全局宿主）；S01 Showcase 全组件；S02–S05、S11、S14、S16 的静态/可交互壳：**底部 Tab = 主页 / 消息 / 朋友圈 / 我的**；**主页 S16 固定五卡仅空态（无演示数据）**；**消息页 S04 标题栏下 `MochiSegmentedControl`/`MochiTabRow` 切换 聊天/联系人**；**默认液态玻璃**（仅模拟器 SwiftShader 不可用时启动时运行时回退）；可安装 `app-debug.apk`（CI artifact 或 `app/build/outputs/apk/debug/`）。
 
 **验收标准（逐条可验证）**：
 
 1. `./gradlew :app:assembleDebug` 成功；APK 可安装到 API 23 / API 29 / API 34 模拟器；`compileSdk 36`、`minSdk 23`、Kotlin 2.3、`mochi-compose:0.7.1` 生效（`./gradlew :app:dependencies | grep mochi` 可见）。
-2. `./gradlew :app:lint` 通过（0 error，含 mochi `Mochi*` lint）；源码 grep 无 `androidx.compose.material3`、`androidx.compose.material.icons`、白名单外 UI 库依赖（CI 脚本 `infra/scripts/check-ui-policy.sh` 退出码 0）。
+2. `./gradlew :app:lint` 通过（0 error，含 mochi `Mochi*` lint）；源码 grep 无 `androidx.compose.material3`、`androidx.compose.material.icons`、白名单外 UI 库依赖（CI 脚本 `infra/scripts/check-ui-policy.sh` 退出码 0；白名单：`app/feature/media/editor/canvas/` 为 G1 特批自写 Canvas 画布的唯一允许路径，Coil 仅允许作为 G2 非 UI 图片加载依赖）。
 3. Showcase 页覆盖 `mochi-components.md` §2 表格全部组件（提交打勾清单，逐项可交互）；每个 demo 与官方 demo APK 对应页并排截图/录屏一致（记录在 PR 附件或 `docs/walkthrough/p1-showcase.md`）。
 4. 深色/浅色、`LocalMochiReduceMotion`、API 23–28 玻璃回退、≥600dp NavigationRail、≥840dp `MochiListDetailScaffold` 验证通过。
-5. 主壳：4 个 Tab 可切换，未读/申请角标、双击回到顶部、Tab 切换动效对齐官方 `TabBarPage.kt`；聊天页静态 mock 可输入（不发送）、长按菜单/回应条/附件 tray 展开与官方 `ComposerBarPage.kt` 录屏对照通过；分享页可打开并展示 `MochiShareSheet`（mock 预览/联系人/目标/动作）对照 `ShareSheetPage.kt` 通过。
+5. 主壳：底部 Tab = 主页 / 消息 / 朋友圈 / 我的 可切换，未读/申请角标、双击回到顶部、Tab 切换动效对齐官方 `TabBarPage.kt`；**主页（S16）** 固定顺序五卡（智能日程 / 待处理消息 / 今日总结 / 智能建议 / 智能控制）均呈现空态（`MochiEmptyState`，头像只用 `MochiLucideIcon`/`MochiListIconTile` 而非文字，**不得出现任何演示数据**）；**消息页（S04）** 标题栏下方 `MochiSegmentedControl`/`MochiTabRow` 在 聊天 / 联系人 之间切换，各自保留滚动位置，默认选中「聊天」；聊天页静态骨架（可输入 mock 文本但不发送）、长按菜单/回应条/附件 tray 展开与官方 `ComposerBarPage.kt` 录屏对照通过；分享页可打开并展示 `MochiShareSheet`（mock 预览/联系人/目标/动作）对照 `ShareSheetPage.kt` 通过。
+6. 默认液态玻璃：根 `MochiTheme(materials = mochiGlassMaterials(...))`；真机与支持 GL 的模拟器上 Tab 栏、工具栏、菜单、Sheet、Dialog 呈现液态玻璃并与官方 demo 并排对照一致；**仅当运行时检测到模拟器 SwiftShader 不可用时**在启动时回退为非玻璃材质（集中 `core/ui` 一处、打印回退日志）；页面内无外观/玻璃分支；`LocalMochiReduceMotion`、低端真机回退按 mochi 自身 `MochiGraphics` 规则生效。
 6. 无网络依赖可运行；深色/浅色切换无崩溃；`adb shell dumpsys` / 截图无布局溢出（横屏/平板）。
 
 ### 4.2 Rust 骨架 + 迁移 + 测试
 
-**交付**：`server/` Cargo workspace：`zakchat-shared`、`zakchat-db`、`zakchat-core`、`zakchat-api`（axum）、`zakchat-realtime`、`zakchat-virtual`、`zakchat-worker`、`zakchat-gateway`（后两者可为 P1 最小骨架：进程启动 + 健康检查 + 指标）；`server/migrations/0001_init.sql` 完整 DDL（与 `data-model.md` 一致）；`GET /healthz`、`GET /readyz`、`GET /metrics`；Dockerfile（api/worker/gateway 同镜像多二进制）；单元/集成测试骨架；dev compose。
+**交付**：`server/` Cargo workspace：`zakchat-shared`、`zakchat-db`、`zakchat-core`、`zakchat-api`（axum）、`zakchat-realtime`、`zakchat-virtual`（含 `pi` 模块：`PiRuntime` 适配器 trait、RunRequest / NDJSON 事件类型、`FakePiRuntime` 测试实现——owner 已决策使用现成 agent CLI、P2 定选型，P1 冻结该契约）、`zakchat-worker`、`zakchat-gateway`（后两者可为 P1 最小骨架：进程启动 + 健康检查 + 指标）；`server/migrations/0001_init.sql` 完整 DDL（与 `data-model.md` 一致）；`GET /healthz`、`GET /readyz`、`GET /metrics`；Dockerfile（api/worker/gateway 同镜像多二进制）；单元/集成测试骨架；dev compose。
 
 **验收标准**：
 
@@ -72,14 +75,15 @@
 2. `sqlx migrate run` 在空 PostgreSQL 16 + pgvector 容器上成功；迁移后存在全部 26 张表与全部 ENUM（脚本校验 `information_schema.tables` 数量与关键列：`users.is_virtual/owner_id/deleted_at`、`memories.source` ENUM 值 `manual/impersonation/ai`、`messages.sender_id/group_id/source`、`sandbox_sessions`、`sandbox_logs`、`attachments`、`devices`、`sessions`、`sync_events`）；重复运行幂等；`sqlx migrate info` 无 pending。
 3. 迁移校验测试：约束测试（`users_shape` 拒绝虚拟账号带 username/password；`friendships_pair_key` 拒绝重复对；`messages_sender_client_msg_key` 幂等；`conversations_shape`；`vc_runs_one_running_per_contact`；`memories_contact_hash_key`；`sync_events_kind_check` 拒绝未知 kind）均以 `#[sqlx::test]` 或集成测试覆盖。
 4. API 骨架：`GET /healthz` 返回 200 `{"status":"ok"}`；`GET /readyz` 检查 DB/Redis 返回 200/503；`/metrics` 暴露 Prometheus 指标；`request_id` 中间件与统一 `ErrorEnvelope` 序列化测试通过；`OpenAPI` 路由清单与 `docs/openapi.yaml` 的 `operationId` 对照测试（未实现路由返回 501 `not_implemented` 占位可接受，但路由表与契约一致）。
-5. `zakchat-worker` 能连接 Redis Stream `zakchat:vc:trigger` 并优雅退出；`zakchat-gateway` `/internal/sandbox/v1/healthz` 返回 200（其余端点 P2 实现）。
+5. `zakchat-worker` 能连接 Redis Stream `zakchat:vc:trigger` 并优雅退出；`zakchat-gateway` `/internal/sandbox/v1/healthz` 返回 200（其余端点 P2 实现）；`zakchat-virtual::pi` 适配器契约测试通过：`FakePiRuntime` 解析 RunRequest、输出 `thought`/`tool_call`/`tool_result`/`final` NDJSON 并映射为 `vc_run_events` 结构（真实 agent CLI 选型与接入在 P2）。
 6. `infra/docker-compose.dev.yml` 启动 `postgres(pgvector) + redis + minio + minio-init`，`infra/scripts/smoke-p1.sh` 退出码 0；`docker build` 生成 api/worker/gateway 镜像（P1 至少 api 镜像可跑 `/healthz`）。
 7. CI（`.github/workflows/ci.yml`）包含：rust（fmt/clippy/test/migrate 重放）、android（assembleDebug + lint + UI policy grep）、openapi 校验；全部绿。
 
 ### 4.3 P1 出口 Gate
 
 - [ ] APK 可装且 Showcase/主壳验收记录齐全（含官方 demo 并排对照）；
-- [ ] `mochi-components.md` §6 的 G1/G2/G3/G4/G10 已获 owner 决策并回写文档；
+- [x] owner 决策已回写文档：G1 = 方案 C（图片编辑 Canvas 特批，限定 `editor/canvas/`）、G2 = Coil（仅非 UI 基础设施）、MobileIMSDK 方案 A（S2C 唤醒）、Pi = 现成 agent CLI（选型 P2 定，P1 冻结适配器契约）；2026-12-26 追加：默认液态玻璃、主页 AI 建议五卡（空态/图标头像/无演示数据）、聊天+联系人合并为「消息」页（底部 Tab = 主页/消息/朋友圈/我的）；G3/G4/G10 等其余项仍待定，按默认行为执行不阻塞 P1；
+- [ ] 默认液态玻璃（含模拟器 SwiftShader 启动时回退）验证通过；底部 Tab 为 主页/消息/朋友圈/我的；主页五卡空态与「消息」页 聊天/联系人 切换完成（无演示数据）；
 - [ ] Rust workspace 骨架、26 表迁移、测试、CI 全绿；
 - [ ] dev compose 可用；`infra/.env.example` 完整且无真实密钥。
 
@@ -118,7 +122,7 @@
 - 发布（文字/0–9 图/可见范围）、feed 可见性（自己+好友 friends + 所有人 public）、删除、点赞幂等与计数、评论/回复/删除、不可见返回 404。
 - 验收：A/B 好友关系下 feed 可见性矩阵测试；并发点赞计数正确（事务/行锁）；附件归属校验。
 
-**5.1.6 实时通道（MobileIMSDK sidecar + Rust 推送）**
+**5.1.6 实时通道（MobileIMSDK 方案 A 已确认：sidecar 仅 S2C 唤醒 + Rust 推送）**
 
 - `mobileimsdk-gateway` Docker 镜像：`ServerLauncher` 子类仅开 TCP 8901；`onUserLoginVerify` 验签 `IM_JWT_SECRET`（`typ=im`），校验 `im_user_id` 与 `uid/did` 一致；`POST /internal/push` 通过 `LocalSendHelper.sendData` 发送信封（`typeu=1001`，`QoS=true`）；`POST /internal/kick` 踢下线；`/internal/healthz`。
 - Rust `RealtimePublisher`：事务后 outbox 消费 → 调 sidecar；失败/离线写重试流；设备级 `im_user_id` 多设备互不踢线。
@@ -149,6 +153,7 @@
 - 并发：10 个并发触发同一联系人按 FIFO 串行、不出现两个 `running` Run；不同联系人并行；写回前二次策略校验（Run 期间关闭 autoReply → `cancelled` 不写消息）。
 - 故障注入：LLM 超时/5xx → 退避重试 3 次后 `failed`、不写半截消息；沙箱启动失败 → 重建重试、`sandbox_unavailable`；触发消息撤回 → 跳过/剔除；删除联系人 → 运行中 Run `cancelled`。
 - 验收：集成测试（fake Pi runtime 可注入固定输出/延迟/失败 + fake LLM 网关或 Stub provider）覆盖以上全部场景；真实沙箱 smoke（`bash`、`allow_tools=false` 时请求带 `tools` 被网关 403 `tool_not_allowed`）。
+- 运行时（owner 已决策 2026-12-26）：P2 确定**现成 agent CLI** 选型并接入 `zakchat/sandbox-pi` 镜像（经 `PiRuntime` 适配器封装，与 `FakePiRuntime` 共用同一契约测试）；适配器强制 CLI 仅通过 `GATEWAY_URL` 调用模型、不携带自带 API key/登录态、工具集受 `allowTools` 控制；`spec.md` §9.12 与 5.1.10 的沙箱安全验收对真实 CLI 同样适用。
 
 **5.1.10 沙箱安全验收（对应 `spec.md` §9.12 第 18 条）**
 
@@ -158,7 +163,7 @@
 
 ### 5.2 Android 交付与验收
 
-- 交付：`mochi-components.md` §4 全部页面 S02–S14 接通真实接口；Room 缓存 + Outbox + SyncEngine + `MobileImSdkTransport`；图片加载（G2 确认后接 Coil）；`infra/scripts` 相关无；可安装 debug APK。
+- 交付：`mochi-components.md` §4 全部页面 S02–S16 接通真实接口；Room 缓存 + Outbox + SyncEngine + `MobileImSdkTransport`；图片加载接入 Coil（G2 已批准，仅非 UI 基础设施：下载/解码/缓存为 `ImageBitmap`，展示一律走 mochi 内容槽）；**图片编辑器 S15**（G1 已批准方案 C：mochi 外壳 + 自写 Compose Canvas 画布，裁剪/旋转/翻转/滤镜/涂鸦/导出，自写代码仅限 `app/feature/media/editor/canvas/`）；**主页 S16**（固定五卡、真实数据/空态、无演示数据）；**「消息」页合并**（顶部标题栏下 `MochiSegmentedControl`/`MochiTabRow` 在 聊天/联系人 间切换）；默认液态玻璃（`mochiGlassMaterials`，仅模拟器 SwiftShader 启动时运行时回退）；可安装 debug APK。
 - **逐页验收**：按 `mochi-components.md` §4 每屏「验收点」逐条通过，并逐屏与官方 demo 并排对照（截图/录屏记录）。
 - 关键场景（对应 `spec.md` §9.12）：
   1. 创建虚拟联系人（Elite）→ 好友自动通过 → 发消息 → 1 条 AI 回复出现并在第二台设备同一 `id/seq`；离线设备上线补齐同一条；
@@ -170,7 +175,10 @@
   7. 思考日志实时增量、`MochiLogView` followTail；沙箱日志/exec；
   8. 删除虚拟联系人 → 墓碑展示、输入禁用、历史可读、列表「已注销」；
   9. 非创建者账号看不到控制面板入口；抓包重放控制面请求 403 `not_virtual_owner`。
-- UI 合规门禁同 P1；每屏 lint 0 error；并排对照记录归档 `docs/walkthrough/p2-*.md`。
+  10. **图片编辑器（G1 方案 C）**：聊天附件预览 / 朋友圈发布 / 头像选择三个入口进入编辑器；裁剪/旋转/翻转/≥5 滤镜+强度/涂鸦（撤销 ≥20 步）/导出（长边 ≤2560、≤20MiB、无 GPS EXIF）正确；12MP 单次编辑导出 P95 ≤10s；编辑器外壳 100% mochi、自写代码仅 `editor/canvas/`。
+  11. **主页五卡（S16）与「消息」页**：主页固定顺序展示 智能日程/待处理消息/今日总结/智能建议/智能控制，每张卡片均有 加载/空/错误/数据 四态且头像一律 `MochiLucideIcon`（`MochiListIconTile`），无任何演示数据；「消息」页标题栏下 `MochiSegmentedControl`/`MochiTabRow` 在 聊天/联系人 间切换并保留各自滚动位置，底部 Tab 为 主页/消息/朋友圈/我的。
+  12. **液态玻璃默认启用**：真机默认 `mochiGlassMaterials`（tabs/工具栏/菜单/Sheet/Dialog 等浮层呈现液态玻璃，官方 demo 对照一致）；仅当模拟器检测到 SwiftShader 不可用时在启动时运行时回退为非玻璃材质，真机不得回退；无页面级外观分支。
+- UI 合规门禁同 P1（CI 仅放行 `app/feature/media/editor/canvas/` 为自写 Canvas 白名单，Coil 仅作非 UI 依赖）；每屏 lint 0 error；并排对照记录归档 `docs/walkthrough/p2-*.md`。
 
 ### 5.3 P2 出口 Gate
 
@@ -178,7 +186,10 @@
 - [ ] `spec.md` §9.12 虚拟联系人 19 条验收全部通过（自动化测试或可复现脚本记录）。
 - [ ] 权限矩阵表驱动测试通过（所有控制面路由 403 `not_virtual_owner`）。
 - [ ] 沙箱安全验收（§5.1.10）通过。
-- [ ] 全部业务页面接通并按 `mochi-components.md` §4 验收点逐屏对照官方 demo 通过。
+- [ ] 全部业务页面接通并按 `mochi-components.md` §4 验收点逐屏对照官方 demo 通过（含 S15 图片编辑器、S16 主页五卡、消息页 聊天/联系人 合并切换）。
+- [ ] 图片编辑器（G1 方案 C）按 `spec.md` §8.3 验收 6 条通过；`editor/canvas/` 为唯一自写 UI 豁免路径（CI 校验）。
+- [ ] 默认液态玻璃生效（真机 `mochiGlassMaterials`；仅模拟器 SwiftShader 启动时运行时回退）；主页五卡（含空态、无演示数据）与「消息」页验收通过。
+- [ ] 沙箱 `sandbox-pi` 镜像接入 P2 选定的现成 agent CLI，经 `PiRuntime` 适配器契约测试与 5.1.10 安全验收。
 - [ ] 无 Blocker/Critical 缺陷未关闭；staging compose 可一键起（`infra/docker-compose.yml`）。
 
 ## 6. P3：联调与模拟器逐屏走查
@@ -186,7 +197,7 @@
 ### 6.1 环境与部署
 
 - 服务器 `82.156.99.214` 按 `architecture.md` §7 部署：`docker compose -f infra/docker-compose.yml --env-file .env up -d --build`；服务：`caddy`、`api`、`worker`、`sandbox-gateway`、`mobileimsdk-gateway`、`postgres(pgvector)`、`redis`、`minio`、`minio-init`、`migrate`；`./scripts/smoke.sh` 退出码 0。
-- 构建 `zakchat/sandbox-pi:<tag>` 镜像（Pi 运行时按 owner 确认结果）；网关注入真实 LLM key（仅 `.env`）；`IM_USE_TLS` 按决策启用（若启用需验证 TLS 握手与证书）。
+- 构建 `zakchat/sandbox-pi:<tag>` 镜像（内置 P2 选定的现成 agent CLI + `PiRuntime` 适配器，详见 `spec.md` §9.7）；网关注入真实 LLM key（仅 `.env`）；`IM_USE_TLS` 按决策启用（若启用需验证 TLS 握手与证书）。
 - 测试账号：Creator（`is_elite=true`）、FriendA、FriendB、NonOwnerElite、群成员若干；测试设备：Android 模拟器 API 23、API 29、API 34 各 1，真机至少 2 台；每账号 2 设备（手机+平板/第二模拟器）。
 - 清理与可重复：`infra/scripts/seed-p3.sh` 创建测试账号/好友/群/虚拟联系人；`reset-p3.sh` 清库重建。
 
@@ -215,7 +226,7 @@
 
 ### 6.3 逐屏走查（模拟器 + 真机，对照官方 demo）
 
-对 `mochi-components.md` §4 的 **S01–S14 每一屏**执行并记录：
+对 `mochi-components.md` §4 的 **S01–S16 每一屏**执行并记录（含 S15 图片编辑器、S16 主页五卡）：
 
 1. 真机/模拟器（API 23/29/34 各一遍，至少 1 真机 + 1 模拟器）横竖屏、深色/浅色截图；
 2. 与官方 demo APK（或 `example` 对应页面）并排截图 + 10 秒动效录屏对照（转场/长按菜单/Sheet 拖拽/Lightbox/列表动画/Tab 切换）；
@@ -223,7 +234,7 @@
 4. 记录差异与结论（通过 / 缺陷单号）；差异仅允许数据文案与品牌种子色不同；
 5. 走查记录写入 `docs/walkthrough/p3-<screen>.md`（模板：屏名、路由、官方 demo 参照文件、截图/录屏链接、验收点勾选、差异、结论、测试设备与 Android 版本）。
 
-**逐屏出口标准**：S01–S14 全部「通过」且无「明显低于官方 demo 质感」项；任一屏存在布局/动效/组件用法降级即判不通过，修复后复走。
+**逐屏出口标准**：S01–S16 全部「通过」且无「明显低于官方 demo 质感」项；任一屏存在布局/动效/组件用法降级即判不通过，修复后复走。走查还须覆盖：① 真机默认液态玻璃（底栏/顶栏按钮/菜单/Sheet/Dialog）与官方 demo 并排一致；② 仅模拟器 SwiftShader 环境启动时自动回退非玻璃且日志有记录，真机无回退；③ 主页五卡顺序固定（智能日程/待处理消息/今日总结/智能建议/智能控制）、每卡空态与真实数据态均验证、无演示数据；④ 「消息」页标题栏下切换控件在 聊天/联系人 间切换正确、底部 Tab 为 主页/消息/朋友圈/我的。
 
 ### 6.4 非功能与发布验收
 
@@ -233,7 +244,7 @@
 - **契约与回归**：`openapi.yaml` 与实际响应契约测试通过（schemathesis 或自研 schema 校验）；全部自动化测试（Rust/Android/脚本）绿；空库迁移 + 备份恢复演练通过。
 - **文档**：`spec/architecture/data-model/openapi/mochi-components/roadmap` 与实现一致；已知问题与后续（P4 候选：推送厂商通道、图片编辑决策实现、E2EE 评估、消息搜索、分页归档）列入 release notes。
 - **发布物**：`zakchat-rc.apk`（release 签名）、`infra/` 部署包与 `.env.example`、`docs/walkthrough/` 走查报告、`CHANGELOG.md`（或 release notes）。
-- **出口 Gate**：Blocker/Critical 缺陷 0；Major 缺陷已修复或有 owner 书面豁免；`spec.md` §9.12 全部 19 条 + 本文件 §6.2 全部 18 项 E2E 通过；逐屏走查 S01–S14 全通过。
+- **出口 Gate**：Blocker/Critical 缺陷 0；Major 缺陷已修复或有 owner 书面豁免；`spec.md` §9.12 全部 19 条 + 本文件 §6.2 全部 18 项 E2E 通过；逐屏走查 S01–S16 全通过。
 
 ## 7. 测试策略
 
@@ -248,32 +259,33 @@
 | 安全 | 密钥边界、网络隔离、权限矩阵、依赖漏洞 | `check-sandbox-secrets.sh`、`cargo audit`、`trivy image`、路由表驱动测试 | P2/P3 |
 | 性能/稳定 | 延迟指标、soak | 脚本 + 日志/指标采集 | P3 |
 
-## 8. 风险、依赖与待 owner 决策
+## 8. 风险、依赖与 owner 决策
 
-| 项 | 影响里程碑 | 决策截止 | 未决时的默认（不阻塞） |
+| 项 | 状态 / 结论（截至 2026-12-26） | 影响里程碑 | 待办 / 未决时默认（不阻塞） |
 |---|---|---|---|
-| **mochi 缺口 G1（App 内图片编辑）** | P2 UI | P1 开工前 | 不做编辑，仅系统选择器（`mochi-components.md` §6 G1） |
-| **mochi 缺口 G2（Coil 图片加载作为基础设施）** | P2 图片展示 | P1 开工前 | 视为非 UI 基础设施推进；owner 否决则暂停网络图片展示 |
-| **mochi 缺口 G3/G4/G10（系统选择器/相机、附件 tray 组合、布局原语边界）** | P1/P2 | P1 开工前 | 按推荐 A 执行 |
-| **Pi 运行时来源/镜像/事件流契约** | P2 沙箱 | P1 中期 | 使用 `sandbox-pi` 假运行时跑通链路；P2 联调前替换真实 Pi |
-| **LLM 供应商/模型/embedding 维度/预算** | P2 触发闭环、记忆检索 | P1 末 | 网关接 OpenAI 兼容 stub；embedding 维度按 1536 预留（变更需迁移） |
-| **MobileIMSDK 方案 A 确认 & 版本锁定 v6.4 & TLS** | P2 实时通道 | P1 末 | 按方案 A 实施（sidecar 仅 S2C 唤醒）；内网明文 8901，P3 前启用 TLS |
-| **离线推送通道（FCM/厂商）与账号证书** | P3 离线通知 | P2 末 | `PushProvider=log` 记录；离线消息靠 sync 拉取补齐 |
-| **服务器 82.156.99.214 资源/域名/TLS/端口** | P3 部署 | P2 开工前 | 无域名时 `http://82.156.99.214`（80/443/8901/9000），P3 前切 HTTPS；按 4C8G 预估 `SANDBOX_MAX_ACTIVE=6` |
-| **Elite 开通方式、群规则、注册策略、数据保留** | P2 | P1 末 | 后台/DB 开通 Elite；群免同意直接拉人；无验证码注册；30 天清理 |
+| **mochi G1 图片编辑** | ✅ **已决：方案 C** — mochi 外壳控件 + 自写 Compose Canvas 编辑画布；唯一特批豁免，严格限定 `app/feature/media/editor/canvas/`；其余 UI 仍 100% mochi，禁止第三方图片编辑库 | P2 UI | 按 `spec.md` §8.3、`mochi-components.md` §3.1 / S15、`architecture.md` ADR-013 实现 |
+| **mochi G2 图片加载** | ✅ **已决：Coil 仅作非 UI 图片加载基础设施**（下载/解码/缓存为 `ImageBitmap`/`Painter`，展示走 mochi 内容槽） | P2 图片展示 | P1 引入依赖声明，P2 全量使用；不得用 Coil UI 组件替代 mochi 控件 |
+| **MobileIMSDK 实时方案** | ✅ **已决：方案 A** — Android 官方 SDK + Java/Netty sidecar，仅作 S2C 唤醒/推送通道；Rust REST + PostgreSQL + `sync_events` 游标为真相源；版本锁 v6.4（Apache-2.0）。**TLS/端口细节待定** | P2 实时通道 | 按 `architecture.md` ADR-003 实施；内网明文 8901，TLS 按 `spec.md` §14.2-5 确认后启用 |
+| **Pi 运行时** | ✅ **已决：使用现成 agent CLI**（具体 CLI 选型 P2 定；P1 冻结 `PiRuntime` 适配器契约 + `FakePiRuntime` 跑通链路） | P2 沙箱 | P1 交付适配器契约与 fake runtime；P2 选定并接入真实 CLI；**LLM 供应商/embedding 维度仍待定**（先用 OpenAI 兼容 stub，维度按 1536 预留） |
+| **液态玻璃默认 + 主页五卡 + 消息页合并**（2026-12-26 新增 owner 需求） | ✅ **已确认**：默认启用 mochi 液态玻璃（按官方 demo；仅模拟器 SwiftShader 不可用时启动时运行时回退，真机保持）；新增主页 Tab 固定五卡（智能日程/待处理消息/今日总结/智能建议/智能控制，每卡空态、图标头像、无演示数据）；聊天+联系人合并为「消息」页（标题栏下 segmented/tab-row 切换）；底部 Tab = 主页/消息/朋友圈/我的 | P1 壳 / P2 数据 | 按 `spec.md` §5.1/§7.5/§12、`mochi-components.md` S03/S04/S10/S16、ADR-010 实现 |
+| **mochi G3/G4/G10 与 G5–G9/G11** | ⏳ 待定 | P1/P2 | 按 `mochi-components.md` §6「未决时默认行为」执行（系统选择器/系统相机/布局原语默认放行/不做） |
+| **LLM 供应商/模型/embedding 维度/预算** | ⏳ 待定 | P2 触发闭环、记忆检索 | 网关接 OpenAI 兼容 stub；embedding 维度按 1536 预留（变更需迁移） |
+| **Elite 开通方式、群规则、注册策略、数据保留** | ⏳ 待定 | P2 | 后台/DB 开通 Elite；群免同意直接拉人；无验证码注册；30 天清理 |
+| **离线推送通道（FCM/厂商）与账号证书** | ⏳ 待定 | P3 离线通知 | `PushProvider=log` 记录；离线消息靠 sync 拉取补齐 |
+| **服务器 82.156.99.214 资源/域名/TLS/端口** | ⏳ 待定 | P3 部署 | 无域名时 `http://82.156.99.214`（80/443/8901/9000），P3 前切 HTTPS；按 4C8G 预估 `SANDBOX_MAX_ACTIVE=6` |
 
 ## 9. 排期建议（参考）
 
 | 阶段 | 工作包 | 人日（参考） | 依赖 |
 |---|---|---|---|
-| P1 | Android 接入基线 + Showcase + 主壳/静态页壳（1 前端） | 5–7 | G1–G4/G10 决策 |
-| P1 | Rust workspace/迁移/测试/CI + dev compose（1 后端） | 3–5 | — |
+| P1 | Android 接入基线 + Showcase + 主壳（底部 4 Tab：主页/消息/朋友圈/我的）+ 静态页壳（消息页 聊天/联系人 合并切换、主页五卡空态、图片编辑器入口壳、默认液态玻璃 + 模拟器 SwiftShader 回退）（1 前端） | 5–8 | owner 决策已回写（G1/G2/方案 A/Pi） |
+| P1 | Rust workspace/迁移/测试/CI + dev compose + `PiRuntime` 适配器契约与 `FakePiRuntime`（1 后端） | 3–5 | — |
 | P2 | 后端：auth/用户/好友/会话/消息/同步/媒体（1 后端） | 5–7 | P1 迁移 |
 | P2 | 后端：群/朋友圈（1 后端） | 2–3 | 消息/同步 |
-| P2 | 后端：虚拟联系人控制面 + 触发 worker + 沙箱编排 + 网关 + 记忆/蒸馏（1–2 后端） | 8–10 | Pi/LLM 决策 |
-| P2 | 后端：sidecar 网关 + 实时发布 + 推送 outbox（1 后端/全栈） | 2–3 | MobileIMSDK 确认 |
-| P2 | Android：全部业务页面接通 + 图片/多图/分享/朋友圈/控制面板（1–2 前端） | 8–10 | 后端接口 |
-| P3 | 部署 82.156.99.214 + E2E 18 项 + 逐屏走查 S01–S14 + 性能/安全/soak + RC（全员） | 10–15 | P2 出口 |
-| 合计 | | **约 38–56 人日** | |
+| P2 | 后端：虚拟联系人控制面 + 触发 worker + 沙箱编排 + 网关 + 记忆/蒸馏 + P2 选定现成 agent CLI 接入（1–2 后端） | 8–10 | Pi CLI 选型、LLM 决策 |
+| P2 | 后端：sidecar 网关 + 实时发布 + 推送 outbox（1 后端/全栈） | 2–3 | MobileIMSDK 方案 A 已确认 |
+| P2 | Android：全部业务页面接通 + 图片/多图/分享/朋友圈/控制面板 + **图片编辑器 S15（+3–4）** + **主页五卡真实数据（+1–2）** + **消息页合并（+1）**（1–2 前端） | 12–18 | 后端接口 |
+| P3 | 部署 82.156.99.214 + E2E 18 项 + 逐屏走查 S01–S16 + 液态玻璃/SwiftShader 验证 + 主页五卡与消息页回归 + 性能/安全/soak + RC（全员） | 10–15 | P2 出口 |
+| 合计 | | **约 47–69 人日** | |
 
 > 注：人日为单人估算参考，不含 owner 决策等待时间；若只有 1 名工程师，建议严格按 P1→P2→P3 串行并优先完成虚拟联系人闭环（P2 的 5.1.8/5.1.9 可与 UI 页面并行推进）。

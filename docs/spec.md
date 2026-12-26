@@ -38,6 +38,8 @@
 3. **聊天基础设施**：采用成熟开源 IM SDK 的传输能力（推荐方案见 `architecture.md` ADR-003），消息真相源、业务、虚拟联系人全部在 Rust 核心。
 4. **虚拟联系人是一等用户**：不是特殊会话、不是 bot 字段，而是 `users` 表中的正式用户；对外表现与真人一致（头像、气泡、群成员、好友、朋友圈可见作者资料），除「只有创建者能让它开口、不能登录」外不设差异。
 5. **网络安全边界**：虚拟联系人的模型密钥只在宿主网关，沙箱内永远拿不到明文密钥。
+6. **默认液态玻璃（owner 2026-12-26）**：默认启用 mochi 液态玻璃材质（`mochiGlassMaterials`，按官方 demo 效果渲染 Tab 栏、工具栏、菜单、Sheet、Dialog 等浮层）；**仅当运行时检测到模拟器 SwiftShader（软件 GL）不可用时**在启动阶段回退为非玻璃材质，**真机始终保持液态玻璃**；页面/组件不得各自判断外观或玻璃，回退逻辑集中在 `core/ui` 一处并记录日志。
+7. **导航结构（owner 2026-12-26）**：底部 4 个 Tab —— **主页 / 消息 / 朋友圈 / 我的**。主页为 AI 建议卡片页（固定五卡，空态兜底，无演示数据，见 §7.5）；「消息」页合并聊天与联系人（顶部标题栏下方用 mochi 切换控件在 聊天/联系人 间切换，见 §5.1）；不再保留独立的「通讯录」底部 Tab。
 
 ## 2. 账号与认证
 
@@ -171,6 +173,16 @@ none --发送申请(虚拟联系人且未删除)--> accepted (auto_accepted=true
 ## 5. 会话与消息
 
 ### 5.1 功能列表
+
+**「消息」页结构（owner 2026-12-26 新增：聊天 + 联系人合并）**：
+
+- 底部 Tab 固定为 **主页 / 消息 / 朋友圈 / 我的**（共 4 个，见 §1 原则 7；主页规格见 §7.5）。
+- 「消息」页（`main/messages`）顶部标题栏（`MochiLargeTitleScaffold(title = "消息")`）**下方**放置 mochi 切换控件：`MochiSegmentedControl(["聊天","联系人"])` 或 `MochiTabRow(["聊天","联系人"])`（二选一，优先 `SegmentedControl` 的 2 项形态，与官方 demo 对齐）。
+- 「聊天」子页：会话列表（下表全部功能、搜索、筛选 全部/未读/群）。
+- 「联系人」子页：好友列表、好友申请、群列表、添加好友入口（§4、§6、S10）。
+- 默认选中「聊天」；两子页各自保留滚动位置、搜索词与筛选状态（`rememberSaveable`/DataStore）；底部「消息」Tab 的未读角标 = 会话未读总数 + 待处理好友申请数，「联系人」切换项上单独显示申请数 `MochiBadge`。
+- 平板/宽屏（≥840dp）保持 `MochiListDetailScaffold` 双栏：左栏为「消息」页（含切换控件），右栏为当前会话或联系人资料。
+- **「消息」页验收**：① 底部 Tab 仅 4 个且为 主页/消息/朋友圈/我的；② 进入消息页默认显示聊天列表；③ 点切换控件切到「联系人」再切回，两子页滚动位置/筛选不丢；④ 好友申请到达时角标联动；⑤ 不存在独立「通讯录」底部 Tab。
 
 | 功能 | 接口 | 说明 |
 |---|---|---|
@@ -349,6 +361,35 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 - 评论回复层级正确（`reply_to_comment_id`），删除父评论后子评论仍展示但引用标记为已删除。
 - 删除动态后从所有列表消失，直接访问 404。
 
+## 7.5 主页：AI 建议卡片（owner 新增，2026-12-26）
+
+- **定位**：底部第 1 个 Tab「主页」，RainChat 风格的 AI 建议卡片聚合页；**所有 UI 100% 使用 mochi 现成组件**；固定 5 张卡片，顺序不可变：① 智能日程 ② 待处理消息 ③ 今日总结 ④ 智能建议 ⑤ 智能控制。
+- **无演示数据（硬要求）**：任何构建（含 P1 静态壳与 P2/P3 上线版本）都**不得**用假数据/示例日程/示例消息/示例建议填充卡片；无真实数据或接口未接入时，每张卡片必须显示空状态。`showcase` 组件演示区不属于主页业务数据，不得被主页复用。
+- **卡片通用规范**：
+  - 卡片头像/标识一律使用 **mochi 图标**（`MochiLucideIcon` 承托于 `MochiListIconTile`）；**不得使用文字、首字母/文字头像、emoji 或自绘图形**；不得用 `MochiAvatar` 文字头像作为卡片标识。
+  - 每张卡片必须实现四态：**加载**（`MochiSkeleton` / `MochiActivityIndicator`）、**空态**（`MochiEmptyState` + 图标 + 文案，可带 1 个行动 `MochiButton`）、**错误态**（卡片内重试 `MochiButton` 或 `MochiToast`）、**有数据态**。
+  - 页面：`MochiLazyLargeTitleScaffold(title = "主页")` + `rememberMochiRefreshState`/`MochiRefreshIndicator` 下拉刷新 + 每卡 `MochiListCard` 垂直排列；固定 5 张始终可见（含空态），不折叠、不隐藏、不重排。
+  - 数据来源不得新增后端硬依赖：P2 由本地 Room 缓存 + 同步数据/规则推导 + 既有接口（`/sync/*`、`/conversations`、`/friends/requests`、`/virtual-contacts/mine`）提供；P3 可选 AI 汇总（取决于 LLM 决策）。
+
+| # | 卡片 | 图标（`MochiLucideIcon` 建议名） | 有数据态内容 | 数据来源 | 空态文案与行动 | 点击行为 |
+|---|---|---|---|---|---|---|
+| 1 | **智能日程** | `calendar-days` | 今日日程/约定条目（时间、标题、来源会话） | P2：基于本地/服务端已有消息与群公告的规则提取（含时间约定的消息）；P3 可选 AI 汇总（待 LLM 决策） | 「今天还没有日程」+ `MochiButton("去消息里看看")` → 切到消息 Tab | 点条目跳来源会话 |
+| 2 | **待处理消息** | `inbox` | 未读会话、被 @ 的消息、待处理好友申请 | 本地 Room + `/sync/*`（未读数、mentions、好友申请） | 「没有待处理的消息」 | 点条目跳会话/好友申请 |
+| 3 | **今日总结** | `sparkles` | 今日统计：收到/发出消息数、活跃会话数、AI 回复数、新动态数（`MochiStatRow`/`MochiStat`） | 本地缓存聚合（真实统计，零新接口） | 「今天还没有聊天记录」 | 展开今日摘要 |
+| 4 | **智能建议** | `lightbulb` | 基于真实上下文的建议动作 ≤ 3 条（回复某会话、查看新动态、调整某虚拟联系人 autoReply 等） | P2：规则推导（来自真实未读/@/好友申请/虚拟联系人状态）；P3 可选 AI（待 LLM 决策） | 「暂时没有建议」 | 点建议执行或跳转 |
+| 5 | **智能控制** | `sliders-horizontal` | 快捷控制：勿扰/免打扰概览、我的虚拟联系人（autoReply 概览）、创建虚拟联系人入口 | 本地设置 + `GET /virtual-contacts/mine` | 「还没有可控制的智能功能」+ `MochiButton("创建虚拟联系人")`（仅 Elite；非 Elite 显示说明） | 切换开关/跳转虚拟联系人列表 |
+
+- **状态机**：每卡 `loading → (empty | data | error)`；下拉刷新重新进入 loading；无数据时保持 empty，**永不回退到演示数据**；网络失败且有缓存时展示缓存 + 顶部 `MochiNotificationHost` 提示；无缓存则 error 态可重试。加载超过 3 秒超时进入 error/empty，不得骨架永久停留。
+- **空态 / 异常态**：P1 静态壳（未接后端）五卡全部显示空态；离线且无缓存时显示空态或错误重试，不崩溃；未登录不进入主页（走登录流程）。
+- **验收标准**：
+  1. 底部 Tab 共 4 个且顺序为 主页 / 消息 / 朋友圈 / 我的；登录后默认进入主页；
+  2. 主页固定展示 5 张卡片，顺序为 智能日程 / 待处理消息 / 今日总结 / 智能建议 / 智能控制，不可隐藏/重排；
+  3. 卡片头像/标识仅使用 `MochiLucideIcon`（`MochiListIconTile`），无任何文字头像/字母头像/emoji/自绘图形；
+  4. 全新账号、无网络、无任何数据时五卡全部显示空态，且代码/资源/接口响应中**不存在任何演示数据**（截图 + 代码审查 + 接口断言）；
+  5. 每张卡片均验证四态（release 不内置假数据；debug 可用注入开关模拟 loading/error）；
+  6. 有真实数据时：待处理消息计数与消息页未读/申请一致；今日总结统计值与本地/云端一致；智能控制开关生效并持久化；
+  7. 下拉刷新、卡片点击跳转、空态行动按钮均可用；平板/横屏不溢出，视觉与动效对齐 mochi 官方 demo（并排对照）。
+
 ## 8. 媒体与文件
 
 ### 8.1 功能列表
@@ -373,11 +414,25 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 - 对象键：`u/{uploader_id}/{purpose}/{attachment_id}/{sanitized_filename}`；服务端生成，忽略客户端路径。
 - 孤儿附件（`pending` 超过 24h）由清理任务标记 `deleted`。
 
-### 8.3 App 内图片编辑（mochi 缺口，等待 owner 决策）
+### 8.3 App 内图片编辑（owner 已决策：方案 C —— mochi 外壳 + 自写 Compose Canvas 画布，唯一特批豁免）
 
-- **现状**：mochi-compose 0.7.1 **没有**图片编辑组件（见 [mochi-components.md](mochi-components.md) §5 缺口清单；已通过仓库文档/源码检索核实：无裁剪、旋转、滤镜、涂鸦相关组件）。
-- **P1–P2 默认范围**：从系统照片选择器/文件选择器选图 →（可选）系统级裁剪/编辑入口 → 直接上传；**不在 App 内自写图片编辑器**。
-- **待决策选项**：(A) 砍掉 App 内编辑，仅系统选择器；(B) 允许引入一个成熟第三方图片编辑库（非 UI 框架，需 owner 批准）；(C) 豁免「不自写组件」约束，用 Compose Canvas 自研（不推荐，违背 100% mochi 硬约束）。决策前按 (A) 执行，不阻塞 P1/P2。
+- **决策（2026-12-26）**：mochi-compose 0.7.1 没有图片编辑组件（已核实）。owner 批准采用**方案 C**：编辑器所有外壳控件必须使用 mochi 现成组件（`MochiToolbarScaffold`、`MochiBottomToolbar`、`MochiBarGroup`/`MochiBarButton`/`MochiBarIconButton`、`MochiSegmentedControl`、`MochiChipGroup`/`MochiChip`、`MochiSlider`/`MochiIntensitySlider`、`MochiColorPickerSheet`、`MochiLoadingButton`、`MochiDialog`、`MochiToastHost`、`MochiActivityIndicator`、`MochiTitleBar`），**仅编辑画布**（裁剪框、涂鸦笔迹、预览合成）为自写 Compose Canvas；该豁免**唯一且限定**在 `app/feature/media/editor/canvas/` 包内（含纯位图运算 `EditorBitmapOps`），其余任何 UI 仍必须 100% mochi；不得引入第三方图片编辑库。组件映射与豁免边界见 [mochi-components.md](mochi-components.md) §3.1 / §6 G1。
+- **入口**：① 聊天 `MochiComposerBar` 选图后的附件预览（`MochiRemovableChip` / `MochiEditableGrid` 项）提供「编辑」动作；② 朋友圈发布页已选图片（`MochiEditableGrid` 项 `MochiContextMenu` →「编辑」）；③ 头像选择（我的资料、虚拟联系人创建/编辑）。系统 Photo Picker 选图后进入「预览/编辑」确认层，可跳过编辑直接发送/上传。
+- **能力**：
+  - **裁剪**：自由比例 + 1:1 / 4:3 / 16:9 预设（`MochiSegmentedControl`），可拖动/缩放裁剪框；支持 90° 旋转（顺时针）与水平翻转；重置。
+  - **滤镜**：预设滤镜（原图、黑白、暖色、冷色、胶片、鲜艳等 ≥ 5 个，`MochiChipGroup` + `MochiChip` 选择），强度 0–100%（`MochiIntensitySlider`）；导出时栅格化。
+  - **涂鸦**：自由画笔（`MochiSlider` 调粗细 2–40px；`MochiColorPickerSheet` 或预设色 `MochiChip` 选色）、撤销/重做（≥ 20 步）、清空；涂鸦叠加在裁剪+滤镜结果之上。
+  - **非破坏性**：仅编辑会话内生效；取消/返回丢弃未保存更改；原图不被覆盖。
+  - **导出规格**：长边 ≤ 2560px；JPEG（质量 90；透明图转 PNG）或原格式 PNG/WebP；≤ 20 MiB；自动应用 EXIF 方向并**剥离 GPS/设备等隐私 EXIF**；导出生成新临时文件后走统一上传流程（`POST /media/uploads`）。
+- **交互流程**：选图 → 编辑器（`MochiToolbarScaffold` 顶栏：取消 / 撤销 / 重做 / 完成；底部 `MochiBottomToolbar` + `MochiSegmentedControl` 切换 裁剪 / 滤镜 / 涂鸦，对应工具面板位于底部控件区）→ 点击完成（`MochiLoadingButton`，导出中 `MochiActivityIndicator`）→ 回到附件预览 / 发布草稿；存在未保存改动时返回弹 `MochiDialog`（放弃 / 继续编辑）。
+- **空态 / 异常态**：解码失败或损坏图 → `MochiToast` 提示并保留原图；超大图（> 40MP）先降采样再编辑，降采样失败提示不支持；URI 权限失效 → 提示重新选择图片；导出失败（磁盘/内存不足）→ `MochiToast` 并保留编辑会话可重试；切后台/进程被杀 → 丢弃未保存编辑（不保留草稿，原图仍可发送/上传）。
+- **验收标准**：
+  1. 上述三个入口均可进入编辑器；取消不产生任何附件/消息；完成后仅在附件预览出现编辑后的新文件；
+  2. 裁剪/旋转/翻转/≥5 种滤镜及强度/涂鸦（颜色、粗细、撤销 ≥ 20 步、清空）结果正确；退出重进时原图未被覆盖；
+  3. 导出文件长边 ≤ 2560、≤ 20 MiB，EXIF 中无 GPS 字段；发送/发布后接收方拿到的是编辑后的图片；
+  4. 中端真机 12MP 图片完成一次「裁剪 + 滤镜 + 涂鸦 + 导出」P95 ≤ 10 秒；
+  5. UI 合规：编辑器除 `app/feature/media/editor/canvas/` 画布外 100% 使用 mochi 组件；CI 豁免白名单仅该目录；无第三方图片编辑库依赖；
+  6. 旋转屏幕/Activity 重建不崩溃（画布状态可丢失但需可重新进入）；`LocalMochiReduceMotion` 下工具切换无动画直切。
 
 ### 8.4 验收标准
 
@@ -457,7 +512,7 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 ### 9.7 执行后端（Docker 沙箱）
 
 - **独立沙箱**：每个虚拟联系人独占一个 Docker 容器（`zakchat-vc-{contact_id}`），首次触发或创建者操作时懒启动；空闲 15 分钟自动停止（`SANDBOX_IDLE_TIMEOUT=900`），下次触发懒重启（冷启动目标 ≤ 10s，P95）；工作目录 `/workspace` 使用按联系人隔离的持久卷。
-- **运行时**：容器内为 Pi 运行时（`pi-runtime` 适配器，镜像 `zakchat/sandbox-pi:<tag>`，构建定义位于 `infra/sandbox/`）+ 可选工具（bash、文件读写、受限 HTTP 抓取）。Pi 的具体二进制/协议待 owner 确认（见 §14）；本文档以适配器契约约束：输入一个 JSON Run 请求（NDJSON 事件流出 `thought`/`tool_call`/`tool_result`/`final`），通过宿主网关调用模型。
+- **运行时**：容器内为 Pi 运行时（`pi-runtime` 适配器，镜像 `zakchat/sandbox-pi:<tag>`，构建定义位于 `infra/sandbox/`）+ 可选工具（bash、文件读写、受限 HTTP 抓取）。owner 已决策（2026-12-26）：**使用现成 agent CLI** 实现 agent 循环，具体 CLI 选型在 P2 确定；P1 冻结并保留 `pi-runtime` 适配器契约（输入 JSON RunRequest；输出 NDJSON 事件流 `thought`/`tool_call`/`tool_result`/`final`；经宿主网关调用模型），P1 以 fake runtime 跑通链路。无论最终选型为何，都必须由适配器封装并满足：沙箱内不持有模型密钥、工具集受 `allowTools` 控制、只通过 `GATEWAY_URL` 访问模型、不直连公网、不把 CLI 自带 API key 或登录态写入镜像/容器。
 - **网络白名单**：沙箱仅接入内部网络 `zakchat_sandbox`（`internal: true`，无外网路由），唯一可达目标是宿主 `sandbox-gateway`；所有外网访问必须经 `sandbox-gateway` 代理，按「全局白名单 + 联系人 `network_allowlist`」逐域名校验（默认仅允许 LLM 提供方域名；`bash` 的 curl/wget 同样只能走代理）。
 - **密钥只留宿主网关**：沙箱环境变量只有 `VC_ID`、`SANDBOX_TOKEN`（短时 JWT，aud=sandbox-gateway，sub=contact_id，exp ≤ 15m，含 run_id）、`GATEWAY_URL`、`WORKSPACE=/workspace`；模型 API key、数据库密码、Redis 密码、IM SDK 密钥等全部只在宿主 `sandbox-gateway` / `api` 容器内。沙箱内任何文件、环境变量、日志均不含真实密钥。
 - **工具注册**：始终可用：`memory_search`、`reply`（结构化最终回复）。`allowTools=true` 时额外注册：`bash`（容器内非 root、受限 shell，禁 `sudo`）、`http_fetch`（经网关白名单代理）、`workspace_read`/`workspace_write`（`/workspace` 内）、`memory_save`（写 `source='ai'` 记忆）。`allowTools=false` 时工具列表为空，仅对话 + 记忆。
@@ -668,8 +723,8 @@ friend override 字段(非 NULL) > default policy 字段 > 代码默认值(auto_
 
 | 类别 | 要求 |
 |---|---|
-| 兼容性 | Android 6.0+（minSdk 23），compileSdk 36，Kotlin 2.3；mochi 0.7.1；深色/浅色与旧系统玻璃回退由 mochi 处理；横屏/平板适配（`MochiTabScaffold` 在 ≥600dp 自动 NavigationRail，`MochiListDetailScaffold` ≥840dp）。 |
-| 视觉与动效验收 | **效果对齐 mochi 官方 demo app**（`mochi-showcase`、`example` 及官方 demo APK）：每屏在真实设备/模拟器上并排对照官方 demo 对应页面，组件用法、动效（弹簧/过渡/玻璃回退/Liquid Glass 行为）、排版密度与完成度一致；不得出现「能用但明显低于官方 demo 质感」的页面；P3 逐屏走查按 `mochi-components.md` §7 与 `roadmap.md` P3 清单执行。 |
+| 兼容性 | Android 6.0+（minSdk 23），compileSdk 36，Kotlin 2.3；mochi 0.7.1；深色/浅色与旧系统玻璃回退由 mochi 处理；底部 4 Tab（主页/消息/朋友圈/我的）；横屏/平板适配（`MochiTabScaffold` 在 ≥600dp 自动 NavigationRail，`MochiListDetailScaffold` ≥840dp）。 |
+| 视觉与动效验收 | **效果对齐 mochi 官方 demo app**（`mochi-showcase`、`example` 及官方 demo APK）：每屏在真实设备/模拟器上并排对照官方 demo 对应页面，组件用法、动效（弹簧/过渡/玻璃回退/Liquid Glass 行为）、排版密度与完成度一致；不得出现「能用但明显低于官方 demo 质感」的页面；**默认启用 mochi 液态玻璃（`mochiGlassMaterials`，按官方 demo 效果），仅当运行时检测到模拟器 SwiftShader 不可用时启动阶段回退为非玻璃材质，真机始终保持液态玻璃**；P3 逐屏走查按 `mochi-components.md` §8 与 `roadmap.md` P3 清单执行。 |
 | 性能 | 冷启动到会话列表首帧（有缓存）≤ 1.5s；消息列表滑动 60fps（Jank < 1%）；发送到本机乐观渲染 ≤ 100ms；推送在线送达 P95 ≤ 1.5s；虚拟联系人回复 P95 ≤ 8s（环境正常，见 §9.12）。 |
 | 可靠性 | 消息至少一次投递 + 幂等去重 = 有效恰好一次；服务端持久化成功后才返回 201；离线消息不丢（sync 游标）；服务与数据库崩溃后 outbox 可恢复。 |
 | 安全 | HTTPS（TLS 1.2+）；密码 Argon2id；refresh token 哈希存储 + 轮换 + 重用检测；最小权限；沙箱隔离与密钥边界（§9.7）；接口统一鉴权与对象级授权；上传类型/大小校验；防 IDOR（所有资源查询带成员/所有权检查）；请求限流（登录 10/min/IP+账号、消息 60/min/用户、媒体签名 60/h、sandbox exec 30/min）。 |
@@ -681,19 +736,31 @@ friend override 字段(非 NULL) > default policy 字段 > 代码默认值(auto_
 
 - **不做**：端到端加密（P0–P3 使用传输层加密 + 服务端可检索存储，便于记忆与多端；E2EE 作为后续评估项）、语音/视频通话、直播/短视频、红包/支付、小程序、Web/iOS 客户端（P3 仅 Android）。
 - **不做**：虚拟联系人主动发起好友申请、主动私聊非好友、主动发朋友圈；虚拟联系人拥有自己的设备/登录态。
-- **待 owner 决策前不做**：App 内图片编辑（裁剪/旋转/滤镜/涂鸦）、应用内相机拍摄 UI、语音消息录制/播放、视频消息（见 `mochi-components.md` §5；当前按「系统选择器/系统能力」方案，不自写组件）。
+- **已决策（2026-12-26）**：App 内图片编辑采用方案 C（mochi 外壳 + 自写 Compose Canvas 画布，唯一特批豁免，见 §8.3）；图片加载允许 Coil 仅作非 UI 基础设施；实时通信采用 MobileIMSDK 方案 A（S2C 唤醒通道）；沙箱 Pi 运行时使用现成 agent CLI（选型 P2 定）。
+- **待 owner 决策前不做**：应用内相机拍摄 UI（G4）、语音消息录制/播放（G5）、视频消息（G6）、二维码/扫码（G7）、文件内嵌预览（G8）等（见 [mochi-components.md](mochi-components.md) §6；当前按「系统选择器/系统能力」执行，不自写组件）。
 - **P2 简化**：群邀请无需对方同意（直接拉入）；Elite 仅后台开通；朋友圈不含视频；账号注册不含短信/邮箱验证码（上线前可补）。
 - **明确延后**：消息编辑、消息转发（P2 用 `MochiShareSheet` 选好友转发，接口复用发送消息）、消息搜索（服务端全文检索）、端到端加密、厂商离线推送完整接入（P3 先接一个通道并保留 no-op/log 提供方）、管理后台。
 
-## 14. 待 owner 确认问题
+## 14. owner 决策记录与待确认问题
 
-1. **Pi 运行时**：`Pi` 具体指哪个运行时/二进制或镜像？是否基于某开源 agent CLI？我们按其 CLI/JSONL 或 HTTP 契约在 `infra/sandbox/` 封装适配器，需要提供来源/版本/调用方式与是否支持 `thought`/工具事件流。
-2. **模型供应商与配额**：使用哪家 LLM（或 OpenAI 兼容网关）？模型名、上下文窗口、是否支持工具调用/视觉（图片消息是否需要模型看图）、每联系人/每日 token 预算与限流策略。
-3. **Elite 开通方式**：P2 阶段是否仅通过数据库/运维脚本设置 `users.is_elite=true`？编辑/删除权限在 Elite 被撤销后是否保留（当前规格：保留，仅创建需要 Elite）。
-4. **mochi 缺口决策**（详见 `mochi-components.md` §5）：App 内图片编辑、相机拍摄 UI、语音消息、Coil 图片加载库作为非 UI 基础设施、二维码/扫码等是否允许引入第三方库或改为系统能力；当前默认按“系统选择器/系统能力 + 不做编辑”执行。
-5. **离线推送通道**：国内厂商推送（华为/小米/OPPO/vivo/荣耀）与 FCM 的账号/证书由谁提供、先接哪一家？是否接受 P3 之前以「下次打开/重连拉取」兜底（无离线通知）。
-6. **MobileIMSDK 版本与部署形态**：是否接受方案 A（Android 用 MobileIMSDK 官方 SDK + Java/Netty 网关 sidecar，限定为 S2C 推送/唤醒通道，REST + Postgres 为消息真相源）？生产是否要启用 TCP TLS（证书与 8901 端口规划），还是先由内网/VPN/反代保护？
-7. **服务器 82.156.99.214 条件**：是否允许直接暴露 80/443、8901 端口？是否已有域名与 TLS 证书？CPU/内存/磁盘规格（决定 sandbox 并发上限与 `--cpus/--memory`）、是否有对象存储（COS/OSS）可用或先用本地 MinIO。
-8. **注册与账号**：P2 是否只开放用户名+密码注册（无短信/邮箱验证）？是否需要邀请码？
-9. **群规则**：拉人是否免对方同意？虚拟联系人每群上限 10、群成员上限 500 是否合适？
-10. **数据保留**：虚拟联系人删除后控制面数据 30 天物理清理、普通用户软删保留策略是否符合预期？
+### 14.1 已确认（owner，2026-12-26）
+
+1. **mochi 缺口 G1 — App 内图片编辑 = 方案 C（特批豁免）**：mochi 外壳控件（toolbar / bottom toolbar / sheet / slider / intensity-slider / chip / segmented / color-picker / dialog / toast）+ **自写 Compose Canvas 编辑画布**；这是**唯一**被特批的自写组件范围，严格限定在 `app/feature/media/editor/canvas/` 包内，其余 UI 仍 100% mochi，禁止引入第三方图片编辑库。规格见 §8.3，组件映射见 `mochi-components.md` §3.1 / §6 G1，排期见 `roadmap.md` P2。
+2. **mochi 缺口 G2 — 图片加载 = 允许 Coil（仅非 UI 基础设施）**：Coil 只做下载/解码/缓存为 `ImageBitmap`（或 `Painter`），展示一律走 mochi 内容槽（`MochiProgressiveImage` / `MochiLightbox` / `MochiCarousel` / `MochiEditableGrid` / `MochiAvatar` 等），不得用 Coil 自带 UI 组件替代 mochi 控件。
+3. **实时通信 = MobileIMSDK 方案 A 确认**：Android 使用 MobileIMSDK 官方 SDK（`MobileIMSDK4a_tcp`）+ 服务端 Java/Netty sidecar（`MobileIMSDKServer_Open`），**仅作 S2C 唤醒/推送通道**；消息真相源为 Rust REST + PostgreSQL + `sync_events` 游标拉取（详见 `architecture.md` ADR-003）。版本锁定 v6.4 开源版（Apache-2.0）。**生产 TCP TLS 与端口细节仍待定**（见 §14.2）。
+4. **沙箱 Pi 运行时 = 使用现成 agent CLI**：具体 CLI 选型在 **P2** 确定；**P1 保留并冻结 `pi-runtime` 适配器契约**（JSON RunRequest 输入 / NDJSON 事件流输出，fake runtime 跑通链路）。约束：CLI 必须被适配器封装、沙箱内无模型密钥、工具受 `allowTools` 控制、仅经 `GATEWAY_URL` 访问模型（详见 §9.7、`architecture.md` ADR-007）。
+5. **默认启用 mochi 液态玻璃（2026-12-26）**：根 `MochiTheme(materials = mochiGlassMaterials(...))` 默认开启，按官方 demo 效果；仅当运行时检测到模拟器 SwiftShader 不可用时在启动阶段回退为非玻璃材质（`MochiMaterials()`），真机始终保持液态玻璃；页面不得做外观/玻璃分支。规格见 §1 原则 6、§12，组件接线见 `mochi-components.md` §1、`architecture.md` ADR-010。
+6. **新增主页 Tab：AI 建议卡片页（2026-12-26）**：RainChat 风格，UI 全部 mochi 组件；固定五卡（顺序：智能日程 / 待处理消息 / 今日总结 / 智能建议 / 智能控制）；每卡必须有加载/空/错误/数据四态；头像/标识只用 mochi 图标（`MochiLucideIcon` + `MochiListIconTile`），不用文字头像；**无演示数据**。规格见 §7.5，映射见 `mochi-components.md` S16。
+7. **聊天与联系人合并为「消息」页（2026-12-26）**：底部 Tab 改为 **主页 / 消息 / 朋友圈 / 我的**；「消息」页顶部标题栏下方放 mochi 切换控件（`MochiSegmentedControl` 或 `MochiTabRow`）在 聊天/联系人 间切换，各自保留滚动/筛选状态。规格见 §5.1，映射见 `mochi-components.md` S03/S04/S10。
+
+### 14.2 仍待 owner 确认（保持待定）
+
+1. **模型供应商与配额**：使用哪家 LLM（或 OpenAI 兼容网关）？模型名、上下文窗口、是否支持工具调用/视觉（图片消息是否需要模型看图）、embedding 维度（当前迁移预留 `VECTOR(1536)`）、每联系人/每日 token 预算与限流策略。
+2. **Elite 开通方式**：P2 阶段是否仅通过数据库/运维脚本设置 `users.is_elite=true`？编辑/删除权限在 Elite 被撤销后是否保留（当前规格：保留，仅创建需要 Elite）。
+3. **mochi 其余缺口决策**（`mochi-components.md` §6，G1/G2 已决）：**G3** 附件 tray 组合（默认用发布库组件等价组合，不走 example 私有 helper）、**G4** 应用内相机（默认系统相机 Intent）、**G10** Compose 布局原语边界（默认按 P1 开工）、**G5–G9 / G11**（语音、视频、二维码、文件内嵌预览、地图、权限引导，默认不做/系统能力）；如 owner 有不同意见请逐项批注。
+4. **离线推送通道**：国内厂商推送（华为/小米/OPPO/vivo/荣耀）与 FCM 的账号/证书由谁提供、先接哪一家？是否接受 P3 之前以「下次打开/重连拉取」兜底（无离线通知）。
+5. **MobileIMSDK TLS 与部署细节**：生产是否启用 TCP TLS（证书与 8901 端口规划），还是先由内网/反代保护？single-host 部署的 sidecar 资源上限（默认 384MB）确认。
+6. **服务器 82.156.99.214 条件**：是否允许直接暴露 80/443、8901 端口？是否已有域名与 TLS 证书？CPU/内存/磁盘规格（决定 sandbox 并发上限与 `--cpus/--memory`）、是否有对象存储（COS/OSS）可用或先用本地 MinIO。
+7. **注册与账号**：P2 是否只开放用户名+密码注册（无短信/邮箱验证）？是否需要邀请码？
+8. **群规则**：拉人是否免对方同意？虚拟联系人每群上限 10、群成员上限 500 是否合适？
+9. **数据保留**：虚拟联系人删除后控制面数据 30 天物理清理、普通用户软删保留策略是否符合预期？

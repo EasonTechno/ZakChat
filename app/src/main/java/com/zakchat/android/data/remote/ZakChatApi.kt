@@ -42,6 +42,13 @@ class ApiException(
     cause: Throwable? = null,
 ) : Exception(message, cause)
 
+/** 邮箱验证码发送结果（/auth/email-code）。 */
+data class EmailCodeResult(
+    val sent: Boolean,
+    val expiresIn: Int,
+    val resendAfter: Int,
+)
+
 /** 注册 / 登录成功后的远端会话（TokenPair + SelfUserView）。 */
 data class AuthSessionResult(
     val user: UserProfile,
@@ -59,7 +66,10 @@ data class AuthSessionResult(
 interface ZakChatApi {
     val baseUrl: String
     suspend fun health(): Result<Unit>
-    suspend fun registerEmail(email: String, password: String, device: JSONObject): Result<AuthSessionResult>
+    suspend fun sendEmailCode(email: String, purpose: String): Result<EmailCodeResult>
+    suspend fun forgotPassword(email: String): Result<Unit>
+    suspend fun resetPassword(email: String, code: String, newPassword: String): Result<Unit>
+    suspend fun registerEmail(email: String, password: String, device: JSONObject, code: String? = null): Result<AuthSessionResult>
     suspend fun loginEmail(email: String, password: String, device: JSONObject): Result<AuthSessionResult>
     suspend fun fetchProfile(): Result<UserProfile>
     suspend fun updateMeProfile(
@@ -112,7 +122,10 @@ class HttpZakChatApi(
         val code = err?.optString("code")?.takeIf { it.isNotBlank() }
         val rawMessage = err?.optString("message")?.takeIf { it.isNotBlank() }
         return ApiException(
-            message = rawMessage ?: "请求失败（HTTP $status）",
+            message = rawMessage ?: when (status) {
+                429 -> "操作过于频繁，请稍后再试"
+                else -> "请求失败（HTTP $status）"
+            },
             code = code,
             status = status,
         )
@@ -187,16 +200,47 @@ class HttpZakChatApi(
     }
 
     override suspend fun health(): Result<Unit> = call {
-        request("GET", "/api/v1/health", auth = false)
+        // 服务端健康检查位于根路径 /healthz（/api/v1 下为业务接口）
+        request("GET", "/healthz", auth = false)
         Unit
     }
 
     // ------------------------------------------------------------------ Auth / Me
 
-    override suspend fun registerEmail(email: String, password: String, device: JSONObject): Result<AuthSessionResult> = call {
+    override suspend fun sendEmailCode(email: String, purpose: String): Result<EmailCodeResult> = call {
+        val body = JSONObject().apply {
+            put("email", email)
+            put("purpose", purpose)
+        }
+        val json = request("POST", "/api/v1/auth/email-code", body, auth = false)
+        EmailCodeResult(
+            sent = json.optBoolean("sent", true),
+            expiresIn = json.optInt("expires_in", 600),
+            resendAfter = json.optInt("resend_after", 60),
+        )
+    }
+
+    override suspend fun forgotPassword(email: String): Result<Unit> = call {
+        val body = JSONObject().apply { put("email", email) }
+        request("POST", "/api/v1/auth/password/forgot", body, auth = false)
+        Unit
+    }
+
+    override suspend fun resetPassword(email: String, code: String, newPassword: String): Result<Unit> = call {
+        val body = JSONObject().apply {
+            put("email", email)
+            put("code", code)
+            put("new_password", newPassword)
+        }
+        request("POST", "/api/v1/auth/password/reset", body, auth = false)
+        Unit
+    }
+
+    override suspend fun registerEmail(email: String, password: String, device: JSONObject, code: String?): Result<AuthSessionResult> = call {
         val body = JSONObject().apply {
             put("email", email)
             put("password", password)
+            if (!code.isNullOrBlank()) put("code", code)
             put("device", device)
         }
         parseAuth(request("POST", "/api/v1/auth/register", body, auth = false))

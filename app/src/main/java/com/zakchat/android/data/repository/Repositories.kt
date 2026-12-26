@@ -23,6 +23,7 @@ import com.zakchat.android.data.model.VirtualFriendRequest
 import com.zakchat.android.data.model.VirtualLogEntry
 import com.zakchat.android.data.model.VirtualLogKind
 import com.zakchat.android.data.model.VirtualMemory
+import com.zakchat.android.data.remote.EmailCodeResult
 import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 
@@ -37,7 +38,11 @@ sealed interface AuthState {
 interface AuthRepository {
     val profile: StateFlow<UserProfile>
     val state: StateFlow<AuthState>
-    suspend fun register(email: String, password: String): Result<Unit>
+    suspend fun sendEmailCode(email: String, purpose: String): Result<EmailCodeResult>
+    /** 找回密码：优先 /auth/email-code(reset_password)，旧服务端回落 /auth/password/forgot。 */
+    suspend fun requestPasswordResetCode(email: String): Result<EmailCodeResult>
+    suspend fun resetPassword(email: String, code: String, newPassword: String): Result<Unit>
+    suspend fun register(email: String, password: String, code: String = ""): Result<Unit>
     suspend fun login(email: String, password: String): Result<Unit>
     suspend fun logout()
     suspend fun updateProfile(transform: (UserProfile) -> UserProfile): UserProfile

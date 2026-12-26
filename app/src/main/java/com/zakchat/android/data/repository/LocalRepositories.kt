@@ -47,6 +47,7 @@ import com.zakchat.android.data.model.VirtualMemory
 import com.zakchat.android.data.model.VirtualRequestDirection
 import com.zakchat.android.data.remote.ApiException
 import com.zakchat.android.data.remote.AuthSessionResult
+import com.zakchat.android.data.remote.EmailCodeResult
 import com.zakchat.android.data.remote.ZakChatApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -193,12 +194,47 @@ class LocalAuthRepository(private val store: LocalStore, private val api: ZakCha
         )
     }
 
-    override suspend fun register(email: String, password: String): Result<Unit> = withContext(Dispatchers.IO) {
+    override suspend fun sendEmailCode(email: String, purpose: String): Result<EmailCodeResult> = withContext(Dispatchers.IO) {
+        val cleanEmail = email.trim().lowercase(Locale.ROOT)
+        validateEmail(cleanEmail)?.let { return@withContext Result.failure(IllegalArgumentException(it)) }
+        api.sendEmailCode(cleanEmail, purpose)
+    }
+
+    override suspend fun requestPasswordResetCode(email: String): Result<EmailCodeResult> = withContext(Dispatchers.IO) {
+        val cleanEmail = email.trim().lowercase(Locale.ROOT)
+        validateEmail(cleanEmail)?.let { return@withContext Result.failure(IllegalArgumentException(it)) }
+        val sent = api.sendEmailCode(cleanEmail, "reset_password")
+        val error = sent.exceptionOrNull()
+        if (sent.isSuccess) {
+            sent
+        } else if (error is ApiException && (error.status == 404 || error.status == 405 || error.code == "not_found")) {
+            // 旧服务端没有 /auth/email-code：回落到 /auth/password/forgot
+            api.forgotPassword(cleanEmail).map { EmailCodeResult(sent = true, expiresIn = 600, resendAfter = 60) }
+        } else {
+            sent
+        }
+    }
+
+    override suspend fun resetPassword(email: String, code: String, newPassword: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanEmail = email.trim().lowercase(Locale.ROOT)
+        validateEmail(cleanEmail)?.let { return@withContext Result.failure(IllegalArgumentException(it)) }
+        val cleanCode = code.trim()
+        if (cleanCode.length != 6 || !cleanCode.all { it.isDigit() }) {
+            return@withContext Result.failure(IllegalArgumentException("请输入 6 位邮箱验证码"))
+        }
+        if (newPassword.length !in 8..72) {
+            return@withContext Result.failure(IllegalArgumentException("密码长度需为 8–72 位"))
+        }
+        api.resetPassword(cleanEmail, cleanCode, newPassword)
+    }
+
+    override suspend fun register(email: String, password: String, code: String): Result<Unit> = withContext(Dispatchers.IO) {
         val cleanEmail = email.trim().lowercase(Locale.ROOT)
         validateEmail(cleanEmail)?.let { return@withContext Result.failure(IllegalArgumentException(it)) }
         if (password.length !in 8..72) return@withContext Result.failure(IllegalArgumentException("密码长度需为 8–72 位"))
+        val cleanCode = code.trim()
         mutex.withLock {
-            api.registerEmail(cleanEmail, password, buildDevice()).mapCatching { session ->
+            api.registerEmail(cleanEmail, password, buildDevice(), code = cleanCode.takeIf { it.isNotEmpty() }).mapCatching { session ->
                 if (session.accessToken.isBlank()) throw ApiException("服务端未返回登录令牌")
                 val initialProfile = session.user.copy(email = session.email.ifBlank { cleanEmail }, profileCompleted = false)
                 persistSession(session, initialProfile)

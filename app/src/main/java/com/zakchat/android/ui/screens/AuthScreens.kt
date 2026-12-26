@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -28,13 +29,16 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.data.remote.ApiException
+import com.zakchat.android.data.remote.EmailCodeResult
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalToast
 import com.zakchat.android.ui.glue.MochiAvatarFor
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import ui.feice.mochi.basic.MochiBarButton
 import ui.feice.mochi.basic.MochiButton
 import ui.feice.mochi.basic.MochiButtonStyle
+import ui.feice.mochi.basic.MochiEmptyState
 import ui.feice.mochi.basic.MochiListTextFieldRow
 import ui.feice.mochi.basic.MochiLoadingButton
 import ui.feice.mochi.basic.MochiPageControl
@@ -74,8 +78,15 @@ internal fun authErrorMessage(error: Throwable?): String {
             "invalid_credentials" -> "邮箱或密码错误"
             "virtual_login_forbidden" -> "虚拟联系人账号不能登录"
             "account_disabled" -> "账号已注销或禁用"
+            "code_invalid" -> "验证码错误，请检查后重试"
+            "code_expired" -> "验证码已过期，请重新获取"
+            "code_too_many_attempts" -> "验证码尝试次数过多，请重新获取"
+            "rate_limited", "too_many_requests" -> "操作过于频繁，请稍后再试"
             "validation_error" -> error.message.ifBlank { "输入内容不合法" }
-            else -> error.message.ifBlank { "请求失败（HTTP ${error.status}）" }
+            else -> when {
+                error.status == 429 -> "操作过于频繁，请稍后再试"
+                else -> error.message.ifBlank { "请求失败（HTTP ${error.status}）" }
+            }
         }
         is IOException -> "无法连接服务端，请检查网络或服务端地址（设置 → 服务端）"
         else -> error.message ?: fallback
@@ -84,24 +95,67 @@ internal fun authErrorMessage(error: Throwable?): String {
 
 private fun normalizeEmailInput(raw: String): String = raw.trim().lowercase(Locale.ROOT)
 
-// ------------------------------------------------------------------ 登录 / 注册入口
+private fun isCodeEndpointMissing(error: Throwable?): Boolean =
+    error is ApiException && (error.status == 404 || error.status == 405 || error.code == "not_found")
 
+/** 验证码倒计时：每秒减一。 */
 @Composable
-fun AuthScreen() {
-    var mode by rememberSaveable { mutableIntStateOf(0) } // 0 登录，1 注册分步引导
-    if (mode == 0) {
-        LoginView(onRegister = { mode = 1 })
-    } else {
-        RegisterWizard(onLogin = { mode = 0 })
+private fun rememberCooldownTicker(cooldown: Int, onTick: (Int) -> Unit) {
+    LaunchedEffect(cooldown) {
+        if (cooldown > 0) {
+            delay(1000)
+            onTick((cooldown - 1).coerceAtLeast(0))
+        }
     }
 }
 
 @Composable
-private fun LoginView(onRegister: () -> Unit) {
+private fun AuthErrorRow(title: String, message: String) {
+    MochiListSection {
+        MochiListRow(
+            title = title,
+            subtitle = message,
+            leading = { MochiLucideIcon("circle-alert", tint = MochiTheme.colorScheme.error) },
+        )
+    }
+}
+
+// ------------------------------------------------------------------ 登录 / 注册 / 找回密码入口
+
+@Composable
+fun AuthScreen() {
+    // 0 登录，1 注册分步引导，2 忘记密码 / 找回密码
+    var mode by rememberSaveable { mutableIntStateOf(0) }
+    var prefilledEmail by rememberSaveable { mutableStateOf("") }
+    when (mode) {
+        0 -> LoginView(
+            initialEmail = prefilledEmail,
+            onRegister = {
+                prefilledEmail = ""
+                mode = 1
+            },
+            onForgot = {
+                prefilledEmail = ""
+                mode = 2
+            },
+        )
+        1 -> RegisterWizard(onLogin = { mode = 0 })
+        else -> ForgotPasswordWizard(
+            onBack = { mode = 0 },
+            onDone = { email ->
+                prefilledEmail = email
+                mode = 0
+            },
+        )
+    }
+}
+
+@Composable
+private fun LoginView(initialEmail: String, onRegister: () -> Unit, onForgot: () -> Unit) {
     val graph = LocalGraph.current
     val toast = LocalToast.current
     val scope = rememberCoroutineScope()
-    var email by rememberSaveable { mutableStateOf("") }
+    var email by rememberSaveable(initialEmail) { mutableStateOf(initialEmail) }
     var password by rememberSaveable { mutableStateOf("") }
     var submitting by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -159,15 +213,7 @@ private fun LoginView(onRegister: () -> Unit) {
                 )
             }
 
-            error?.let { message ->
-                MochiListSection {
-                    MochiListRow(
-                        title = "登录失败",
-                        subtitle = message,
-                        leading = { MochiLucideIcon("circle-alert", tint = MochiTheme.colorScheme.error) },
-                    )
-                }
-            }
+            error?.let { message -> AuthErrorRow(title = "登录失败", message = message) }
 
             MochiLoadingButton(
                 onClick = { submit() },
@@ -176,6 +222,13 @@ private fun LoginView(onRegister: () -> Unit) {
                 enabled = email.isNotBlank() && password.isNotBlank() && !submitting,
                 modifier = Modifier.fillMaxWidth(),
             )
+            MochiButton(
+                onClick = onForgot,
+                style = MochiButtonStyle.Text,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("忘记密码？找回密码")
+            }
             MochiButton(
                 onClick = onRegister,
                 style = MochiButtonStyle.Text,
@@ -188,19 +241,29 @@ private fun LoginView(onRegister: () -> Unit) {
     }
 }
 
-// ------------------------------------------------------------------ 注册分步引导（邮箱 → 密码 → 昵称 → 头像）
+// ------------------------------------------------------------------ 注册分步引导（邮箱 → 验证码 → 密码 → 昵称 → 头像）
 
 @Composable
 private fun RegisterWizard(onLogin: () -> Unit) {
     val graph = LocalGraph.current
+    val toast = LocalToast.current
     val scope = rememberCoroutineScope()
-    var step by rememberSaveable { mutableIntStateOf(0) } // 0 邮箱，1 密码；昵称/头像在强制资料页继续（第 3、4 步）
+    // 0 邮箱，1 验证码，2 密码；昵称/头像在强制资料页继续（第 4、5 步）
+    var step by rememberSaveable { mutableIntStateOf(0) }
     var email by rememberSaveable { mutableStateOf("") }
+    var code by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
     var confirm by rememberSaveable { mutableStateOf("") }
     var submitting by remember { mutableStateOf(false) }
+    var sendingCode by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var guideDismissedStep by rememberSaveable { mutableIntStateOf(-1) }
+    var codeInfo by remember { mutableStateOf<EmailCodeResult?>(null) }
+    var cooldown by rememberSaveable { mutableIntStateOf(0) }
+    // 旧服务端尚未上线 /auth/email-code 时兼容直接继续；服务端同步后将强制校验 6 位验证码
+    var verificationUnavailable by rememberSaveable { mutableStateOf(false) }
+
+    rememberCooldownTicker(cooldown) { cooldown = it }
 
     val guideStep: MochiGuideStep? = when (step) {
         0 -> if (guideDismissedStep == 0) null else MochiGuideStep(
@@ -208,47 +271,109 @@ private fun RegisterWizard(onLogin: () -> Unit) {
             title = "第 1 步 · 填写邮箱",
             message = "使用主流邮箱注册，例如 name@qq.com。",
         )
-        else -> if (guideDismissedStep == 1) null else MochiGuideStep(
+        1 -> if (guideDismissedStep == 1) null else MochiGuideStep(
             anchorKey = "auth-step-card",
-            title = "第 2 步 · 设置密码",
+            title = "第 2 步 · 邮箱验证码",
+            message = "输入发到邮箱的 6 位验证码；没收到可等倒计时结束后重发。",
+        )
+        else -> if (guideDismissedStep == 2) null else MochiGuideStep(
+            anchorKey = "auth-step-card",
+            title = "第 3 步 · 设置密码",
             message = "密码 8–72 位；注册成功后继续设置昵称和头像。",
         )
     }
 
-    fun goNext() {
+    fun requestRegisterCode(resend: Boolean) {
+        if (sendingCode) return
+        val clean = normalizeEmailInput(email)
+        val invalid = graph.auth.validateEmail(clean)
+        if (invalid != null) {
+            error = invalid
+            return
+        }
+        email = clean
         error = null
-        if (step == 0) {
-            val clean = normalizeEmailInput(email)
-            val invalid = graph.auth.validateEmail(clean)
-            if (invalid != null) {
-                error = invalid
-                return
-            }
-            email = clean
-            guideDismissedStep = 0
-            step = 1
-        } else {
-            if (password.length !in 8..72) {
-                error = "密码长度需为 8–72 位"
-                return
-            }
-            if (password != confirm) {
-                error = "两次输入的密码不一致"
-                return
-            }
-            if (submitting) return
-            submitting = true
-            scope.launch {
-                val result = graph.auth.register(email, password)
-                submitting = false
-                result.onFailure { error = authErrorMessage(it) }
-                // 成功后根状态变为 NeedsProfile，自动进入必填资料页继续第 3、4 步
+        sendingCode = true
+        scope.launch {
+            val result = graph.auth.sendEmailCode(clean, "register")
+            sendingCode = false
+            result.onSuccess { info ->
+                codeInfo = info
+                cooldown = info.resendAfter.coerceAtLeast(0)
+                verificationUnavailable = false
+                guideDismissedStep = 0
+                step = 1
+                if (resend) toast.show("验证码已重新发送")
+            }.onFailure { err ->
+                if (!resend && isCodeEndpointMissing(err)) {
+                    verificationUnavailable = true
+                    codeInfo = null
+                    guideDismissedStep = 0
+                    step = 1
+                } else if (isCodeEndpointMissing(err)) {
+                    verificationUnavailable = true
+                    error = "服务端暂未启用邮箱验证码，可直接下一步"
+                } else {
+                    error = authErrorMessage(err)
+                }
             }
         }
     }
 
-    val title = if (step == 0) "注册账号" else "设置密码"
-    val subtitle = if (step == 0) "第 1 / 4 步 · 填写邮箱" else "第 2 / 4 步 · 设置密码"
+    fun goNext() {
+        error = null
+        when (step) {
+            0 -> requestRegisterCode(resend = false)
+            1 -> {
+                if (verificationUnavailable) {
+                    step = 2
+                } else if (code.length != 6) {
+                    error = "请输入 6 位邮箱验证码"
+                } else {
+                    step = 2
+                }
+            }
+            else -> {
+                if (password.length !in 8..72) {
+                    error = "密码长度需为 8–72 位"
+                    return
+                }
+                if (password != confirm) {
+                    error = "两次输入的密码不一致"
+                    return
+                }
+                if (submitting) return
+                submitting = true
+                scope.launch {
+                    val result = graph.auth.register(
+                        email = email,
+                        password = password,
+                        code = if (verificationUnavailable) "" else code,
+                    )
+                    submitting = false
+                    result.onFailure { err ->
+                        error = authErrorMessage(err)
+                        // 验证码相关错误回到验证码步骤，方便重新输入 / 重发
+                        if (err is ApiException && err.code in setOf("code_invalid", "code_expired", "code_too_many_attempts")) {
+                            step = 1
+                        }
+                    }
+                    // 成功后根状态变为 NeedsProfile，自动进入必填资料页继续第 4、5 步
+                }
+            }
+        }
+    }
+
+    val title = when (step) {
+        0 -> "注册账号"
+        1 -> "邮箱验证码"
+        else -> "设置密码"
+    }
+    val subtitle = when (step) {
+        0 -> "第 1 / 5 步 · 填写邮箱"
+        1 -> "第 2 / 5 步 · 邮箱验证码"
+        else -> "第 3 / 5 步 · 设置密码"
+    }
 
     MochiGuideHost(
         step = guideStep,
@@ -261,10 +386,9 @@ private fun RegisterWizard(onLogin: () -> Unit) {
             navigationIcon = {
                 MochiBackButton(onClick = {
                     error = null
-                    if (step > 0) {
-                        step -= 1
-                    } else {
-                        onLogin()
+                    when {
+                        step > 0 -> step -= 1
+                        else -> onLogin()
                     }
                 })
             },
@@ -275,12 +399,12 @@ private fun RegisterWizard(onLogin: () -> Unit) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     MochiPageControl(
-                        pageCount = 4,
+                        pageCount = 5,
                         position = { step.toFloat() },
                         onPageSelect = {},
                     )
                     Text(
-                        text = "邮箱 → 密码 → 昵称 → 头像",
+                        text = "邮箱 → 验证码 → 密码 → 昵称 → 头像",
                         style = MochiTheme.textStyles.footnote,
                         color = MochiTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 2.dp),
@@ -294,8 +418,8 @@ private fun RegisterWizard(onLogin: () -> Unit) {
                         .mochiGuideAnchor("auth-step-card"),
                 ) {
                     MochiBlurCrossfade(step, modifier = Modifier.fillMaxWidth()) { shownStep ->
-                        if (shownStep == 0) {
-                            MochiListSection(
+                        when (shownStep) {
+                            0 -> MochiListSection(
                                 header = "填写邮箱",
                                 footer = "仅支持主流邮箱：$SUPPORTED_EMAIL_HINT",
                             ) {
@@ -304,12 +428,66 @@ private fun RegisterWizard(onLogin: () -> Unit) {
                                     onValueChange = { email = it.take(254).filterNot(Char::isWhitespace); error = null },
                                     label = "邮箱",
                                     placeholder = "name@qq.com",
-                                    enabled = !submitting,
+                                    enabled = !sendingCode && !submitting,
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
                                 )
                             }
-                        } else {
-                            MochiListSection(
+                            1 -> Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                if (verificationUnavailable) {
+                                    MochiListSection(
+                                        header = "邮箱验证码",
+                                        footer = "当前服务端暂未启用 /auth/email-code；可直接下一步。服务端同步上线后将强制校验 6 位验证码（10 分钟有效，60 秒重发冷却）。",
+                                    ) {
+                                        MochiListRow(
+                                            title = "无需验证码",
+                                            subtitle = "可直接进入设置密码",
+                                            leading = { MochiLucideIcon("mail-check", tint = MochiTheme.colorScheme.primary) },
+                                        )
+                                    }
+                                } else {
+                                    MochiListSection(
+                                        header = "输入验证码",
+                                        footer = "验证码已发送至 $email，${((codeInfo?.expiresIn ?: 600) / 60).coerceAtLeast(1)} 分钟内有效；没收到可等待倒计时结束后重发。",
+                                    ) {
+                                        MochiListTextFieldRow(
+                                            value = code,
+                                            onValueChange = { input ->
+                                                code = input.filter(Char::isDigit).take(6)
+                                                error = null
+                                            },
+                                            label = "验证码",
+                                            placeholder = "6 位数字",
+                                            enabled = !submitting,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                                        )
+                                    }
+                                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                        MochiButton(
+                                            onClick = {
+                                                if (cooldown > 0 || sendingCode) {
+                                                    if (cooldown > 0) toast.show("请在 ${cooldown} 秒后重新发送")
+                                                } else {
+                                                    requestRegisterCode(resend = true)
+                                                }
+                                            },
+                                            style = MochiButtonStyle.Tonal,
+                                            enabled = !sendingCode,
+                                        ) {
+                                            Text(
+                                                when {
+                                                    sendingCode -> "正在发送…"
+                                                    cooldown > 0 -> "重新发送（${cooldown}s）"
+                                                    else -> "重新发送验证码"
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            else -> MochiListSection(
                                 header = "设置密码",
                                 footer = "密码长度 8–72 位；注册完成后还需设置昵称与头像。",
                             ) {
@@ -338,13 +516,14 @@ private fun RegisterWizard(onLogin: () -> Unit) {
             }
             error?.let { message ->
                 item(key = "auth-error") {
-                    MochiListSection {
-                        MochiListRow(
-                            title = if (step == 1 && message.contains("邮箱")) "邮箱不可用" else "无法继续",
-                            subtitle = message,
-                            leading = { MochiLucideIcon("circle-alert", tint = MochiTheme.colorScheme.error) },
-                        )
-                    }
+                    AuthErrorRow(
+                        title = when {
+                            step == 1 -> "验证码不可用"
+                            step == 2 && message.contains("邮箱") -> "邮箱不可用"
+                            else -> "无法继续"
+                        },
+                        message = message,
+                    )
                 }
             }
             item(key = "auth-actions") {
@@ -353,11 +532,20 @@ private fun RegisterWizard(onLogin: () -> Unit) {
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
+                    val primaryEnabled = when (step) {
+                        0 -> email.isNotBlank() && !sendingCode && !submitting
+                        1 -> !sendingCode && !submitting && (verificationUnavailable || code.length == 6)
+                        else -> password.isNotBlank() && confirm.isNotBlank() && !submitting
+                    }
                     MochiLoadingButton(
                         onClick = { goNext() },
-                        text = if (step == 0) "下一步" else "注册并继续",
-                        loading = submitting,
-                        enabled = if (step == 0) email.isNotBlank() && !submitting else password.isNotBlank() && confirm.isNotBlank() && !submitting,
+                        text = when (step) {
+                            0 -> "发送验证码"
+                            1 -> "下一步"
+                            else -> "注册并继续"
+                        },
+                        loading = sendingCode || submitting,
+                        enabled = primaryEnabled,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     MochiButton(
@@ -366,6 +554,283 @@ private fun RegisterWizard(onLogin: () -> Unit) {
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text("已有账号？去登录")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ 忘记密码 / 找回密码（邮箱 → 验证码 → 新密码）
+
+@Composable
+private fun ForgotPasswordWizard(onBack: () -> Unit, onDone: (String) -> Unit) {
+    val graph = LocalGraph.current
+    val toast = LocalToast.current
+    val scope = rememberCoroutineScope()
+    var step by rememberSaveable { mutableIntStateOf(0) } // 0 邮箱，1 验证码，2 新密码
+    var email by rememberSaveable { mutableStateOf("") }
+    var code by rememberSaveable { mutableStateOf("") }
+    var password by rememberSaveable { mutableStateOf("") }
+    var confirm by rememberSaveable { mutableStateOf("") }
+    var sendingCode by remember { mutableStateOf(false) }
+    var submitting by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var guideDismissedStep by rememberSaveable { mutableIntStateOf(-1) }
+    var codeInfo by remember { mutableStateOf<EmailCodeResult?>(null) }
+    var cooldown by rememberSaveable { mutableIntStateOf(0) }
+
+    rememberCooldownTicker(cooldown) { cooldown = it }
+
+    val guideStep: MochiGuideStep? = when (step) {
+        0 -> if (guideDismissedStep == 0) null else MochiGuideStep(
+            anchorKey = "reset-step-card",
+            title = "找回密码 · 第 1 步",
+            message = "输入注册邮箱，我们会发送 6 位验证码用于重置密码。",
+        )
+        1 -> if (guideDismissedStep == 1) null else MochiGuideStep(
+            anchorKey = "reset-step-card",
+            title = "找回密码 · 第 2 步",
+            message = "输入邮箱收到的 6 位验证码；没收到可等倒计时结束后重发。",
+        )
+        else -> if (guideDismissedStep == 2) null else MochiGuideStep(
+            anchorKey = "reset-step-card",
+            title = "找回密码 · 第 3 步",
+            message = "设置 8–72 位新密码，重置后使用新密码登录。",
+        )
+    }
+
+    fun requestResetCode(resend: Boolean) {
+        if (sendingCode) return
+        val clean = normalizeEmailInput(email)
+        val invalid = graph.auth.validateEmail(clean)
+        if (invalid != null) {
+            error = invalid
+            return
+        }
+        email = clean
+        error = null
+        sendingCode = true
+        scope.launch {
+            val result = graph.auth.requestPasswordResetCode(clean)
+            sendingCode = false
+            result.onSuccess { info ->
+                codeInfo = info
+                cooldown = info.resendAfter.coerceAtLeast(0)
+                guideDismissedStep = 0
+                step = 1
+                if (resend) toast.show("验证码已重新发送")
+            }.onFailure { err ->
+                error = if (isCodeEndpointMissing(err)) {
+                    "找回密码服务暂不可用（服务端尚未启用 /auth/email-code 或 /auth/password/forgot）"
+                } else {
+                    authErrorMessage(err)
+                }
+            }
+        }
+    }
+
+    fun goNext() {
+        error = null
+        when (step) {
+            0 -> requestResetCode(resend = false)
+            1 -> {
+                if (code.length != 6) {
+                    error = "请输入 6 位邮箱验证码"
+                } else {
+                    step = 2
+                }
+            }
+            else -> {
+                if (password.length !in 8..72) {
+                    error = "密码长度需为 8–72 位"
+                    return
+                }
+                if (password != confirm) {
+                    error = "两次输入的密码不一致"
+                    return
+                }
+                if (submitting) return
+                submitting = true
+                scope.launch {
+                    val result = graph.auth.resetPassword(email, code, password)
+                    submitting = false
+                    result.onSuccess {
+                        toast.show("密码已重置，请使用新密码登录")
+                        onDone(email)
+                    }.onFailure { err ->
+                        error = authErrorMessage(err)
+                        if (err is ApiException && err.code in setOf("code_invalid", "code_expired", "code_too_many_attempts")) {
+                            step = 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val title = when (step) {
+        0 -> "找回密码"
+        1 -> "输入验证码"
+        else -> "设置新密码"
+    }
+
+    MochiGuideHost(
+        step = guideStep,
+        onDismiss = { guideDismissedStep = step },
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        MochiLazyCompactTitleScaffold(
+            title = title,
+            subtitle = "找回密码 · 第 ${step + 1} / 3 步",
+            navigationIcon = {
+                MochiBackButton(onClick = {
+                    error = null
+                    if (step > 0) step -= 1 else onBack()
+                })
+            },
+        ) {
+            item(key = "reset-progress") {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    MochiPageControl(
+                        pageCount = 3,
+                        position = { step.toFloat() },
+                        onPageSelect = {},
+                    )
+                    Text(
+                        text = "邮箱 → 验证码 → 新密码",
+                        style = MochiTheme.textStyles.footnote,
+                        color = MochiTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
+            }
+            item(key = "reset-step") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .mochiGuideAnchor("reset-step-card"),
+                ) {
+                    MochiBlurCrossfade(step, modifier = Modifier.fillMaxWidth()) { shownStep ->
+                        when (shownStep) {
+                            0 -> MochiListSection(
+                                header = "注册邮箱",
+                                footer = "仅支持主流邮箱；我们会向该邮箱发送 6 位验证码。",
+                            ) {
+                                MochiListTextFieldRow(
+                                    value = email,
+                                    onValueChange = { email = it.take(254).filterNot(Char::isWhitespace); error = null },
+                                    label = "邮箱",
+                                    placeholder = "name@qq.com",
+                                    enabled = !sendingCode && !submitting,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
+                                )
+                            }
+                            1 -> Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                MochiListSection(
+                                    header = "输入验证码",
+                                    footer = "验证码已发送至 $email，${((codeInfo?.expiresIn ?: 600) / 60).coerceAtLeast(1)} 分钟内有效；没收到可等待倒计时结束后重发。",
+                                ) {
+                                    MochiListTextFieldRow(
+                                        value = code,
+                                        onValueChange = { input ->
+                                            code = input.filter(Char::isDigit).take(6)
+                                            error = null
+                                        },
+                                        label = "验证码",
+                                        placeholder = "6 位数字",
+                                        enabled = !submitting,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                                    )
+                                }
+                                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                    MochiButton(
+                                        onClick = {
+                                            if (cooldown > 0 || sendingCode) {
+                                                if (cooldown > 0) toast.show("请在 ${cooldown} 秒后重新发送")
+                                            } else {
+                                                requestResetCode(resend = true)
+                                            }
+                                        },
+                                        style = MochiButtonStyle.Tonal,
+                                        enabled = !sendingCode,
+                                    ) {
+                                        Text(
+                                            when {
+                                                sendingCode -> "正在发送…"
+                                                cooldown > 0 -> "重新发送（${cooldown}s）"
+                                                else -> "重新发送验证码"
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            else -> MochiListSection(
+                                header = "设置新密码",
+                                footer = "新密码长度 8–72 位；重置成功后返回登录页，旧密码立即失效。",
+                            ) {
+                                MochiListTextFieldRow(
+                                    value = password,
+                                    onValueChange = { password = it.take(72); error = null },
+                                    label = "新密码",
+                                    placeholder = "8–72 位",
+                                    secure = true,
+                                    enabled = !submitting,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Next),
+                                )
+                                MochiListTextFieldRow(
+                                    value = confirm,
+                                    onValueChange = { confirm = it.take(72); error = null },
+                                    label = "确认新密码",
+                                    placeholder = "再次输入新密码",
+                                    secure = true,
+                                    enabled = !submitting,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            error?.let { message ->
+                item(key = "reset-error") {
+                    AuthErrorRow(title = "无法继续", message = message)
+                }
+            }
+            item(key = "reset-actions") {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    val primaryEnabled = when (step) {
+                        0 -> email.isNotBlank() && !sendingCode && !submitting
+                        1 -> !sendingCode && !submitting && code.length == 6
+                        else -> password.isNotBlank() && confirm.isNotBlank() && !submitting
+                    }
+                    MochiLoadingButton(
+                        onClick = { goNext() },
+                        text = when (step) {
+                            0 -> "发送验证码"
+                            1 -> "下一步"
+                            else -> "重置密码"
+                        },
+                        loading = sendingCode || submitting,
+                        enabled = primaryEnabled,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    MochiButton(
+                        onClick = onBack,
+                        style = MochiButtonStyle.Text,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("返回登录")
                     }
                 }
             }
@@ -390,8 +855,8 @@ fun OnboardingScreen() {
     var guideDismissedStep by rememberSaveable { mutableIntStateOf(-1) }
 
     val registeredAccount = profile.email.isNotBlank()
-    val totalSteps = if (registeredAccount) 4 else 2
-    val stepBase = if (registeredAccount) 2 else 0
+    val totalSteps = if (registeredAccount) 5 else 2
+    val stepBase = if (registeredAccount) 3 else 0
 
     val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
         if (uri != null) {
@@ -434,12 +899,12 @@ fun OnboardingScreen() {
     val guideStep: MochiGuideStep? = when (step) {
         0 -> if (guideDismissedStep == 0) null else MochiGuideStep(
             anchorKey = "onboarding-step",
-            title = if (registeredAccount) "第 3 步 · 设置昵称" else "设置昵称",
+            title = if (registeredAccount) "第 4 步 · 设置昵称" else "设置昵称",
             message = "昵称与头像为必填项，完成后才会进入主页。",
         )
         else -> if (guideDismissedStep == 1) null else MochiGuideStep(
             anchorKey = "onboarding-step",
-            title = if (registeredAccount) "第 4 步 · 设置头像" else "设置头像",
+            title = if (registeredAccount) "第 5 步 · 设置头像" else "设置头像",
             message = "从系统相册选择头像；完成保存后立即进入主页。",
         )
     }
@@ -567,13 +1032,7 @@ fun OnboardingScreen() {
             }
             error?.let { message ->
                 item(key = "onboarding-error") {
-                    MochiListSection {
-                        MochiListRow(
-                            title = "请完善资料",
-                            subtitle = message,
-                            leading = { MochiLucideIcon("circle-alert", tint = MochiTheme.colorScheme.error) },
-                        )
-                    }
+                    AuthErrorRow(title = "请完善资料", message = message)
                 }
             }
             item(key = "onboarding-actions") {

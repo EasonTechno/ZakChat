@@ -592,7 +592,7 @@ fun GroupMembersScreen(groupId: String) {
                     )
                 }
             }
-        } else if (isOwner || isAdmin) {
+        } else {
             item(key = "members-invite") {
                 MochiListSection(header = "邀请", footer = "任何活跃成员可拉人入群；群主与管理员可管理成员角色。") {
                     MochiListButton(text = "邀请成员", onClick = { addSheet.show() })

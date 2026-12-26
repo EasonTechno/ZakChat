@@ -14,8 +14,12 @@
 # (defaults: PI_CLI_COMMAND=pi-cli PI_CLI_FORMAT=pi_ndjson, where pi-cli is any
 # CLI accepting a PiRunRequest JSON on stdin and emitting PiRunEvent NDJSON).
 FROM debian:bookworm-slim
+# Optional APT mirror override for restricted networks, e.g.
+#   --build-arg APT_MIRROR=mirrors.aliyun.com
+ARG APT_MIRROR=""
 ARG AGENT_CLI_INSTALL=""
-RUN apt-get update \
+RUN if [ -n "$APT_MIRROR" ]; then         sed -i "s|http://deb.debian.org|http://${APT_MIRROR}|g; s|http://security.debian.org|http://${APT_MIRROR}|g"             /etc/apt/sources.list.d/debian.sources 2>/dev/null || true;     fi \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
         bash ca-certificates curl jq nodejs npm python3 \
     && rm -rf /var/lib/apt/lists/* \

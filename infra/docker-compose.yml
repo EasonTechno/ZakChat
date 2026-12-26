@@ -35,7 +35,10 @@ services:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-    networks: [internal]
+    # `edge` additionally lets Docker publish 127.0.0.1 ports for host-native
+    # dev/smoke runs (an internal-only network cannot publish ports); prod
+    # topology keeps DB/Redis internal via the same base networks.
+    networks: [internal, edge]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-zakchat} -d ${POSTGRES_DB:-zakchat}"]
       interval: 5s
@@ -50,7 +53,7 @@ services:
       - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
-    networks: [internal]
+    networks: [internal, edge]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -201,6 +204,8 @@ services:
         condition: service_completed_successfully
       sandbox-gateway:
         condition: service_healthy
+      worker:
+        condition: service_healthy
     environment:
       APP_ENV: development
       APP_ROLE: api
@@ -230,6 +235,7 @@ services:
       SANDBOX_NETWORK: ${SANDBOX_NETWORK:-zakchat_sandbox}
       SANDBOX_GATEWAY_URL: http://sandbox-gateway:8090
       SANDBOX_PROXY_URL: http://sandbox-gateway:3128
+      SANDBOX_WORKER_URL: http://worker:8091
       SANDBOX_JWT_SECRET: ${SANDBOX_JWT_SECRET:-sandbox-change-me-dev-secret-at-least-32}
       SANDBOX_IDLE_TIMEOUT: ${SANDBOX_IDLE_TIMEOUT:-900}
       SANDBOX_MAX_ACTIVE: ${SANDBOX_MAX_ACTIVE:-6}
@@ -282,6 +288,7 @@ services:
       SANDBOX_MAX_ACTIVE: ${SANDBOX_MAX_ACTIVE:-6}
       SANDBOX_EXEC_TIMEOUT_MS: ${SANDBOX_EXEC_TIMEOUT_MS:-30000}
       SANDBOX_EXEC_MAX_OUTPUT_BYTES: ${SANDBOX_EXEC_MAX_OUTPUT_BYTES:-65536}
+      WORKER_INTERNAL_ADDR: 0.0.0.0:8091
       PI_CLI_COMMAND: ${PI_CLI_COMMAND:-pi-cli}
       PI_CLI_ARGS: ${PI_CLI_ARGS:-}
       PI_CLI_FORMAT: ${PI_CLI_FORMAT:-pi_ndjson}
@@ -298,6 +305,11 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - sandbox_worker_tmp:/tmp
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8091/internal/sandbox/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     networks: [internal, sandbox]
 
 volumes:

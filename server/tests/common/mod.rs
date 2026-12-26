@@ -11,11 +11,16 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use zakchat_server::config::Config;
-use zakchat_server::realtime::{HubTransport, RealtimeTransport, WsHub};
+use zakchat_server::realtime::{CompositeTransport, HubTransport, RealtimeTransport, WsHub};
 use zakchat_server::repos::Repos;
 use zakchat_server::routes::build_router;
+use zakchat_server::runtime::build_execution_runtime_with;
 use zakchat_server::services::reply::{ReplyEngine, StubReplyEngine, ToolRegistry};
-use zakchat_server::services::sandbox::UnimplementedSandboxOrchestrator;
+use zakchat_server::services::sandbox::SandboxOrchestrator;
+use zakchat_server::services::sandbox_docker::{
+    DockerSandboxOrchestrator, FakeDockerBackend, SandboxRuntimeConfig,
+};
+use zakchat_server::services::vc_queue::VcQueue;
 use zakchat_server::state::AppState;
 use zakchat_server::storage::S3Presigner;
 
@@ -41,9 +46,41 @@ pub async fn test_app_with_engine(engine: Arc<dyn ReplyEngine>) -> TestApp {
 }
 
 pub async fn build_test_app(config: Config, engine: Arc<dyn ReplyEngine>) -> TestApp {
+    build_test_app_with(config, engine, None, None).await
+}
+
+/// Test app with an injected sandbox orchestrator (e.g. FakeDockerBackend).
+pub async fn test_app_with_orchestrator(orchestrator: Arc<dyn SandboxOrchestrator>) -> TestApp {
+    build_test_app_with(
+        Config::for_tests(),
+        Arc::new(StubReplyEngine),
+        Some(orchestrator),
+        None,
+    )
+    .await
+}
+
+/// Test app with injectable reply engine, sandbox orchestrator and VC queue.
+pub async fn test_app_with_parts(
+    engine: Arc<dyn ReplyEngine>,
+    orchestrator: Option<Arc<dyn SandboxOrchestrator>>,
+    queue: Option<Arc<dyn VcQueue>>,
+) -> TestApp {
+    build_test_app_with(Config::for_tests(), engine, orchestrator, queue).await
+}
+
+/// Test app with an extra realtime transport (e.g. a recording sidecar mock).
+pub async fn build_test_app_with_transport(
+    config: Config,
+    engine: Arc<dyn ReplyEngine>,
+    extra: Arc<dyn RealtimeTransport>,
+) -> TestApp {
     let repos = Repos::memory();
+    let runtime = build_execution_runtime_with(&config, &repos, None).expect("test runtime");
     let ws_hub = Arc::new(WsHub::new());
-    let realtime: Arc<dyn RealtimeTransport> = Arc::new(HubTransport::new(ws_hub.clone()));
+    let transports: Vec<Arc<dyn RealtimeTransport>> =
+        vec![Arc::new(HubTransport::new(ws_hub.clone())), extra];
+    let realtime: Arc<dyn RealtimeTransport> = Arc::new(CompositeTransport::new(transports));
     let storage = Arc::new(S3Presigner::from_config(&config.s3).expect("valid s3 config"));
     let state = Arc::new(AppState::new(
         config,
@@ -54,7 +91,99 @@ pub async fn build_test_app(config: Config, engine: Arc<dyn ReplyEngine>) -> Tes
         ws_hub,
         engine,
         Arc::new(ToolRegistry::default()),
-        Arc::new(UnimplementedSandboxOrchestrator),
+        runtime.sandbox_orchestrator,
+        runtime.vc_queue,
+        runtime.contact_lock,
+        runtime.sandbox_jwt,
+    ));
+    let router = build_router(state.clone());
+    TestApp { state, router }
+}
+
+/// Test app whose reply engine is built by `runtime::build_execution_runtime`
+/// from `config` (e.g. `SANDBOX_RUNNER=local` with a fake local agent CLI).
+pub async fn test_app_with_runtime(config: Config) -> TestApp {
+    let repos = Repos::memory();
+    let runtime = build_execution_runtime_with(&config, &repos, None).expect("test runtime");
+    let ws_hub = Arc::new(WsHub::new());
+    let realtime: Arc<dyn RealtimeTransport> = Arc::new(HubTransport::new(ws_hub.clone()));
+    let storage = Arc::new(S3Presigner::from_config(&config.s3).expect("valid s3 config"));
+    let state = Arc::new(AppState::new(
+        config,
+        repos,
+        None,
+        storage,
+        realtime,
+        ws_hub,
+        runtime.reply_engine,
+        Arc::new(ToolRegistry::default()),
+        runtime.sandbox_orchestrator,
+        runtime.vc_queue,
+        runtime.contact_lock,
+        runtime.sandbox_jwt,
+    ));
+    let router = build_router(state.clone());
+    TestApp { state, router }
+}
+
+/// Test app wired with a real `DockerSandboxOrchestrator` over FakeDockerBackend
+/// sharing the same in-memory repos as the HTTP handlers.
+pub async fn test_app_with_fake_docker(config: Config, backend: Arc<FakeDockerBackend>) -> TestApp {
+    let repos = Repos::memory();
+    let orchestrator: Arc<dyn SandboxOrchestrator> = Arc::new(DockerSandboxOrchestrator::new(
+        backend,
+        repos.clone(),
+        SandboxRuntimeConfig::from_config(&config),
+    ));
+    let runtime =
+        build_execution_runtime_with(&config, &repos, Some(orchestrator)).expect("test runtime");
+    let ws_hub = Arc::new(WsHub::new());
+    let realtime: Arc<dyn RealtimeTransport> = Arc::new(HubTransport::new(ws_hub.clone()));
+    let storage = Arc::new(S3Presigner::from_config(&config.s3).expect("valid s3 config"));
+    let state = Arc::new(AppState::new(
+        config,
+        repos,
+        None,
+        storage,
+        realtime,
+        ws_hub,
+        runtime.reply_engine,
+        Arc::new(ToolRegistry::default()),
+        runtime.sandbox_orchestrator,
+        runtime.vc_queue,
+        runtime.contact_lock,
+        runtime.sandbox_jwt,
+    ));
+    let router = build_router(state.clone());
+    TestApp { state, router }
+}
+
+pub async fn build_test_app_with(
+    config: Config,
+    engine: Arc<dyn ReplyEngine>,
+    orchestrator: Option<Arc<dyn SandboxOrchestrator>>,
+    queue: Option<Arc<dyn VcQueue>>,
+) -> TestApp {
+    let repos = Repos::memory();
+    let runtime =
+        build_execution_runtime_with(&config, &repos, orchestrator).expect("test runtime");
+    let ws_hub = Arc::new(WsHub::new());
+    let realtime: Arc<dyn RealtimeTransport> = Arc::new(HubTransport::new(ws_hub.clone()));
+    let storage = Arc::new(S3Presigner::from_config(&config.s3).expect("valid s3 config"));
+    let vc_queue = queue.unwrap_or(runtime.vc_queue);
+    let state = Arc::new(AppState::new(
+        config,
+        repos,
+        None,
+        storage,
+        realtime,
+        ws_hub,
+        engine,
+        Arc::new(ToolRegistry::default()),
+        runtime.sandbox_orchestrator,
+        vc_queue,
+        runtime.contact_lock,
+        runtime.sandbox_jwt,
     ));
     let router = build_router(state.clone());
     TestApp { state, router }

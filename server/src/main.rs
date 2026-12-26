@@ -1,5 +1,8 @@
-//! ZakChat server binary (P1): axum REST + PostgreSQL + S3/MinIO presigning +
-//! WebSocket dev channel / MobileIMSDK sidecar transport + reply worker.
+//! ZakChat server binary (P2): axum REST + PostgreSQL + S3/MinIO presigning +
+//! WebSocket dev channel / MobileIMSDK sidecar transport + VC workers.
+//!
+//! `APP_ROLE=all` (default) runs API + workers together; `APP_ROLE=api` or
+//! `APP_ROLE=worker` splits them for the compose `server` / `worker` topology.
 
 use std::sync::Arc;
 
@@ -10,12 +13,17 @@ use tokio_util::sync::CancellationToken;
 use zakchat_server::config::{ensure_valid_config, Config};
 use zakchat_server::db;
 use zakchat_server::realtime::{
-    CompositeTransport, HubTransport, RealtimeTransport, SidecarTransport, WsHub,
+    CompositeTransport, HubTransport, ImTargetDirectory, RealtimeTransport, RepoImTargetDirectory,
+    SidecarTransport, WsHub,
 };
 use zakchat_server::repos::Repos;
 use zakchat_server::routes::build_router;
-use zakchat_server::services::reply::{StubReplyEngine, ToolRegistry};
-use zakchat_server::services::sandbox::UnimplementedSandboxOrchestrator;
+use zakchat_server::runtime::build_execution_runtime_with;
+use zakchat_server::services::reply::ToolRegistry;
+use zakchat_server::services::sandbox::SandboxOrchestrator;
+use zakchat_server::services::sandbox_proxy::{
+    serve_worker_sandbox_http, ProxySandboxOrchestrator,
+};
 use zakchat_server::state::AppState;
 use zakchat_server::storage::{ObjectStorage, S3Presigner};
 use zakchat_server::workers::spawn_workers;
@@ -45,7 +53,12 @@ async fn main() -> Result<()> {
     let mut transports: Vec<Arc<dyn RealtimeTransport>> =
         vec![Arc::new(HubTransport::new(ws_hub.clone()))];
     if let (Some(url), Some(token)) = (&config.im_sidecar_url, &config.internal_token) {
-        transports.push(Arc::new(SidecarTransport::new(url.clone(), token.clone())));
+        let directory: Arc<dyn ImTargetDirectory> =
+            Arc::new(RepoImTargetDirectory::new(repos.clone()));
+        transports.push(Arc::new(
+            SidecarTransport::new(url.clone(), token.clone(), directory)
+                .with_retry(config.sidecar_retry_attempts, config.sidecar_retry_base_ms),
+        ));
         tracing::info!(sidecar = %url, "realtime transport: hub + MobileIMSDK sidecar bridge");
     } else {
         tracing::info!(
@@ -54,6 +67,33 @@ async fn main() -> Result<()> {
     }
     let realtime: Arc<dyn RealtimeTransport> = Arc::new(CompositeTransport::new(transports));
 
+    let role = std::env::var("APP_ROLE")
+        .ok()
+        .map(|r| r.trim().to_ascii_lowercase())
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| "all".to_string());
+    if !matches!(role.as_str(), "all" | "api" | "worker") {
+        anyhow::bail!("APP_ROLE must be all, api or worker (got {role})");
+    }
+    // API role without docker.sock forwards sandbox mutations to the worker's
+    // internal HTTP server (docs/architecture.md §6.3).
+    let sandbox_override: Option<Arc<dyn SandboxOrchestrator>> = if role == "api" {
+        config.sandbox_worker_url.as_ref().map(|url| {
+            Arc::new(ProxySandboxOrchestrator::new(
+                url.clone(),
+                config.internal_token.clone().unwrap_or_default(),
+            )) as Arc<dyn SandboxOrchestrator>
+        })
+    } else {
+        None
+    };
+    let runtime = build_execution_runtime_with(&config, &repos, sandbox_override)?;
+    tracing::info!(
+        runner = %config.sandbox_runner,
+        role = %role,
+        redis = config.redis_url.is_some(),
+        "execution runtime configured"
+    );
     let state = Arc::new(AppState::new(
         config.clone(),
         repos,
@@ -61,23 +101,42 @@ async fn main() -> Result<()> {
         storage,
         realtime,
         ws_hub,
-        Arc::new(StubReplyEngine),
+        runtime.reply_engine,
         Arc::new(ToolRegistry::default()),
-        Arc::new(UnimplementedSandboxOrchestrator),
+        runtime.sandbox_orchestrator,
+        runtime.vc_queue,
+        runtime.contact_lock,
+        runtime.sandbox_jwt,
     ));
     let cancel = CancellationToken::new();
-    let worker_handles = spawn_workers(state.clone(), cancel.clone());
+    let worker_handles = if matches!(role.as_str(), "all" | "worker") {
+        spawn_workers(state.clone(), cancel.clone())
+    } else {
+        Vec::new()
+    };
+    if role == "worker" {
+        tokio::spawn(serve_worker_sandbox_http(
+            state.clone(),
+            config.worker_internal_addr.clone(),
+            cancel.clone(),
+        ));
+    }
 
-    let app = build_router(state);
-    let bind_addr = config.bind_addr();
-    let listener = TcpListener::bind(&bind_addr)
-        .await
-        .with_context(|| format!("failed to bind {bind_addr}"))?;
-    tracing::info!(addr = %bind_addr, env = %config.env, "zakchat server listening");
-
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
+    let result: std::io::Result<()> = if matches!(role.as_str(), "all" | "api") {
+        let app = build_router(state);
+        let bind_addr = config.bind_addr();
+        let listener = TcpListener::bind(&bind_addr)
+            .await
+            .with_context(|| format!("failed to bind {bind_addr}"))?;
+        tracing::info!(addr = %bind_addr, env = %config.env, role = %role, "zakchat server listening");
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+    } else {
+        tracing::info!(role = %role, "zakchat worker started (API listener disabled)");
+        shutdown_signal().await;
+        Ok(())
+    };
     cancel.cancel();
     for handle in worker_handles {
         let _ = handle.await;

@@ -8,10 +8,15 @@ pub mod media;
 pub mod message;
 pub mod moment;
 pub mod pi;
+pub mod pi_cli;
 pub mod reply;
 pub mod sandbox;
+pub mod sandbox_docker;
+pub mod sandbox_proxy;
+pub mod sandbox_token;
 pub mod sync;
 pub mod user;
+pub mod vc_queue;
 pub mod virtual_contact;
 
 use std::collections::HashMap;

@@ -46,17 +46,62 @@ pub struct Config {
     /// create virtual contacts. Production keeps this false.
     pub register_grants_elite: bool,
 
+    /// Optional Redis for P2 execution queues (`zakchat:vc:trigger`, `zakchat:vc:distill`)
+    /// and the per-contact distributed lock. Empty = process-local fallback.
+    pub redis_url: Option<String>,
+    pub vc_trigger_stream: String,
+    pub vc_trigger_group: String,
+    pub vc_distill_stream: String,
+    pub vc_distill_group: String,
+
     pub reply_worker_enabled: bool,
     pub reply_poll_interval_ms: u64,
     pub reply_batch_size: i64,
     pub reply_max_attempts: i32,
     pub reply_lock_timeout_secs: i64,
+    pub reply_debounce_ms: u64,
+    pub reply_debounce_max_messages: i64,
+    pub reply_debounce_max_wait_ms: u64,
+    pub reply_retry_base_ms: i64,
+    pub reply_retry_max_ms: i64,
+    pub vc_contact_lock_ttl_secs: i64,
+
+    pub distill_worker_enabled: bool,
+    pub distill_poll_interval_ms: u64,
+    pub distill_batch_size: i64,
+    pub distill_lock_timeout_secs: i64,
 
     pub max_upload_size_bytes: i64,
     pub message_recall_window_secs: i64,
     pub sync_events_retention_days: i64,
+    pub sandbox_enabled: bool,
     pub sandbox_idle_timeout_secs: i64,
+    pub sandbox_idle_sweep_interval_ms: u64,
     pub sandbox_image: String,
+    pub sandbox_network: String,
+    pub sandbox_gateway_url: String,
+    pub sandbox_proxy_url: String,
+    pub sandbox_jwt_secret: String,
+    pub sandbox_token_ttl_secs: i64,
+    pub sandbox_exec_timeout_ms: u64,
+    pub sandbox_exec_max_output_bytes: usize,
+    pub sandbox_max_active: usize,
+    /// Network address of the worker-only internal sandbox HTTP server
+    /// (`APP_ROLE=worker`, default `0.0.0.0:8091`).
+    pub worker_internal_addr: String,
+    /// API-role proxy target for sandbox mutations (`APP_ROLE=api`), e.g.
+    /// `http://worker:8091`; empty = call the local orchestrator.
+    pub sandbox_worker_url: Option<String>,
+    /// `docker` (real sandbox), `local` (run agent CLI on host, dev/tests), `stub` (no AI runtime).
+    pub sandbox_runner: String,
+    pub pi_cli_command: String,
+    pub pi_cli_args: Vec<String>,
+    pub pi_cli_format: String,
+    pub pi_timeout_ms: u64,
+
+    pub sidecar_retry_attempts: u32,
+    pub sidecar_retry_base_ms: u64,
+
     pub group_max_virtual_contacts: i64,
 }
 
@@ -121,19 +166,100 @@ impl Config {
             bail!("S3_UPLOAD_PRESIGN_TTL_SECS must be between 1 and 604800");
         }
 
+        let redis_url = opt(vars, "REDIS_URL");
+        let vc_trigger_stream =
+            opt(vars, "VC_TRIGGER_STREAM").unwrap_or_else(|| "zakchat:vc:trigger".into());
+        let vc_trigger_group = opt(vars, "VC_TRIGGER_GROUP").unwrap_or_else(|| "vc-workers".into());
+        let vc_distill_stream =
+            opt(vars, "VC_DISTILL_STREAM").unwrap_or_else(|| "zakchat:vc:distill".into());
+        let vc_distill_group =
+            opt(vars, "VC_DISTILL_GROUP").unwrap_or_else(|| "vc-distill-workers".into());
+
         let register_grants_elite = parse_bool_or(vars, "REGISTER_GRANTS_ELITE", false)?;
         let reply_worker_enabled = parse_bool_or(vars, "REPLY_WORKER_ENABLED", true)?;
         let reply_poll_interval_ms = parse_or(vars, "REPLY_POLL_INTERVAL_MS", 500u64)?;
         let reply_batch_size = parse_or(vars, "REPLY_BATCH_SIZE", 10i64)?;
         let reply_max_attempts = parse_or(vars, "REPLY_MAX_ATTEMPTS", 3i32)?;
         let reply_lock_timeout_secs = parse_or(vars, "REPLY_LOCK_TIMEOUT_SECS", 120i64)?;
+        let reply_debounce_ms = parse_or(vars, "REPLY_DEBOUNCE_MS", 1_500u64)?;
+        let reply_debounce_max_messages = parse_or(vars, "REPLY_DEBOUNCE_MAX_MESSAGES", 10i64)?;
+        let reply_debounce_max_wait_ms = parse_or(vars, "REPLY_DEBOUNCE_MAX_WAIT_MS", 15_000u64)?;
+        let reply_retry_base_ms = parse_or(vars, "REPLY_RETRY_BASE_MS", 2_000i64)?;
+        let reply_retry_max_ms = parse_or(vars, "REPLY_RETRY_MAX_MS", 30_000i64)?;
+        let vc_contact_lock_ttl_secs = parse_or(vars, "VC_CONTACT_LOCK_TTL_SECS", 120i64)?;
+
+        let distill_worker_enabled = parse_bool_or(vars, "DISTILL_WORKER_ENABLED", true)?;
+        let distill_poll_interval_ms = parse_or(vars, "DISTILL_POLL_INTERVAL_MS", 500u64)?;
+        let distill_batch_size = parse_or(vars, "DISTILL_BATCH_SIZE", 5i64)?;
+        let distill_lock_timeout_secs = parse_or(vars, "DISTILL_LOCK_TIMEOUT_SECS", 120i64)?;
 
         let max_upload_size_bytes = parse_or(vars, "MAX_UPLOAD_SIZE_BYTES", 104_857_600i64)?;
         let message_recall_window_secs = parse_or(vars, "MESSAGE_RECALL_WINDOW_SECS", 120i64)?;
         let sync_events_retention_days = parse_or(vars, "SYNC_EVENTS_RETENTION_DAYS", 30i64)?;
+        let sandbox_enabled = parse_bool_or(vars, "SANDBOX_ENABLED", true)?;
         let sandbox_idle_timeout_secs = parse_or(vars, "SANDBOX_IDLE_TIMEOUT", 900i64)?;
+        let sandbox_idle_sweep_interval_ms =
+            parse_or(vars, "SANDBOX_IDLE_SWEEP_INTERVAL_MS", 60_000u64)?;
         let sandbox_image =
             opt(vars, "SANDBOX_IMAGE").unwrap_or_else(|| "zakchat/sandbox-pi:dev".into());
+        let sandbox_network =
+            opt(vars, "SANDBOX_NETWORK").unwrap_or_else(|| "zakchat_sandbox".into());
+        let sandbox_gateway_url = opt(vars, "SANDBOX_GATEWAY_URL")
+            .unwrap_or_else(|| "http://sandbox-gateway:8090".into());
+        let sandbox_proxy_url =
+            opt(vars, "SANDBOX_PROXY_URL").unwrap_or_else(|| "http://sandbox-gateway:3128".into());
+        let sandbox_jwt_secret =
+            opt(vars, "SANDBOX_JWT_SECRET").unwrap_or_else(|| format!("sandbox-{jwt_secret}"));
+        if sandbox_jwt_secret.len() < 32 {
+            bail!("SANDBOX_JWT_SECRET must be at least 32 characters long");
+        }
+        let sandbox_token_ttl_secs = parse_or(vars, "SANDBOX_TOKEN_TTL", 900i64)?;
+        if !(60..=900).contains(&sandbox_token_ttl_secs) {
+            bail!("SANDBOX_TOKEN_TTL must be between 60 and 900 seconds (15m max)");
+        }
+        let sandbox_exec_timeout_ms = parse_or(vars, "SANDBOX_EXEC_TIMEOUT_MS", 30_000u64)?;
+        if sandbox_exec_timeout_ms == 0 || sandbox_exec_timeout_ms > 30_000 {
+            bail!("SANDBOX_EXEC_TIMEOUT_MS must be between 1 and 30000");
+        }
+        let sandbox_exec_max_output_bytes =
+            parse_or(vars, "SANDBOX_EXEC_MAX_OUTPUT_BYTES", 65_536usize)?;
+        let sandbox_max_active = parse_or(vars, "SANDBOX_MAX_ACTIVE", 6usize)?;
+        let worker_internal_addr =
+            opt(vars, "WORKER_INTERNAL_ADDR").unwrap_or_else(|| "0.0.0.0:8091".into());
+        let sandbox_worker_url = opt(vars, "SANDBOX_WORKER_URL");
+        let sandbox_runner = opt(vars, "SANDBOX_RUNNER").unwrap_or_else(|| "docker".into());
+        if !matches!(sandbox_runner.as_str(), "docker" | "local" | "stub") {
+            bail!("SANDBOX_RUNNER must be docker, local or stub");
+        }
+        let pi_cli_format = opt(vars, "PI_CLI_FORMAT").unwrap_or_else(|| "pi_ndjson".into());
+        if !matches!(pi_cli_format.as_str(), "pi_ndjson" | "claude_stream_json") {
+            bail!("PI_CLI_FORMAT must be pi_ndjson or claude_stream_json");
+        }
+        let pi_cli_command = opt(vars, "PI_CLI_COMMAND").unwrap_or_else(|| {
+            if pi_cli_format == "claude_stream_json" {
+                "claude".into()
+            } else {
+                "pi-cli".into()
+            }
+        });
+        let pi_cli_args_raw = opt(vars, "PI_CLI_ARGS").unwrap_or_else(|| {
+            if pi_cli_format == "claude_stream_json" {
+                "-p --output-format stream-json --verbose".into()
+            } else {
+                String::new()
+            }
+        });
+        let pi_cli_args: Vec<String> = pi_cli_args_raw
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+        let pi_timeout_ms = parse_or(vars, "PI_RUN_TIMEOUT_MS", 120_000u64)?;
+        if !(1_000..=600_000).contains(&pi_timeout_ms) {
+            bail!("PI_RUN_TIMEOUT_MS must be between 1000 and 600000");
+        }
+        let sidecar_retry_attempts = parse_or(vars, "SIDECAR_RETRY_ATTEMPTS", 3u32)?;
+        let sidecar_retry_base_ms = parse_or(vars, "SIDECAR_RETRY_BASE_MS", 200u64)?;
+
         let group_max_virtual_contacts = parse_or(vars, "GROUP_MAX_VIRTUAL_CONTACTS", 10i64)?;
 
         Ok(Self {
@@ -153,17 +279,51 @@ impl Config {
             im_sidecar_url,
             internal_token,
             s3,
+            redis_url,
+            vc_trigger_stream,
+            vc_trigger_group,
+            vc_distill_stream,
+            vc_distill_group,
             register_grants_elite,
             reply_worker_enabled,
             reply_poll_interval_ms,
             reply_batch_size,
             reply_max_attempts,
             reply_lock_timeout_secs,
+            reply_debounce_ms,
+            reply_debounce_max_messages,
+            reply_debounce_max_wait_ms,
+            reply_retry_base_ms,
+            reply_retry_max_ms,
+            vc_contact_lock_ttl_secs,
+            distill_worker_enabled,
+            distill_poll_interval_ms,
+            distill_batch_size,
+            distill_lock_timeout_secs,
             max_upload_size_bytes,
             message_recall_window_secs,
             sync_events_retention_days,
+            sandbox_enabled,
             sandbox_idle_timeout_secs,
+            sandbox_idle_sweep_interval_ms,
             sandbox_image,
+            sandbox_network,
+            sandbox_gateway_url,
+            sandbox_proxy_url,
+            sandbox_jwt_secret,
+            sandbox_token_ttl_secs,
+            sandbox_exec_timeout_ms,
+            sandbox_exec_max_output_bytes,
+            sandbox_max_active,
+            worker_internal_addr,
+            sandbox_worker_url,
+            sandbox_runner,
+            pi_cli_command,
+            pi_cli_args,
+            pi_cli_format,
+            pi_timeout_ms,
+            sidecar_retry_attempts,
+            sidecar_retry_base_ms,
             group_max_virtual_contacts,
         })
     }
@@ -205,6 +365,14 @@ impl Config {
             "test-secret-key".to_string(),
         );
         vars.insert("REPLY_WORKER_ENABLED".to_string(), "false".to_string());
+        vars.insert("DISTILL_WORKER_ENABLED".to_string(), "false".to_string());
+        vars.insert("REPLY_DEBOUNCE_MS".to_string(), "0".to_string());
+        vars.insert("REPLY_RETRY_BASE_MS".to_string(), "100".to_string());
+        vars.insert("SANDBOX_RUNNER".to_string(), "stub".to_string());
+        vars.insert(
+            "SANDBOX_JWT_SECRET".to_string(),
+            "zakchat-test-sandbox-secret-0123456789".to_string(),
+        );
         vars.insert(
             "REGISTER_GRANTS_ELITE".to_string(),
             if register_grants_elite {

@@ -16,14 +16,16 @@ pub struct ToolSpec {
     pub parameters_schema: serde_json::Value,
 }
 
-pub const TOOLS_WHEN_ALLOWED: &[&str] = &[
+/// Always available (conversation + memory only) regardless of `allow_tools`.
+pub const BASELINE_TOOL_NAMES: &[&str] = &["memory_search", "reply"];
+
+/// Registered only when the effective policy has `allow_tools = true`.
+pub const CAPABILITY_TOOL_NAMES: &[&str] = &[
     "bash",
     "http_fetch",
     "workspace_read",
     "workspace_write",
     "memory_save",
-    "memory_search",
-    "reply",
 ];
 
 #[derive(Debug, Clone)]
@@ -33,25 +35,89 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     pub fn default_registry() -> Self {
-        let tools = TOOLS_WHEN_ALLOWED
+        let tools = BASELINE_TOOL_NAMES
             .iter()
+            .chain(CAPABILITY_TOOL_NAMES.iter())
             .map(|name| ToolSpec {
                 name: (*name).to_string(),
                 description: format!("virtual contact tool: {name}"),
-                parameters_schema: serde_json::json!({"type": "object"}),
+                parameters_schema: default_tool_schema(name),
             })
             .collect();
         Self { tools }
     }
 
-    /// `allow_tools = false` registers no tools at all (spec §9.7).
+    /// `allow_tools = false` exposes only the baseline conversation/memory
+    /// tools (`memory_search`, `reply`); capability tools (bash/http_fetch/
+    /// workspace_*/memory_save) are never registered. `allow_tools = true`
+    /// exposes the full set (spec §9.7 + architecture §6.2).
     pub fn tools_for(&self, allow_tools: bool) -> Vec<ToolSpec> {
         if allow_tools {
             self.tools.clone()
         } else {
-            Vec::new()
+            self.tools
+                .iter()
+                .filter(|t| BASELINE_TOOL_NAMES.contains(&t.name.as_str()))
+                .cloned()
+                .collect()
         }
     }
+
+    pub fn baseline_tools(&self) -> Vec<ToolSpec> {
+        self.tools_for(false)
+    }
+}
+
+fn default_tool_schema(name: &str) -> serde_json::Value {
+    match name {
+        "memory_search" => serde_json::json!({
+            "type": "object",
+            "properties": { "query": { "type": "string" }, "limit": { "type": "integer" } },
+            "required": ["query"]
+        }),
+        "reply" => serde_json::json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" } },
+            "required": ["text"]
+        }),
+        "bash" => serde_json::json!({
+            "type": "object",
+            "properties": { "command": { "type": "string" } },
+            "required": ["command"]
+        }),
+        "http_fetch" => serde_json::json!({
+            "type": "object",
+            "properties": { "url": { "type": "string" }, "method": { "type": "string" } },
+            "required": ["url"]
+        }),
+        "workspace_read" => serde_json::json!({
+            "type": "object",
+            "properties": { "path": { "type": "string" } },
+            "required": ["path"]
+        }),
+        "workspace_write" => serde_json::json!({
+            "type": "object",
+            "properties": { "path": { "type": "string" }, "content": { "type": "string" } },
+            "required": ["path", "content"]
+        }),
+        "memory_save" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "content": { "type": "string" },
+                "importance": { "type": "integer", "minimum": 1, "maximum": 5 }
+            },
+            "required": ["content"]
+        }),
+        _ => serde_json::json!({"type": "object"}),
+    }
+}
+
+/// Progress event streamed by a `ReplyEngine` while a Run executes (persisted
+/// into `vc_run_events` for owner-visible thought/tool logs).
+#[derive(Debug, Clone)]
+pub struct ReplyProgressEvent {
+    pub kind: crate::models::virtual_contact::VcRunEventKind,
+    pub payload: serde_json::Value,
 }
 
 impl Default for ToolRegistry {
@@ -62,6 +128,10 @@ impl Default for ToolRegistry {
 
 #[derive(Debug, Clone)]
 pub struct ReplyContext {
+    /// Pre-allocated `vc_runs.id`; used as the AI message `client_msg_id`.
+    pub run_id: Uuid,
+    /// Optional sink for thought/tool progress events (persisted by the worker).
+    pub progress: Option<tokio::sync::mpsc::Sender<ReplyProgressEvent>>,
     pub trigger_id: Uuid,
     pub virtual_contact_id: Uuid,
     pub owner_id: Uuid,
@@ -76,6 +146,9 @@ pub struct ReplyContext {
     pub recent_messages: Vec<Message>,
     pub trigger_message: Message,
     pub group_reply_mode: crate::models::group::GroupReplyMode,
+    /// Per-contact `virtual_contacts.network_allowlist` (merged into the
+    /// short-lived SANDBOX_TOKEN claims).
+    pub network_allowlist: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,10 +237,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tools_are_empty_when_disallowed() {
+    fn baseline_tools_only_when_disallowed() {
         let reg = ToolRegistry::default();
-        assert!(reg.tools_for(false).is_empty());
-        assert_eq!(reg.tools_for(true).len(), TOOLS_WHEN_ALLOWED.len());
+        let baseline: Vec<String> = reg.tools_for(false).into_iter().map(|t| t.name).collect();
+        assert_eq!(
+            baseline,
+            vec!["memory_search".to_string(), "reply".to_string()]
+        );
+        let all: Vec<String> = reg.tools_for(true).into_iter().map(|t| t.name).collect();
+        assert_eq!(
+            all.len(),
+            BASELINE_TOOL_NAMES.len() + CAPABILITY_TOOL_NAMES.len()
+        );
+        for capability in CAPABILITY_TOOL_NAMES {
+            assert!(all.contains(&capability.to_string()));
+            assert!(!baseline.contains(&capability.to_string()));
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use chrono::{DateTime, Duration, Utc};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
@@ -130,8 +131,21 @@ impl JwtService {
         if data.claims.typ != "im" {
             return Err(AppError::unauthorized());
         }
+        if data.claims.sub != expected_im_user_id(data.claims.uid, &data.claims.did) {
+            return Err(AppError::unauthorized_code(
+                "invalid_token",
+                "im token subject does not match uid/did",
+            ));
+        }
         Ok(data.claims)
     }
+}
+
+/// `u<32-hex user id>d<first 12 hex of sha256(device_id)>` (ADR-005). The
+/// Java sidecar computes the same value inside `onUserLoginVerify`.
+pub fn expected_im_user_id(uid: Uuid, did: &str) -> String {
+    let digest = hex::encode(Sha256::digest(did.as_bytes()));
+    format!("u{}d{}", uid.simple(), &digest[..12])
 }
 
 fn map_jwt_error(err: jsonwebtoken::errors::Error) -> AppError {
@@ -184,12 +198,17 @@ mod tests {
     fn im_token_is_signed_with_im_secret_and_rejected_as_access() {
         let s = svc();
         let user_id = Uuid::new_v4();
+        let im_user_id = expected_im_user_id(user_id, "device-0001");
+        // "u" + 32 hex + "d" + 12 hex = 46 chars (docs/architecture.md ADR-005 says 47).
+        assert_eq!(im_user_id.len(), 46);
+        assert!(im_user_id.starts_with(&format!("u{}d", user_id.simple())));
         let (im_token, _) = s
-            .issue_im(user_id, "device-0001", "uabc", Utc::now())
+            .issue_im(user_id, "device-0001", &im_user_id, Utc::now())
             .unwrap();
         let im = s.decode_im(&im_token).unwrap();
         assert_eq!(im.uid, user_id);
         assert_eq!(im.did, "device-0001");
+        assert_eq!(im.sub, im_user_id);
         assert_eq!(im.typ, "im");
         assert_eq!(
             s.decode_access(&im_token).unwrap_err().code(),
@@ -197,5 +216,21 @@ mod tests {
         );
         let other = JwtService::new(SECRET, "another-im-secret-0123456789abcdef", 900);
         assert!(other.decode_im(&im_token).is_err());
+
+        // im_user_id must match uid/did (device binding enforced on login).
+        let (mismatched, _) = s
+            .issue_im(
+                user_id,
+                "device-0001",
+                "u_not_bound_d000000000000",
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(
+            s.decode_im(&mismatched).unwrap_err().code(),
+            "invalid_token"
+        );
+        let other_device = expected_im_user_id(user_id, "device-0002");
+        assert_ne!(im_user_id, other_device);
     }
 }

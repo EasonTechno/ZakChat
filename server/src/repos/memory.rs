@@ -1539,13 +1539,11 @@ impl VirtualContactRepo for MemoryVirtualContactRepo {
                 r.error_code = Some("virtual_contact_deleted".into());
                 r.finished_at = Some(now);
             }
-            for s in db.sandbox_sessions.iter_mut().filter(|s| {
-                s.contact_id == contact_id
-                    && matches!(
-                        s.status,
-                        SandboxSessionStatus::Starting | SandboxSessionStatus::Running
-                    )
-            }) {
+            for s in db
+                .sandbox_sessions
+                .iter_mut()
+                .filter(|s| s.contact_id == contact_id && s.status != SandboxSessionStatus::Removed)
+            {
                 s.status = SandboxSessionStatus::Removed;
                 s.stop_reason = Some(SandboxStopReason::ContactDeleted);
                 s.stopped_at = Some(now);
@@ -1796,6 +1794,55 @@ impl VirtualContactRepo for MemoryVirtualContactRepo {
             }))
         })
     }
+    async fn claim_pending_distillations(
+        &self,
+        limit: i64,
+        now: DateTime<Utc>,
+        stale_before: DateTime<Utc>,
+    ) -> AppResult<Vec<PersonaDistillation>> {
+        self.0.with(|db| {
+            let mut indices: Vec<usize> = db
+                .distillations
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| {
+                    d.status == DistillationStatus::Pending
+                        || (d.status == DistillationStatus::Running
+                            && d.started_at.map(|t| t < stale_before).unwrap_or(true))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            indices.sort_by_key(|i| (db.distillations[*i].created_at, db.distillations[*i].id));
+            let limit = limit.max(0) as usize;
+            if indices.len() > limit {
+                let _ = indices.split_off(limit);
+            }
+            let mut claimed = Vec::new();
+            for i in indices {
+                let d = &mut db.distillations[i];
+                d.status = DistillationStatus::Running;
+                d.started_at = Some(now);
+                claimed.push(d.clone());
+            }
+            Ok(claimed)
+        })
+    }
+    async fn save_distillation(
+        &self,
+        distillation: PersonaDistillation,
+    ) -> AppResult<Option<PersonaDistillation>> {
+        self.0.with(|db| {
+            let Some(existing) = db
+                .distillations
+                .iter_mut()
+                .find(|d| d.id == distillation.id)
+            else {
+                return Ok(None);
+            };
+            *existing = distillation;
+            Ok(Some(existing.clone()))
+        })
+    }
     async fn insert_trigger(&self, trigger: VcTrigger) -> AppResult<VcTrigger> {
         self.0.with(|db| {
             if let Some(existing) = db.triggers.iter().find(|t| {
@@ -1820,12 +1867,18 @@ impl VirtualContactRepo for MemoryVirtualContactRepo {
                 .iter()
                 .enumerate()
                 .filter(|(_, t)| {
-                    t.status == VcTriggerStatus::Queued
+                    (t.status == VcTriggerStatus::Queued && t.available_at <= now)
                         || (t.status == VcTriggerStatus::Running && t.updated_at < stale_before)
                 })
                 .map(|(i, _)| i)
                 .collect();
-            indices.sort_by_key(|i| (db.triggers[*i].created_at, db.triggers[*i].id));
+            indices.sort_by_key(|i| {
+                (
+                    db.triggers[*i].available_at,
+                    db.triggers[*i].created_at,
+                    db.triggers[*i].id,
+                )
+            });
             let limit = limit.max(0) as usize;
             if indices.len() > limit {
                 let _ = indices.split_off(limit);
@@ -1868,6 +1921,7 @@ impl VirtualContactRepo for MemoryVirtualContactRepo {
         &self,
         id: Uuid,
         error_code: &str,
+        available_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> AppResult<Option<VcTrigger>> {
         self.0.with(|db| {
@@ -1876,8 +1930,45 @@ impl VirtualContactRepo for MemoryVirtualContactRepo {
             };
             t.status = VcTriggerStatus::Queued;
             t.error_code = Some(error_code.to_string());
+            t.available_at = available_at;
             t.updated_at = now;
             Ok(Some(t.clone()))
+        })
+    }
+    async fn claim_pending_for_conversation(
+        &self,
+        contact_id: Uuid,
+        conversation_id: Uuid,
+        limit: i64,
+        now: DateTime<Utc>,
+    ) -> AppResult<Vec<VcTrigger>> {
+        self.0.with(|db| {
+            let mut indices: Vec<usize> = db
+                .triggers
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    t.contact_id == contact_id
+                        && t.conversation_id == conversation_id
+                        && t.status == VcTriggerStatus::Queued
+                        && t.available_at <= now
+                })
+                .map(|(i, _)| i)
+                .collect();
+            indices.sort_by_key(|i| (db.triggers[*i].created_at, db.triggers[*i].id));
+            let limit = limit.max(0) as usize;
+            if indices.len() > limit {
+                let _ = indices.split_off(limit);
+            }
+            let mut claimed = Vec::new();
+            for i in indices {
+                let t = &mut db.triggers[i];
+                t.status = VcTriggerStatus::Running;
+                t.attempt += 1;
+                t.updated_at = now;
+                claimed.push(t.clone());
+            }
+            Ok(claimed)
         })
     }
     async fn list_triggers_for_contact(
@@ -2026,10 +2117,50 @@ impl VirtualContactRepo for MemoryVirtualContactRepo {
             Ok(items.into_iter().next())
         })
     }
+    async fn find_sandbox_session(
+        &self,
+        contact_id: Uuid,
+        session_id: Uuid,
+    ) -> AppResult<Option<SandboxSession>> {
+        self.0.with(|db| {
+            Ok(db
+                .sandbox_sessions
+                .iter()
+                .find(|s| s.contact_id == contact_id && s.id == session_id)
+                .cloned())
+        })
+    }
+    async fn list_active_sandbox_sessions(&self) -> AppResult<Vec<SandboxSession>> {
+        self.0.with(|db| {
+            Ok(db
+                .sandbox_sessions
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.status,
+                        SandboxSessionStatus::Starting | SandboxSessionStatus::Running
+                    )
+                })
+                .cloned()
+                .collect())
+        })
+    }
     async fn create_sandbox_session(&self, session: SandboxSession) -> AppResult<SandboxSession> {
         self.0.with(|db| {
             db.sandbox_sessions.push(session.clone());
             Ok(session)
+        })
+    }
+    async fn save_sandbox_session(
+        &self,
+        session: SandboxSession,
+    ) -> AppResult<Option<SandboxSession>> {
+        self.0.with(|db| {
+            let Some(existing) = db.sandbox_sessions.iter_mut().find(|s| s.id == session.id) else {
+                return Ok(None);
+            };
+            *existing = session;
+            Ok(Some(existing.clone()))
         })
     }
     async fn append_sandbox_log(&self, log: NewSandboxLog) -> AppResult<SandboxLog> {

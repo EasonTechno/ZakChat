@@ -426,6 +426,17 @@ pub trait VirtualContactRepo: Send + Sync {
         now: DateTime<Utc>,
     ) -> AppResult<Option<PersonaDistillation>>;
     async fn has_running_distillation(&self, contact_id: Uuid) -> AppResult<bool>;
+    /// Claims pending (or stale running) distillation tasks for the worker.
+    async fn claim_pending_distillations(
+        &self,
+        limit: i64,
+        now: DateTime<Utc>,
+        stale_before: DateTime<Utc>,
+    ) -> AppResult<Vec<PersonaDistillation>>;
+    async fn save_distillation(
+        &self,
+        distillation: PersonaDistillation,
+    ) -> AppResult<Option<PersonaDistillation>>;
 
     /// Idempotent by `(trigger_message_id, contact_id)`; returns existing row.
     async fn insert_trigger(&self, trigger: VcTrigger) -> AppResult<VcTrigger>;
@@ -448,8 +459,18 @@ pub trait VirtualContactRepo: Send + Sync {
         &self,
         id: Uuid,
         error_code: &str,
+        available_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> AppResult<Option<VcTrigger>>;
+    /// Debounce helper: atomically claims queued triggers for the same
+    /// `(contact_id, conversation_id)` that are already available.
+    async fn claim_pending_for_conversation(
+        &self,
+        contact_id: Uuid,
+        conversation_id: Uuid,
+        limit: i64,
+        now: DateTime<Utc>,
+    ) -> AppResult<Vec<VcTrigger>>;
     async fn list_triggers_for_contact(
         &self,
         contact_id: Uuid,
@@ -482,7 +503,17 @@ pub trait VirtualContactRepo: Send + Sync {
     ) -> AppResult<Vec<VcRunEvent>>;
 
     async fn latest_sandbox_session(&self, contact_id: Uuid) -> AppResult<Option<SandboxSession>>;
+    async fn find_sandbox_session(
+        &self,
+        contact_id: Uuid,
+        session_id: Uuid,
+    ) -> AppResult<Option<SandboxSession>>;
+    async fn list_active_sandbox_sessions(&self) -> AppResult<Vec<SandboxSession>>;
     async fn create_sandbox_session(&self, session: SandboxSession) -> AppResult<SandboxSession>;
+    async fn save_sandbox_session(
+        &self,
+        session: SandboxSession,
+    ) -> AppResult<Option<SandboxSession>>;
     async fn append_sandbox_log(&self, log: NewSandboxLog) -> AppResult<SandboxLog>;
     async fn list_sandbox_logs(
         &self,

@@ -39,6 +39,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,6 +65,7 @@ import com.zakchat.android.ui.glue.Routes
 import com.zakchat.android.ui.glue.attachmentLabel
 import com.zakchat.android.ui.glue.formatBytes
 import com.zakchat.android.ui.glue.formatDuration
+import com.zakchat.android.ui.glue.formatFullTime
 import com.zakchat.android.ui.glue.formatGroupStamp
 import com.zakchat.android.ui.glue.hostOf
 import com.zakchat.android.ui.glue.messagePreviewText
@@ -71,8 +73,10 @@ import com.zakchat.android.ui.glue.senderNameOf
 import com.zakchat.android.ui.glue.shouldShowTimeStamp
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import ui.feice.mochi.basic.MochiBarIconButton
 import ui.feice.mochi.basic.MochiButton
 import ui.feice.mochi.basic.MochiButtonStyle
@@ -98,6 +102,7 @@ import ui.feice.mochi.basic.MochiShareAction
 import ui.feice.mochi.basic.MochiShareContact
 import ui.feice.mochi.basic.MochiSharePreview
 import ui.feice.mochi.basic.MochiShareSheet
+import ui.feice.mochi.basic.MochiShareSheetDefaults
 import ui.feice.mochi.basic.MochiShareTarget
 import ui.feice.mochi.basic.MochiSheet
 import ui.feice.mochi.basic.MochiWebPreviewCard
@@ -106,6 +111,7 @@ import ui.feice.mochi.basic.MochiSheetHeader
 import ui.feice.mochi.basic.MochiToolbarScaffold
 import ui.feice.mochi.basic.Text
 import ui.feice.mochi.basic.mochiLightboxSource
+import ui.feice.mochi.basic.mochiSheetBackdrop
 import ui.feice.mochi.basic.rememberMochiLightboxState
 import ui.feice.mochi.basic.rememberMochiSheetState
 import ui.feice.mochi.effect.content.MochiBlurRevealText
@@ -117,6 +123,7 @@ import ui.feice.mochi.effect.glass.mochiBackdropSource
 import ui.feice.mochi.effect.glass.rememberMochiBackdrop
 import ui.feice.mochi.icons.MochiLucideIcon
 import ui.feice.mochi.list.MochiListButton
+import ui.feice.mochi.list.MochiListIconTile
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.list.MochiListStatusChip
@@ -247,6 +254,10 @@ fun ChatScreen(conversationId: String) {
     val lightbox = rememberMochiLightboxState()
     val membersSheet = rememberMochiSheetState()
     val shareSheet = rememberMochiSheetState()
+    val shareOptionsSheet = rememberMochiSheetState()
+    val context = LocalContext.current
+    val browser = LocalBrowser.current
+    val favoriteIds by graph.favorites.ids.collectAsState()
     var forwardMessage by remember { mutableStateOf<Message?>(null) }
     var announcementDraft by remember(conversationId, group?.announcement) { mutableStateOf(group?.announcement.orEmpty()) }
     val replyTo = replyToId?.let { id -> messages.firstOrNull { it.id == id } }
@@ -348,7 +359,7 @@ fun ChatScreen(conversationId: String) {
 
     Box(Modifier.fillMaxSize()) {
         MochiToolbarScaffold(
-            modifier = Modifier.fillMaxSize().mochiBackdropSource(backdrop),
+            modifier = Modifier.fillMaxSize().mochiBackdropSource(backdrop).mochiSheetBackdrop(shareSheet),
             toolbar = {
                 MochiComposerBar(
                     value = draft,
@@ -718,69 +729,419 @@ fun ChatScreen(conversationId: String) {
         }
     }
 
-    // ---------------------------------------------------------------- 转发 share sheet（MochiShareSheet）
+    // ---------------------------------------------------------------- 转发 / 分享面板（MochiShareSheet）
+    // 对照官方 ShareSheetPage：MochiSharePreview + MochiShareContact 最近联系人 + MochiShareTarget 目标条
+    // + MochiShareAction 分组/置顶/拖拽排序（顺序持久化）+ mochiSheetBackdrop 背景收缩。
     val forward = forwardMessage
+    val forwardText = forward?.let { it.text.ifBlank { messagePreviewText(it) } }.orEmpty()
+    val forwardUrl = remember(forward) { findFirstUrl(forward?.text.orEmpty()) }
+    val forwardImages = forward?.attachments?.filter { it.isImage }.orEmpty()
+    val favoriteKey = forward?.let { "message:${it.id}" }
+    val isFavorited = favoriteKey != null && favoriteKey in favoriteIds
+
+    fun copyForwardText() {
+        clipboard.setText(AnnotatedString(forwardText))
+        toast.show("已复制文本")
+    }
+
+    fun toggleForwardFavorite() {
+        val key = favoriteKey ?: return
+        val added = graph.favorites.toggle(key)
+        toast.show(if (added) "已收藏" else "已取消收藏")
+    }
+
+    fun saveForwardAttachments() {
+        val msg = forward ?: return
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                if (forwardImages.isNotEmpty()) {
+                    forwardImages.all { att ->
+                        saveImageToGallery(context, att.path, att.name.ifBlank { "zakchat_${System.currentTimeMillis()}.jpg" })
+                    }
+                } else {
+                    msg.attachments.isNotEmpty() && msg.attachments.all { att -> saveFileToDownloads(context, att.path, att.name) }
+                }
+            }
+            toast.show(if (saved) (if (forwardImages.isNotEmpty()) "已保存图片到相册" else "已保存文件到下载目录") else "没有可保存的内容或保存失败")
+        }
+    }
+
+    // 与官方 AllActionCatalog 对应的操作目录（按当前消息内容动态裁剪，保证每一项都真实可用）
+    val messageCatalog: List<ShareActionMeta> = buildList {
+        add(ShareActionMeta("copy", "复制文本", "复制这条消息的文字", group = 0, icon = "copy", defaultPinned = true))
+        if (forwardImages.isNotEmpty()) {
+            add(ShareActionMeta("save", "保存图片", "保存到相册 Pictures/ZakChat", group = 0, icon = "download", defaultPinned = true))
+        } else if (!forward?.attachments.isNullOrEmpty()) {
+            add(ShareActionMeta("save", "保存文件", "保存到下载目录 ZakChat", group = 0, icon = "download", defaultPinned = true))
+        }
+        add(
+            ShareActionMeta(
+                "bookmark",
+                if (isFavorited) "取消收藏" else "收藏",
+                if (isFavorited) "从本机收藏移除" else "收藏到本机列表",
+                group = 0,
+                icon = "bookmark",
+                defaultPinned = true,
+            ),
+        )
+        if (forwardUrl != null) {
+            add(ShareActionMeta("copy-link", "复制链接", forwardUrl.take(56), group = 1, icon = "link"))
+            add(ShareActionMeta("open-browser", "在浏览器中打开", hostOf(forwardUrl), group = 1, icon = "globe"))
+        }
+        add(ShareActionMeta("pin", if (conversation.pinned) "取消置顶会话" else "置顶会话", "当前会话", group = 1, icon = "pin"))
+        add(ShareActionMeta("mute", if (conversation.muted) "取消静音" else "会话静音", "当前会话", group = 1, icon = "bell-off"))
+        add(ShareActionMeta("read", "标为已读", "当前会话", group = 1, icon = "check-check"))
+        add(ShareActionMeta("quote", "引用回复", "回到输入框引用这条消息", group = 1, icon = "reply"))
+        if (forward?.outgoing == true) {
+            add(ShareActionMeta("recall", "撤回消息", "撤回我发出的消息", group = 2, icon = "rotate-ccw"))
+        }
+        add(ShareActionMeta("delete", "删除消息", "仅从本机删除", group = 2, destructive = true, icon = "trash-2"))
+    }
+    var messageOrder by remember(forward?.id) {
+        mutableStateOf(loadShareOrder(graph.store, "message", messageCatalog))
+    }
+    val messageActions = messageOrder.mapNotNull { item ->
+        val meta = messageCatalog.firstOrNull { it.id == item.id } ?: return@mapNotNull null
+        MochiShareAction(
+            id = meta.id,
+            label = meta.label,
+            subtitle = meta.subtitle,
+            destructive = meta.destructive,
+            pinned = item.pinned,
+            group = meta.group,
+            icon = { tint -> MochiLucideIcon(meta.icon, tint = tint) },
+            onClick = {
+                when (meta.id) {
+                    "copy" -> copyForwardText()
+                    "save" -> saveForwardAttachments()
+                    "bookmark" -> toggleForwardFavorite()
+                    "copy-link" -> {
+                        val url = forwardUrl
+                        if (url != null) {
+                            clipboard.setText(AnnotatedString(url))
+                            toast.show("已复制链接")
+                        }
+                    }
+                    "open-browser" -> forwardUrl?.let { browser.open(it) }
+                    "pin" -> scope.launch {
+                        graph.chat.setPinned(conversationId, !conversation.pinned)
+                        toast.show(if (conversation.pinned) "已取消置顶" else "已置顶会话")
+                    }
+                    "mute" -> scope.launch {
+                        graph.chat.setMuted(conversationId, !conversation.muted)
+                        toast.show(if (conversation.muted) "已取消静音" else "已静音会话")
+                    }
+                    "read" -> scope.launch {
+                        graph.chat.markRead(conversationId)
+                        toast.show("已标为已读")
+                    }
+                    "quote" -> forward?.let {
+                        replyToId = it.id
+                        toast.show("已引用，回到输入框回复")
+                    }
+                    "recall" -> forward?.let { msg ->
+                        scope.launch {
+                            graph.chat.recallMessage(msg.id)
+                            toast.show("已撤回消息")
+                        }
+                    }
+                    "delete" -> forward?.let { msg ->
+                        scope.launch {
+                            graph.chat.deleteMessage(msg.id)
+                            toast.show("已删除消息")
+                        }
+                    }
+                }
+            },
+        )
+    }.toImmutableList()
+
+    fun groupNamesForGroupId(groupId: String?): List<String> {
+        val g = groups.firstOrNull { it.id == groupId } ?: return emptyList()
+        return (g.memberIds + g.ownerId).distinct().mapNotNull { id ->
+            when {
+                id == ME_ID -> profile.nickname.ifBlank { "我" }
+                else -> virtuals.firstOrNull { it.id == id }?.name ?: contacts.firstOrNull { it.id == id }?.name
+            }
+        }.ifEmpty { listOf(g.name) }
+    }
+
+    suspend fun forwardToConversation(target: Conversation, targetTitle: String) {
+        val msg = forward ?: return
+        graph.chat.sendMessage(
+            conversationId = target.id,
+            senderId = profile.id.ifBlank { ME_ID },
+            senderName = profile.nickname.ifBlank { "我" },
+            outgoing = true,
+            kind = msg.kind,
+            text = msg.text,
+            attachments = msg.attachments,
+        )
+        toast.show("已转发到「$targetTitle」")
+    }
+
+    val shareContacts = buildList {
+        conversations.filter { it.id != conversationId }.forEach { target ->
+            val (targetTitle, targetAvatar) = conversationLabel(target)
+            add(
+                MochiShareContact(
+                    id = "conv:${target.id}",
+                    name = targetTitle,
+                    channelLabel = when (target.kind) {
+                        ConversationKind.Group -> "群聊"
+                        ConversationKind.Direct, ConversationKind.Virtual -> "最近聊天"
+                    },
+                    avatar = {
+                        if (target.kind == ConversationKind.Group) {
+                            GroupAvatarFor(
+                                memberNames = groupNamesForGroupId(target.groupId),
+                                size = MochiShareSheetDefaults.ContactAvatarSize,
+                            )
+                        } else {
+                            MochiAvatarFor(targetTitle, targetAvatar, MochiShareSheetDefaults.ContactAvatarSize)
+                        }
+                    },
+                    onClick = {
+                        shareSheet.hide()
+                        if (forward != null) scope.launch { forwardToConversation(target, targetTitle) }
+                    },
+                ),
+            )
+        }
+        if (size < 12) {
+            val existingPeers = conversations.mapNotNull { it.peerId }.toSet()
+            val extra = buildList {
+                contacts.forEach { add(Triple(it.id, it.name, it.avatarPath)) }
+                virtuals.forEach { add(Triple(it.id, it.name, it.avatarPath)) }
+            }.filter { it.first !in existingPeers }
+            for (peer in extra) {
+                if (size >= 12) break
+                val (peerId, peerName, peerAvatar) = peer
+                val peerKind = if (virtuals.any { it.id == peerId }) ConversationKind.Virtual else ConversationKind.Direct
+                add(
+                    MochiShareContact(
+                        id = "friend:$peerId",
+                        name = peerName,
+                        channelLabel = "好友",
+                        avatar = { MochiAvatarFor(peerName, peerAvatar, MochiShareSheetDefaults.ContactAvatarSize) },
+                        onClick = {
+                            shareSheet.hide()
+                            val msg = forward
+                            if (msg != null) {
+                                scope.launch {
+                                    val target = graph.chat.ensureConversation(
+                                        kind = peerKind,
+                                        peerId = peerId,
+                                        title = peerName,
+                                        avatarPath = peerAvatar,
+                                    )
+                                    forwardToConversation(target, peerName)
+                                }
+                            }
+                        },
+                    ),
+                )
+            }
+        }
+    }.toImmutableList()
+
+    val shareTargets = buildList {
+        add(
+            MochiShareTarget(
+                id = "system",
+                label = "系统分享",
+                icon = { MochiLucideIcon("share-2", size = 24.dp, tint = MochiTheme.colorScheme.primary) },
+                onClick = {
+                    shareSheet.hide()
+                    systemShareTextOrImage(context, "分享消息", forwardText, forwardImages.firstOrNull()?.path)
+                },
+            ),
+        )
+        add(
+            MochiShareTarget(
+                id = "copy-text",
+                label = "复制文本",
+                icon = { MochiLucideIcon("copy", size = 24.dp, tint = MochiTheme.colorScheme.secondary) },
+                onClick = {
+                    shareSheet.hide()
+                    copyForwardText()
+                },
+            ),
+        )
+        if (forwardImages.isNotEmpty() || !forward?.attachments.isNullOrEmpty()) {
+            add(
+                MochiShareTarget(
+                    id = "save",
+                    label = if (forwardImages.isNotEmpty()) "保存图片" else "保存文件",
+                    icon = { MochiLucideIcon("download", size = 24.dp, tint = MochiTheme.colorScheme.tertiary) },
+                    onClick = {
+                        shareSheet.hide()
+                        saveForwardAttachments()
+                    },
+                ),
+            )
+        }
+        if (forwardUrl != null) {
+            add(
+                MochiShareTarget(
+                    id = "copy-link",
+                    label = "复制链接",
+                    icon = { MochiLucideIcon("link", size = 24.dp, tint = MochiTheme.colorScheme.primary) },
+                    onClick = {
+                        shareSheet.hide()
+                        clipboard.setText(AnnotatedString(forwardUrl))
+                        toast.show("已复制链接")
+                    },
+                ),
+            )
+            add(
+                MochiShareTarget(
+                    id = "browser",
+                    label = "浏览器",
+                    icon = { MochiLucideIcon("globe", size = 24.dp, tint = MochiTheme.colorScheme.tertiary) },
+                    onClick = {
+                        shareSheet.hide()
+                        browser.open(forwardUrl)
+                    },
+                ),
+            )
+        }
+        add(
+            MochiShareTarget(
+                id = "favorite",
+                label = if (isFavorited) "已收藏" else "收藏",
+                icon = { MochiLucideIcon("bookmark", size = 24.dp, tint = MochiTheme.colorScheme.secondary) },
+                onClick = {
+                    shareSheet.hide()
+                    toggleForwardFavorite()
+                },
+            ),
+        )
+    }.toImmutableList()
+
     MochiShareSheet(
         state = shareSheet,
         preview = MochiSharePreview(
-            title = forward?.let { messagePreviewText(it) }?.take(28) ?: "转发消息",
-            subtitle = forward?.let { message -> if (message.outgoing) "我发送的消息" else "${message.senderName.ifBlank { "对方" }} 的消息" } ?: "选择要转发到的会话",
-            optionsLabel = "复制内容",
+            title = forward?.let { msg ->
+                when {
+                    msg.text.isNotBlank() -> msg.text.replace('\n', ' ').take(28)
+                    msg.attachments.isNotEmpty() -> "${attachmentLabel(msg.attachments.first())}（${msg.attachments.size}）"
+                    else -> messagePreviewText(msg)
+                }
+            } ?: "转发消息",
+            subtitle = forward?.let { msg ->
+                val sender = if (msg.outgoing) "我发送的" else "${msg.senderName.ifBlank { "对方" }} 的"
+                val kindLabel = when (msg.kind) {
+                    MessageKind.Image -> "图片消息"
+                    MessageKind.File -> "文件消息"
+                    MessageKind.Voice -> "语音消息"
+                    else -> "消息"
+                }
+                "$sender$kindLabel · ${formatFullTime(msg.createdAt)}"
+            } ?: "选择好友或操作",
+            optionsLabel = "消息详情",
             onOptionsClick = {
-                val msg = forward
-                if (msg != null) {
-                    clipboard.setText(AnnotatedString(msg.text.ifBlank { messagePreviewText(msg) }))
-                    toast.show("已复制")
+                shareSheet.hide()
+                shareOptionsSheet.show()
+            },
+            thumbnail = forward?.let { msg ->
+                {
+                    val firstImage = msg.attachments.firstOrNull { it.isImage }
+                    if (firstImage != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(MochiShareSheetDefaults.PreviewThumbnailSize)
+                                .clip(MochiRoundedRectangle(MochiShareSheetDefaults.PreviewThumbnailCorner)),
+                        ) {
+                            MediaImage(
+                                path = firstImage.path,
+                                modifier = Modifier.fillMaxSize(),
+                                contentDescription = "预览缩略图",
+                                contentScale = ContentScale.Crop,
+                                maxSize = 256,
+                            )
+                        }
+                    } else {
+                        val icon = when (msg.kind) {
+                            MessageKind.Image -> "image"
+                            MessageKind.File -> "file-text"
+                            MessageKind.Voice -> "mic"
+                            else -> "message-circle"
+                        }
+                        MochiListIconTile(
+                            containerColor = MochiTheme.colorScheme.primaryContainer,
+                            contentColor = MochiTheme.colorScheme.onPrimaryContainer,
+                            size = MochiShareSheetDefaults.PreviewThumbnailSize,
+                            cornerRadius = MochiShareSheetDefaults.PreviewThumbnailCorner,
+                        ) {
+                            MochiLucideIcon(icon, size = 22.dp, tint = MochiTheme.colorScheme.onPrimaryContainer)
+                        }
+                    }
                 }
             },
         ),
-        contacts = conversations.filter { it.id != conversationId }.map { target ->
-            val (targetTitle, targetAvatar) = conversationLabel(target)
-            MochiShareContact(
-                id = target.id,
-                name = targetTitle,
-                channelLabel = when (target.kind) {
-                    ConversationKind.Group -> "群聊"
-                    ConversationKind.Direct, ConversationKind.Virtual -> "好友"
-                },
-                avatar = { MochiAvatarFor(targetTitle, targetAvatar, 48.dp) },
-                onClick = {
-                    val msg = forward
-                    shareSheet.hide()
-                    if (msg != null) {
-                        scope.launch {
-                            graph.chat.sendMessage(
-                                conversationId = target.id,
-                                senderId = profile.id.ifBlank { ME_ID },
-                                senderName = profile.nickname.ifBlank { "我" },
-                                outgoing = true,
-                                kind = msg.kind,
-                                text = msg.text,
-                                attachments = msg.attachments,
-                            )
-                            toast.show("已转发到「$targetTitle」")
-                        }
-                    }
-                },
-            )
-        }.toImmutableList(),
-        targets = persistentListOf(
-            MochiShareTarget(
-                id = "copy",
-                label = "复制文本",
-                icon = { MochiLucideIcon("copy") },
-                onClick = {
-                    val msg = forward
-                    if (msg != null) {
-                        clipboard.setText(AnnotatedString(msg.text.ifBlank { messagePreviewText(msg) }))
-                        toast.show("已复制")
-                    }
-                    shareSheet.hide()
-                },
-            ),
-        ),
-        actions = persistentListOf<MochiShareAction>(),
+        contacts = shareContacts,
+        targets = shareTargets,
+        actions = messageActions.toImmutableList(),
+        onActionsOrderChange = { updated ->
+            val items = updated.map { ShareOrderItem(it.id, it.pinned) }
+            messageOrder = items
+            saveShareOrder(graph.store, "message", items)
+        },
     )
+
+    MochiSheet(state = shareOptionsSheet) {
+        MochiSheetHeader(
+            title = "消息详情",
+            navigationIcon = {
+                MochiBarIconButton(onClick = { shareOptionsSheet.hide() }) {
+                    MochiLucideIcon("x", contentDescription = "关闭")
+                }
+            },
+        )
+        MochiSheetContent {
+            val msg = forward
+            MochiListSection(header = "分享内容") {
+                MochiListRow(
+                    title = "发送者",
+                    value = if (msg?.outgoing == true) "我" else msg?.senderName?.ifBlank { title } ?: "-",
+                    leading = { MochiLucideIcon("user-round") },
+                )
+                MochiListRow(
+                    title = "时间",
+                    value = if (msg != null) formatFullTime(msg.createdAt) else "-",
+                    leading = { MochiLucideIcon("clock") },
+                )
+                MochiListRow(
+                    title = "类型",
+                    value = when (msg?.kind) {
+                        MessageKind.Image -> "图片 · ${msg.attachments.size} 张"
+                        MessageKind.File -> "文件 · ${msg.attachments.size} 个"
+                        MessageKind.Voice -> "语音"
+                        MessageKind.System -> "系统消息"
+                        else -> "文字"
+                    },
+                    leading = { MochiLucideIcon("file-text") },
+                )
+                MochiListRow(
+                    title = "收藏状态",
+                    value = if (isFavorited) "已收藏" else "未收藏",
+                    leading = { MochiLucideIcon("bookmark") },
+                )
+            }
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                MochiButton(
+                    onClick = {
+                        shareOptionsSheet.hide()
+                        toggleForwardFavorite()
+                    },
+                    style = MochiButtonStyle.Tonal,
+                ) {
+                    Text(if (isFavorited) "取消收藏" else "收藏这条消息")
+                }
+            }
+        }
+    }
 }
 
 @Composable

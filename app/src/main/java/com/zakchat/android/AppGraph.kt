@@ -90,6 +90,24 @@ class ChatDraftStore {
     }
 }
 
+/** 分享面板「收藏」：把消息 / 朋友圈 / 文件收藏到本机列表（键形如 message:<id>、moment:<id>）。 */
+class FavoritesStore(private val store: LocalStore) {
+    private val _ids = MutableStateFlow(load())
+    val ids: StateFlow<Set<String>> = _ids.asStateFlow()
+
+    private fun load(): Set<String> =
+        store.kvGet("favorites")?.split('\n')?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet().orEmpty()
+
+    fun toggle(key: String): Boolean {
+        val current = _ids.value
+        val nowFavorite = key !in current
+        val next = if (nowFavorite) current + key else current - key
+        store.kvPut("favorites", next.joinToString("\n"))
+        _ids.value = next
+        return nowFavorite
+    }
+}
+
 /** 朋友圈发布页图片草稿（支持排序与移除）。 */
 class MomentDraftStore {
     private val _images = MutableStateFlow<List<Attachment>>(emptyList())
@@ -142,6 +160,7 @@ class AppGraph(val application: Application) {
     val engine = VirtualContactEngine(this)
     val chatDrafts = ChatDraftStore()
     val momentDrafts = MomentDraftStore()
+    val favorites = FavoritesStore(store)
     val editor = EditorSession(this)
 
     suspend fun deleteVirtualContact(virtualId: String) {

@@ -10,6 +10,10 @@ import com.zakchat.android.data.model.Conversation
 import com.zakchat.android.data.model.Group
 import com.zakchat.android.data.model.VirtualContact
 import com.zakchat.android.data.remote.HttpZakChatApi
+import com.zakchat.android.data.remote.MediaUploader
+import com.zakchat.android.data.remote.MobileImSdkRealtimeAdapter
+import com.zakchat.android.data.remote.SessionStore
+import com.zakchat.android.data.remote.WsRealtimeTransport
 import com.zakchat.android.data.remote.ZakChatApi
 import com.zakchat.android.data.repository.AuthRepository
 import com.zakchat.android.data.repository.ChatRepository
@@ -26,11 +30,16 @@ import com.zakchat.android.data.repository.MediaRepository
 import com.zakchat.android.data.repository.MomentRepository
 import com.zakchat.android.data.repository.SettingsRepository
 import com.zakchat.android.data.repository.VirtualContactRepository
+import com.zakchat.android.data.sync.SyncManager
 import com.zakchat.android.domain.VirtualContactEngine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 /** 图片编辑页的来源：聊天会话附件或朋友圈发布草稿（owner 批准的 G1 方案 C）。 */
 sealed interface EditorTarget {
@@ -114,24 +123,125 @@ class MomentDraftStore {
     }
 }
 
-/** 应用依赖图：本地缓存仓库 + 远端 API 占位 + 规则引擎 + 内存草稿。 */
+/** 应用依赖图：真实 API 客户端 + SQLite 缓存仓库 + 同步管理器 + 实时通道 + 内存草稿。 */
 class AppGraph(val application: Application) {
     val store = LocalStore(application)
     val settings: SettingsRepository = LocalSettingsRepository(application)
-    val api: ZakChatApi = HttpZakChatApi { settings.settings.value.apiBaseUrl }
-    val auth: AuthRepository = LocalAuthRepository(store, api)
-    val chat: ChatRepository = LocalChatRepository(store, api)
-    val contacts: ContactRepository = LocalContactRepository(store, api)
-    val groups: GroupRepository = LocalGroupRepository(store, api)
-    val moments: MomentRepository = LocalMomentRepository(store, api) { auth.profile.value }
-    val virtualContacts: VirtualContactRepository = LocalVirtualContactRepository(store, api)
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val session = SessionStore(application)
+
+    private var authImpl: LocalAuthRepository? = null
+
+    val api: ZakChatApi = HttpZakChatApi(
+        baseUrlProvider = { settings.settings.value.apiBaseUrl },
+        accessTokenProvider = { session.accessToken() },
+        myUserIdProvider = { session.currentUserId() },
+        onRefresh = { authImpl?.refreshAccessToken() ?: false },
+        onSessionExpired = { scope.launch { authImpl?.expireSession() } },
+    )
+    val uploader = MediaUploader(api)
+
+    private val chatImpl = LocalChatRepository(store, api, session, uploader, scope)
+    private val virtualImpl = LocalVirtualContactRepository(store, api, session, uploader, scope)
+    private val contactImpl = LocalContactRepository(store, api, session) {
+        virtualImpl.virtualContacts.value.map { it.id }.toSet()
+    }
+    private val groupImpl = LocalGroupRepository(store, api, session)
+    private val momentImpl = LocalMomentRepository(store, api, uploader)
+    private val authRepo = LocalAuthRepository(store, api, session, uploader).also { authImpl = it }
+
+    val auth: AuthRepository = authRepo
+    val chat: ChatRepository = chatImpl
+    val contacts: ContactRepository = contactImpl
+    val groups: GroupRepository = groupImpl
+    val moments: MomentRepository = momentImpl
+    val virtualContacts: VirtualContactRepository = virtualImpl
     val media: MediaRepository = LocalMediaRepository(application)
+
+    val wsRealtime = WsRealtimeTransport(
+        baseUrlProvider = { settings.settings.value.apiBaseUrl },
+        tokenProvider = { session.accessToken() },
+    )
+    val imSidecar = MobileImSdkRealtimeAdapter(api, session)
+    val sync = SyncManager(
+        scope = scope,
+        api = api,
+        session = session,
+        store = store,
+        auth = auth,
+        chat = chat,
+        contacts = contacts,
+        groups = groups,
+        moments = moments,
+        virtualContacts = virtualContacts,
+        ws = wsRealtime,
+        imSidecar = imSidecar,
+    )
+
     // G2：Coil 仅作为非 UI 图片加载基础设施（默认内存缓存 + 磁盘缓存），图片展示仍由 mochi 内容槽承载
     val imageLoader: ImageLoader = ImageLoader.Builder(application).build()
     val engine = VirtualContactEngine(this)
     val chatDrafts = ChatDraftStore()
     val momentDrafts = MomentDraftStore()
     val editor = EditorSession(this)
+
+    private var booted = false
+
+    init {
+        authRepo.onLoggedIn = { handleLoggedIn() }
+        authRepo.onLoggedOut = { handleLoggedOut() }
+        // 虚拟联系人 → 会话/联系人 跨仓库回调（P3 真实服务端链路）
+        virtualImpl.onRemoteMessage = { message -> chatImpl.upsertRemoteMessage(message) }
+        virtualImpl.onOwnedCreated = {
+            runCatching { contactImpl.refresh() }
+            runCatching { chatImpl.refresh() }
+            sync.requestSync()
+        }
+        virtualImpl.onOwnedChanged = {
+            runCatching { contactImpl.refresh() }
+            runCatching { chatImpl.pullConversations() }
+        }
+    }
+
+    /** 应用启动：恢复本地会话（离线时保留缓存进入应用，同步层自动重试）。 */
+    suspend fun boot() {
+        if (booted) return
+        booted = true
+        auth.restore()
+    }
+
+    private suspend fun handleLoggedIn() {
+        chatImpl.reload()
+        contactImpl.reload()
+        groupImpl.reload()
+        momentImpl.reload()
+        virtualImpl.reload()
+        sync.start()
+        sync.requestSync()
+    }
+
+    /** 登出/会话失效：停止同步、清空本账号 SQLite 数据与本地媒体，保留应用设置。 */
+    private suspend fun handleLoggedOut() {
+        sync.stop()
+        store.clearAll()
+        runCatching { media.clearMedia() }
+        chatImpl.reload()
+        contactImpl.reload()
+        groupImpl.reload()
+        momentImpl.reload()
+        virtualImpl.reload()
+        chatDrafts.attachments.value.keys.toList().forEach { chatDrafts.clear(it) }
+        momentDrafts.clear()
+        editor.finish()
+    }
+
+    fun requestSync() {
+        sync.requestSync()
+    }
+
+    suspend fun logout() {
+        auth.logout()
+    }
 
     suspend fun deleteVirtualContact(virtualId: String) {
         chat.conversations.value.filter { it.peerId == virtualId }.forEach { chat.deleteConversation(it.id) }

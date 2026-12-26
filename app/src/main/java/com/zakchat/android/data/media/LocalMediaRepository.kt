@@ -206,6 +206,13 @@ class LocalMediaRepository(private val context: Context) : MediaRepository {
         _revision.value += 1
     }
 
+    override suspend fun clearMedia() = withContext(Dispatchers.IO) {
+        mediaDir.listFiles()?.forEach { it.delete() }
+        cameraDir.listFiles()?.forEach { it.delete() }
+        cache.evictAll()
+        _revision.value += 1
+    }
+
     override suspend fun deleteFile(path: String) = withContext(Dispatchers.IO) {
         val file = File(path)
         if (file.exists() && file.absolutePath.startsWith(mediaDir.absolutePath)) {

@@ -3,7 +3,7 @@ name = "zakchat-server"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
-description = "ZakChat backend (P1): axum + sqlx PostgreSQL + Redis + S3-compatible storage"
+description = "ZakChat backend (P2): axum + sqlx PostgreSQL + Redis + S3-compatible storage + sandbox/Pi runtime"
 license = "MIT"
 
 [lib]
@@ -20,6 +20,7 @@ argon2 = "0.5"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
+bollard = "0.17.1"
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
 futures-util = "0.3"
@@ -28,6 +29,7 @@ hmac = "0.12"
 jsonwebtoken = "9"
 percent-encoding = "2"
 rand = "0.8"
+redis = { version = "0.27", default-features = false, features = ["tokio-comp"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

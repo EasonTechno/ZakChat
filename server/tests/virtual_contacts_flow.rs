@@ -15,7 +15,7 @@ use zakchat_server::repos::NewSandboxLog;
 use zakchat_server::services::reply::{
     ReplyContext, ReplyEngine, ReplyEngineError, ReplyGeneration,
 };
-use zakchat_server::workers::ReplyWorker;
+use zakchat_server::workers::{DistillationWorker, ReplyWorker};
 
 fn assert_not_virtual_owner(res: &TestResponse, contact_id: &str) {
     assert_error(res, StatusCode::FORBIDDEN, "not_virtual_owner");
@@ -732,10 +732,27 @@ async fn impersonation_memories_and_distillation() {
         )
         .await;
     assert_eq!(distill.status, StatusCode::ACCEPTED, "{}", distill.body);
-    assert_eq!(distill.body["status"], "succeeded");
+    assert_eq!(distill.body["status"], "pending");
     assert_eq!(distill.body["mode"], "preview");
     assert_eq!(distill.body["message_count"], 3);
-    let persona_text = distill.body["result_persona"].as_str().unwrap();
+    let distill_id = distill.id().to_string();
+
+    // Async P2: the distillation worker claims the pending row and completes it.
+    let distill_worker = DistillationWorker::new(app.state.clone());
+    assert_eq!(distill_worker.run_once().await.unwrap(), 1);
+    let distill = app
+        .get(
+            &format!("{base}/persona/distillations/{distill_id}"),
+            Some(&owner.token),
+        )
+        .await;
+    assert_eq!(distill.status, StatusCode::OK, "{}", distill.body);
+    assert_eq!(distill.body["status"], "succeeded", "{}", distill.body);
+    assert_eq!(distill.body["message_count"], 3);
+    let persona_text = distill.body["result_persona"]
+        .as_str()
+        .expect("result persona")
+        .to_string();
     assert!(persona_text.contains("I love jasmine tea"));
     assert!(persona_text.contains("hello from the owner chat"));
     assert!(persona_text.contains("speaks quietly and warmly"));
@@ -745,7 +762,6 @@ async fn impersonation_memories_and_distillation() {
         "image captions are not text distillation samples"
     );
     assert!(distill.body["applied_at"].is_null());
-    let distill_id = distill.id().to_string();
 
     let list = app
         .get(&format!("{base}/persona/distillations"), Some(&owner.token))
@@ -880,7 +896,11 @@ impl ReplyEngine for ScriptedEngine {
         &self,
         context: ReplyContext,
     ) -> Result<ReplyGeneration, ReplyEngineError> {
-        self.calls.lock().unwrap().push(context.clone());
+        // Never retain the progress sender: it would keep the worker's
+        // progress-drain channel open after the engine returns.
+        let mut stored = context.clone();
+        stored.progress = None;
+        self.calls.lock().unwrap().push(stored);
         match self.mode.lock().await.clone() {
             EngineMode::Reply(text) => Ok(ReplyGeneration::Reply { content: text }),
             EngineMode::NoReply(reason) => Ok(ReplyGeneration::NoReply { reason }),
@@ -1049,7 +1069,10 @@ async fn reply_worker_runs_events_tools_and_sandbox_logs() {
     assert_eq!(worker.run_once().await.unwrap(), 1);
     let latest = engine.calls().last().unwrap().clone();
     assert!(!latest.policy.allow_tools);
-    assert!(latest.tools.is_empty());
+    // P2 contract: allow_tools=false registers only baseline conversation/memory
+    // tools (`memory_search`, `reply`); capability tools are never advertised.
+    let latest_tool_names: Vec<&str> = latest.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(latest_tool_names, vec!["memory_search", "reply"]);
     let triggers = app
         .state
         .repos
@@ -1094,8 +1117,21 @@ async fn reply_worker_runs_events_tools_and_sandbox_logs() {
         .unwrap();
     assert_eq!(t3.status, VcTriggerStatus::Queued);
     assert_eq!(t3.error_code.as_deref(), Some("internal_error"));
-    assert_eq!(worker.run_once().await.unwrap(), 1);
-    assert_eq!(worker.run_once().await.unwrap(), 1);
+    // P2 backoff: requeued triggers become claimable only at `available_at`.
+    assert_eq!(worker.run_once().await.unwrap(), 0);
+    let t1 = Utc::now();
+    assert_eq!(
+        worker
+            .run_once_at(t1 + Duration::milliseconds(200))
+            .await
+            .unwrap(),
+        1
+    );
+    let t2 = Utc::now();
+    assert_eq!(
+        worker.run_once_at(t2 + Duration::seconds(1)).await.unwrap(),
+        1
+    );
     let triggers = app
         .state
         .repos

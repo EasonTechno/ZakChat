@@ -10,6 +10,8 @@ use crate::realtime::{RealtimeTransport, WsHub};
 use crate::repos::Repos;
 use crate::services::reply::{ReplyEngine, ToolRegistry};
 use crate::services::sandbox::SandboxOrchestrator;
+use crate::services::sandbox_token::SandboxJwtService;
+use crate::services::vc_queue::{ContactLock, VcQueue};
 use crate::storage::ObjectStorage;
 
 pub struct AppState {
@@ -22,8 +24,14 @@ pub struct AppState {
     pub ws_hub: Arc<WsHub>,
     pub reply_engine: Arc<dyn ReplyEngine>,
     pub tools: Arc<ToolRegistry>,
-    /// Docker/Pi sandbox lifecycle port (P1 = `UnimplementedSandboxOrchestrator`).
+    /// Docker/Pi sandbox lifecycle port (P2 = `DockerSandboxOrchestrator`).
     pub sandbox_orchestrator: Arc<dyn SandboxOrchestrator>,
+    /// Execution queues (`zakchat:vc:trigger` / `zakchat:vc:distill`); DB polling is the fallback.
+    pub vc_queue: Arc<dyn VcQueue>,
+    /// Distributed per-contact lock (`vc:lock:{contact_id}`) or process-local fallback.
+    pub contact_lock: Arc<dyn ContactLock>,
+    /// Short-lived `SANDBOX_TOKEN` issuer (shared secret with `sandbox-gateway`).
+    pub sandbox_jwt: SandboxJwtService,
 }
 
 impl AppState {
@@ -38,6 +46,9 @@ impl AppState {
         reply_engine: Arc<dyn ReplyEngine>,
         tools: Arc<ToolRegistry>,
         sandbox_orchestrator: Arc<dyn SandboxOrchestrator>,
+        vc_queue: Arc<dyn VcQueue>,
+        contact_lock: Arc<dyn ContactLock>,
+        sandbox_jwt: SandboxJwtService,
     ) -> Self {
         let jwt = JwtService::new(
             &config.jwt_secret,
@@ -55,6 +66,9 @@ impl AppState {
             reply_engine,
             tools,
             sandbox_orchestrator,
+            vc_queue,
+            contact_lock,
+            sandbox_jwt,
         }
     }
 }

@@ -1,32 +1,68 @@
-//! Virtual contact reply worker: consumes `vc_triggers`, calls the configured
-//! `ReplyEngine` and writes AI messages back into the authoritative stream.
+//! Virtual contact reply worker (P2 execution chain).
+//!
+//! Pipeline per claimed trigger batch:
+//! 1. claim `vc_triggers` atomically (`FOR UPDATE SKIP LOCKED`, available_at backoff)
+//! 2. serialize per contact with `ContactLock` (Redis `vc:lock:{id}` or process lock),
+//!    DB unique index `vc_runs_one_running_per_contact` as second line of defence
+//! 3. debounce by `(contact_id, conversation_id)` (default 1500 ms, max 10 messages)
+//! 4. re-evaluate policy / tombstone / recall / group reply mode
+//! 5. create `vc_runs` lazily on first progress event (so the Stub engine never
+//!    leaves fake Run rows), stream events into `vc_run_events`
+//! 6. re-check policy/tombstone/recall before writing; persist the `source = 'ai'`
+//!    reply with `client_msg_id = run_id` (idempotent) + sync/realtime events
+//! 7. persist `memory_save` tool calls as `memories(source = 'ai')` only when
+//!    `allow_tools = true`; mark all merged triggers succeeded
+//! 8. on engine failure: exponential backoff requeue until `REPLY_MAX_ATTEMPTS`
+//!    then mark trigger failed; never write a half reply.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::AppResult;
-use crate::models::message::MessageContentType;
-use crate::models::message::MessageSource;
+use crate::models::conversation::{Conversation, ConversationMember, ConversationType};
+use crate::models::message::{Message, MessageContentType, MessageSource};
 use crate::models::virtual_contact::{
-    VcRun, VcRunEventKind, VcRunStatus, VcRunView, VcTrigger, VcTriggerStatus,
+    Memory, MemorySource, VcRun, VcRunEventKind, VcRunStatus, VcRunView, VcTrigger, VcTriggerStatus,
 };
+use crate::repos::NewAuditLog;
 use crate::services::message::{persist_outgoing, OutgoingInput};
-use crate::services::reply::{ReplyContext, ReplyGeneration};
-use crate::services::{effective_policy, make_sync_event, publish_realtime};
+use crate::services::reply::{ReplyContext, ReplyGeneration, ReplyProgressEvent};
+use crate::services::vc_queue::VcQueueKind;
+use crate::services::{effective_policy, make_sync_event, publish_realtime, ResolvedPolicy};
 use crate::state::AppState;
 
 pub struct ReplyWorker {
     state: Arc<AppState>,
-    #[allow(dead_code)]
     worker_id: String,
     batch_size: i64,
     max_attempts: i32,
     lock_timeout_secs: i64,
     poll_interval: Duration,
+    debounce: Duration,
+    debounce_max_messages: usize,
+    debounce_max_wait: Duration,
+    retry_base_ms: i64,
+    retry_max_ms: i64,
+    lock_ttl_secs: i64,
+}
+
+#[derive(Debug, Default)]
+struct DrainOutcome {
+    run_created: bool,
+    events: Vec<ReplyProgressEvent>,
+    error: Option<String>,
+}
+
+struct ValidTrigger {
+    trigger: VcTrigger,
+    message: Message,
+    policy: ResolvedPolicy,
 }
 
 impl ReplyWorker {
@@ -38,6 +74,12 @@ impl ReplyWorker {
             max_attempts: config.reply_max_attempts,
             lock_timeout_secs: config.reply_lock_timeout_secs,
             poll_interval: Duration::from_millis(config.reply_poll_interval_ms),
+            debounce: Duration::from_millis(config.reply_debounce_ms),
+            debounce_max_messages: config.reply_debounce_max_messages.max(1) as usize,
+            debounce_max_wait: Duration::from_millis(config.reply_debounce_max_wait_ms),
+            retry_base_ms: config.reply_retry_base_ms.max(1),
+            retry_max_ms: config.reply_retry_max_ms.max(1),
+            lock_ttl_secs: config.vc_contact_lock_ttl_secs.max(1),
             state,
         }
     }
@@ -49,15 +91,36 @@ impl ReplyWorker {
         max_attempts: i32,
         lock_timeout_secs: i64,
     ) -> Self {
-        let poll_interval = Duration::from_millis(state.config.reply_poll_interval_ms);
-        Self {
-            state,
-            worker_id: worker_id.into(),
-            batch_size,
-            max_attempts,
-            lock_timeout_secs,
-            poll_interval,
+        let mut worker = Self::new(state);
+        worker.worker_id = worker_id.into();
+        worker.batch_size = batch_size;
+        worker.max_attempts = max_attempts;
+        worker.lock_timeout_secs = lock_timeout_secs;
+        worker
+    }
+
+    pub fn with_debounce(mut self, debounce_ms: u64, max_wait_ms: u64, max_messages: i64) -> Self {
+        self.debounce = Duration::from_millis(debounce_ms);
+        self.debounce_max_wait = Duration::from_millis(max_wait_ms);
+        self.debounce_max_messages = max_messages.max(1) as usize;
+        self
+    }
+
+    pub fn worker_id(&self) -> &str {
+        &self.worker_id
+    }
+
+    fn backoff(&self, attempt: i32) -> chrono::Duration {
+        let exp = attempt.max(1).saturating_sub(1).min(8) as u32;
+        let mut ms = self.retry_base_ms.max(1);
+        for _ in 0..exp {
+            ms = ms.saturating_mul(4);
+            if ms >= self.retry_max_ms {
+                ms = self.retry_max_ms;
+                break;
+            }
         }
+        chrono::Duration::milliseconds(ms.min(self.retry_max_ms))
     }
 
     pub async fn run_once(&self) -> AppResult<usize> {
@@ -73,94 +136,197 @@ impl ReplyWorker {
             .claim_triggers(self.batch_size, now, stale_before)
             .await?;
         let claimed = triggers.len();
+        let mut by_contact: Vec<(Uuid, Vec<VcTrigger>)> = Vec::new();
         for trigger in triggers {
-            if let Err(err) = self.process_trigger(&trigger, now).await {
-                tracing::error!(trigger_id = %trigger.id, error = %err, "reply worker failed to process trigger");
+            if let Some((_, list)) = by_contact
+                .iter_mut()
+                .find(|(contact_id, _)| *contact_id == trigger.contact_id)
+            {
+                list.push(trigger);
+            } else {
+                by_contact.push((trigger.contact_id, vec![trigger]));
+            }
+        }
+        for (contact_id, triggers) in by_contact {
+            let owner = format!("{}:{contact_id}", self.worker_id);
+            if !self
+                .state
+                .contact_lock
+                .try_acquire(contact_id, &owner, self.lock_ttl_secs)
+                .await
+            {
+                let retry_at = now + chrono::Duration::seconds(2);
+                for trigger in &triggers {
+                    self.requeue_one(trigger, "contact_locked", retry_at, now)
+                        .await?;
+                }
+                continue;
+            }
+            let result = self.process_contact(contact_id, triggers, now).await;
+            self.state.contact_lock.release(contact_id, &owner).await;
+            if let Err(err) = result {
+                tracing::error!(contact_id = %contact_id, error = %err, "reply worker failed to process contact");
             }
         }
         Ok(claimed)
     }
 
-    async fn skip(&self, trigger: &VcTrigger, reason: &str, now: DateTime<Utc>) -> AppResult<()> {
+    async fn requeue_one(
+        &self,
+        trigger: &VcTrigger,
+        error_code: &str,
+        available_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> AppResult<()> {
+        self.state
+            .repos
+            .virtual_contacts
+            .requeue_trigger(trigger.id, error_code, available_at, now)
+            .await?;
+        Ok(())
+    }
+
+    async fn mark_trigger(
+        &self,
+        trigger: &VcTrigger,
+        status: VcTriggerStatus,
+        skip_reason: Option<&str>,
+        run_id: Option<Uuid>,
+        error_code: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> AppResult<()> {
         self.state
             .repos
             .virtual_contacts
             .update_trigger(
                 trigger.id,
-                VcTriggerStatus::Skipped,
-                Some(reason.to_string()),
-                None,
-                None,
+                status,
+                skip_reason.map(|s| s.to_string()),
+                run_id,
+                error_code.map(|s| s.to_string()),
                 now,
             )
             .await?;
         Ok(())
     }
 
-    async fn fail_or_retry(
+    async fn process_contact(
         &self,
-        trigger: &VcTrigger,
-        error_code: &str,
+        contact_id: Uuid,
+        triggers: Vec<VcTrigger>,
         now: DateTime<Utc>,
     ) -> AppResult<()> {
-        if i32::from(trigger.attempt) < self.max_attempts {
-            self.state
-                .repos
-                .virtual_contacts
-                .requeue_trigger(trigger.id, error_code, now)
-                .await?;
-        } else {
-            self.state
-                .repos
-                .virtual_contacts
-                .update_trigger(
-                    trigger.id,
-                    VcTriggerStatus::Failed,
-                    None,
-                    None,
-                    Some(error_code.to_string()),
-                    now,
-                )
-                .await?;
+        let mut by_conv: Vec<(Uuid, Vec<VcTrigger>)> = Vec::new();
+        for trigger in triggers {
+            if let Some((_, list)) = by_conv
+                .iter_mut()
+                .find(|(conv_id, _)| *conv_id == trigger.conversation_id)
+            {
+                list.push(trigger);
+            } else {
+                by_conv.push((trigger.conversation_id, vec![trigger]));
+            }
+        }
+        for (conversation_id, mut group) in by_conv {
+            // Debounce window: wait until the earliest trigger is `debounce`
+            // old (capped by max_wait), then claim any triggers that arrived
+            // during the window (up to debounce_max_messages in total).
+            if !self.debounce.is_zero() && !group.is_empty() {
+                group.sort_by_key(|t| (t.created_at, t.id));
+                let earliest = group[0].created_at;
+                let window = chrono::Duration::from_std(self.debounce).unwrap_or_default();
+                let max_wait =
+                    chrono::Duration::from_std(self.debounce_max_wait).unwrap_or_default();
+                let deadline = (earliest + window).min(earliest + max_wait);
+                let wall = Utc::now();
+                if deadline > wall {
+                    if let Ok(duration) = (deadline - wall).to_std() {
+                        tokio::time::sleep(duration).await;
+                    }
+                }
+                let remaining = self.debounce_max_messages.saturating_sub(group.len()) as i64;
+                if remaining > 0 {
+                    let extra = self
+                        .state
+                        .repos
+                        .virtual_contacts
+                        .claim_pending_for_conversation(contact_id, conversation_id, remaining, now)
+                        .await?;
+                    group.extend(extra);
+                }
+            }
+            if let Err(err) = self
+                .process_conversation(contact_id, conversation_id, group, now)
+                .await
+            {
+                tracing::error!(contact_id = %contact_id, conversation_id = %conversation_id, error = %err, "reply worker conversation processing error");
+            }
         }
         Ok(())
     }
 
-    async fn process_trigger(&self, trigger: &VcTrigger, now: DateTime<Utc>) -> AppResult<()> {
+    async fn process_conversation(
+        &self,
+        contact_id: Uuid,
+        conversation_id: Uuid,
+        triggers: Vec<VcTrigger>,
+        now: DateTime<Utc>,
+    ) -> AppResult<()> {
         let Some((vuser, vcontact)) = self
             .state
             .repos
             .virtual_contacts
-            .find_virtual_contact(trigger.contact_id)
+            .find_virtual_contact(contact_id)
             .await?
         else {
-            return self.skip(trigger, "virtual_contact_unavailable", now).await;
-        };
-        if vuser.deleted_at.is_some() {
-            self.state
-                .repos
-                .virtual_contacts
-                .update_trigger(
-                    trigger.id,
-                    VcTriggerStatus::Cancelled,
-                    Some("virtual_contact_deleted".into()),
+            for t in &triggers {
+                self.mark_trigger(
+                    t,
+                    VcTriggerStatus::Skipped,
+                    Some("virtual_contact_unavailable"),
                     None,
                     None,
                     now,
                 )
                 .await?;
+            }
+            return Ok(());
+        };
+        if vuser.deleted_at.is_some() {
+            for t in &triggers {
+                self.mark_trigger(
+                    t,
+                    VcTriggerStatus::Cancelled,
+                    Some("virtual_contact_deleted"),
+                    None,
+                    None,
+                    now,
+                )
+                .await?;
+            }
             return Ok(());
         }
         let Some(conversation) = self
             .state
             .repos
             .conversations
-            .find_conversation(trigger.conversation_id)
+            .find_conversation(conversation_id)
             .await?
         else {
-            return self.skip(trigger, "conversation_unavailable", now).await;
+            for t in &triggers {
+                self.mark_trigger(
+                    t,
+                    VcTriggerStatus::Skipped,
+                    Some("conversation_unavailable"),
+                    None,
+                    None,
+                    now,
+                )
+                .await?;
+            }
+            return Ok(());
         };
-        if conversation.conversation_type == crate::models::conversation::ConversationType::Group {
+        if conversation.conversation_type == ConversationType::Group {
             let active = match conversation.group_id {
                 Some(gid) => self
                     .state
@@ -173,20 +339,19 @@ impl ReplyWorker {
                 None => false,
             };
             if !active {
-                return self.skip(trigger, "group_dissolved", now).await;
+                for t in &triggers {
+                    self.mark_trigger(
+                        t,
+                        VcTriggerStatus::Skipped,
+                        Some("group_dissolved"),
+                        None,
+                        None,
+                        now,
+                    )
+                    .await?;
+                }
+                return Ok(());
             }
-        }
-        let Some(trigger_message) = self
-            .state
-            .repos
-            .messages
-            .find_message(trigger.trigger_message_id)
-            .await?
-        else {
-            return self.skip(trigger, "message_unavailable", now).await;
-        };
-        if trigger_message.deleted_at.is_some() {
-            return self.skip(trigger, "message_recalled", now).await;
         }
         let active_members = self
             .state
@@ -194,102 +359,197 @@ impl ReplyWorker {
             .conversations
             .list_members(conversation.id, true)
             .await?;
-        if !active_members
-            .iter()
-            .any(|m| m.user_id == trigger.sender_id)
-            || !active_members
+        if !active_members.iter().any(|m| m.user_id == contact_id) {
+            for t in &triggers {
+                self.mark_trigger(
+                    t,
+                    VcTriggerStatus::Skipped,
+                    Some("conversation_unavailable"),
+                    None,
+                    None,
+                    now,
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+
+        // Validate triggers individually; skip ones that no longer apply.
+        let mut valid: Vec<ValidTrigger> = Vec::new();
+        for trigger in triggers {
+            let Some(message) = self
+                .state
+                .repos
+                .messages
+                .find_message(trigger.trigger_message_id)
+                .await?
+            else {
+                self.mark_trigger(
+                    &trigger,
+                    VcTriggerStatus::Skipped,
+                    Some("message_unavailable"),
+                    None,
+                    None,
+                    now,
+                )
+                .await?;
+                continue;
+            };
+            if message.deleted_at.is_some() {
+                self.mark_trigger(
+                    &trigger,
+                    VcTriggerStatus::Skipped,
+                    Some("message_recalled"),
+                    None,
+                    None,
+                    now,
+                )
+                .await?;
+                continue;
+            }
+            if message.source != MessageSource::User {
+                self.mark_trigger(
+                    &trigger,
+                    VcTriggerStatus::Skipped,
+                    Some("message_source_not_user"),
+                    None,
+                    None,
+                    now,
+                )
+                .await?;
+                continue;
+            }
+            let Some(sender) = self.state.repos.users.find_user(trigger.sender_id).await? else {
+                self.mark_trigger(
+                    &trigger,
+                    VcTriggerStatus::Skipped,
+                    Some("requester_unavailable"),
+                    None,
+                    None,
+                    now,
+                )
+                .await?;
+                continue;
+            };
+            if sender.deleted_at.is_some() || sender.is_virtual {
+                self.mark_trigger(
+                    &trigger,
+                    VcTriggerStatus::Skipped,
+                    Some("requester_unavailable"),
+                    None,
+                    None,
+                    now,
+                )
+                .await?;
+                continue;
+            }
+            if !active_members
                 .iter()
-                .any(|m| m.user_id == trigger.contact_id)
-        {
-            return self.skip(trigger, "conversation_unavailable", now).await;
+                .any(|m| m.user_id == trigger.sender_id)
+            {
+                self.mark_trigger(
+                    &trigger,
+                    VcTriggerStatus::Skipped,
+                    Some("conversation_unavailable"),
+                    None,
+                    None,
+                    now,
+                )
+                .await?;
+                continue;
+            }
+            if conversation.conversation_type == ConversationType::Group {
+                let mentioned = message.mention_user_ids.contains(&contact_id);
+                if vcontact.group_reply_mode == crate::models::group::GroupReplyMode::MentionOnly
+                    && !mentioned
+                {
+                    self.mark_trigger(
+                        &trigger,
+                        VcTriggerStatus::Skipped,
+                        Some("not_mentioned"),
+                        None,
+                        None,
+                        now,
+                    )
+                    .await?;
+                    continue;
+                }
+            }
+            let policy = effective_policy(&self.state, contact_id, trigger.sender_id).await?;
+            if !policy.auto_reply {
+                self.mark_trigger(
+                    &trigger,
+                    VcTriggerStatus::Skipped,
+                    Some("auto_reply_off"),
+                    None,
+                    None,
+                    now,
+                )
+                .await?;
+                continue;
+            }
+            valid.push(ValidTrigger {
+                trigger,
+                message,
+                policy,
+            });
         }
-        let Some(requester) = self.state.repos.users.find_user(trigger.sender_id).await? else {
-            return self.skip(trigger, "requester_unavailable", now).await;
-        };
-        if requester.deleted_at.is_some() || requester.is_virtual {
-            return self.skip(trigger, "requester_unavailable", now).await;
+        if valid.is_empty() {
+            return Ok(());
         }
-        let policy = effective_policy(&self.state, trigger.contact_id, trigger.sender_id).await?;
-        if !policy.auto_reply {
-            return self.skip(trigger, "auto_reply_off", now).await;
-        }
-        let tools = self.state.tools.tools_for(policy.allow_tools);
+        valid.sort_by_key(|v| (v.message.seq, v.trigger.id));
+        let primary = valid.last().expect("valid non-empty");
+        let primary_sender_id = primary.trigger.sender_id;
+        let primary_policy = primary.policy;
+        let trigger_message_ids: Vec<Uuid> =
+            valid.iter().map(|v| v.trigger.trigger_message_id).collect();
+        let run_id = Uuid::new_v4();
+        let tools = self.state.tools.tools_for(primary_policy.allow_tools);
         let memories = self
             .state
             .repos
             .virtual_contacts
-            .list_memories_for_context(trigger.contact_id, 12)
+            .list_memories_for_context(contact_id, 12)
             .await?;
+        let max_seq = valid.iter().map(|v| v.message.seq).max().unwrap_or(0);
         let mut recent = self
             .state
             .repos
             .messages
-            .list_messages_before(conversation.id, 0, Some(trigger_message.seq + 1), 50)
+            .list_messages_before(conversation.id, 0, Some(max_seq + 1), 50)
             .await?;
         recent.reverse();
+        let progress_channel = mpsc::channel::<ReplyProgressEvent>(128);
+        let (progress_tx, progress_rx) = progress_channel;
         let context = ReplyContext {
-            trigger_id: trigger.id,
-            virtual_contact_id: vuser.id,
+            run_id,
+            progress: Some(progress_tx),
+            trigger_id: primary.trigger.id,
+            virtual_contact_id: contact_id,
             owner_id: vuser.owner_id.unwrap_or_default(),
-            requester_id: trigger.sender_id,
+            requester_id: primary_sender_id,
             conversation_id: conversation.id,
             group_id: conversation.group_id,
             persona: vcontact.persona.clone(),
             distilled_persona: vcontact.distilled_persona.clone(),
             memories,
-            policy,
+            policy: primary_policy,
             tools,
             recent_messages: recent,
-            trigger_message: trigger_message.clone(),
+            trigger_message: primary.message.clone(),
             group_reply_mode: vcontact.group_reply_mode,
         };
-        match self.state.reply_engine.generate_reply(context).await {
-            Ok(ReplyGeneration::NoReply { reason }) => self.skip(trigger, &reason, now).await,
-            Ok(ReplyGeneration::Reply { content }) => {
-                let content = content.trim().to_string();
-                if content.is_empty() {
-                    return self.skip(trigger, "empty_reply", now).await;
-                }
-                self.write_reply(
-                    trigger,
-                    &conversation,
-                    &active_members,
-                    &content,
-                    vcontact.group_reply_mode,
-                    policy,
-                    now,
-                )
-                .await
-            }
-            Err(err) => {
-                tracing::warn!(trigger_id = %trigger.id, error = %err, "reply engine failed");
-                self.fail_or_retry(trigger, "internal_error", now).await
-            }
-        }
-    }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn write_reply(
-        &self,
-        trigger: &VcTrigger,
-        conversation: &crate::models::conversation::Conversation,
-        active_members: &[crate::models::conversation::ConversationMember],
-        content: &str,
-        group_reply_mode: crate::models::group::GroupReplyMode,
-        policy: crate::services::ResolvedPolicy,
-        now: DateTime<Utc>,
-    ) -> AppResult<()> {
-        let run_id = Uuid::new_v4();
-        let mut run = VcRun {
+        let draft_run = VcRun {
             id: run_id,
-            contact_id: trigger.contact_id,
+            contact_id,
             conversation_id: conversation.id,
             group_id: conversation.group_id,
-            trigger_message_ids: vec![trigger.trigger_message_id],
+            trigger_message_ids: trigger_message_ids.clone(),
             status: VcRunStatus::Running,
-            allow_tools_snapshot: policy.allow_tools,
-            auto_reply_snapshot: policy.auto_reply,
-            group_reply_mode_snapshot: group_reply_mode,
+            allow_tools_snapshot: primary_policy.allow_tools,
+            auto_reply_snapshot: primary_policy.auto_reply,
+            group_reply_mode_snapshot: vcontact.group_reply_mode,
             model: None,
             prompt_tokens: 0,
             completion_tokens: 0,
@@ -300,105 +560,571 @@ impl ReplyWorker {
             started_at: Some(now),
             finished_at: None,
         };
-        if let Err(err) = self
+        let repos = self.state.repos.clone();
+        let draft_clone = draft_run.clone();
+        let progress_task = tokio::spawn(async move {
+            let mut rx = progress_rx;
+            let mut outcome = DrainOutcome::default();
+            while let Some(event) = rx.recv().await {
+                if !outcome.run_created {
+                    match repos.virtual_contacts.create_run(draft_clone.clone()).await {
+                        Ok(_) => outcome.run_created = true,
+                        Err(err) => {
+                            outcome.error.get_or_insert(err.to_string());
+                        }
+                    }
+                }
+                if outcome.run_created {
+                    if let Err(err) = repos
+                        .virtual_contacts
+                        .append_run_event(run_id, event.kind, event.payload.clone(), now)
+                        .await
+                    {
+                        outcome.error.get_or_insert(err.to_string());
+                    }
+                }
+                outcome.events.push(event);
+            }
+            outcome
+        });
+
+        let generation = self.state.reply_engine.generate_reply(context).await;
+        let mut drain = progress_task.await.unwrap_or_default();
+
+        match generation {
+            Err(err) => {
+                self.handle_failure(
+                    contact_id,
+                    &conversation,
+                    &valid,
+                    &draft_run,
+                    drain,
+                    &err.to_string(),
+                    now,
+                )
+                .await?;
+            }
+            Ok(ReplyGeneration::NoReply { reason }) => {
+                self.handle_no_reply(contact_id, &valid, &draft_run, drain, &reason, now)
+                    .await?;
+            }
+            Ok(ReplyGeneration::Reply { content }) => {
+                if let Some(err) = drain.error.clone() {
+                    self.handle_failure(
+                        contact_id,
+                        &conversation,
+                        &valid,
+                        &draft_run,
+                        drain,
+                        &format!("run persistence failed: {err}"),
+                        now,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                if !drain.run_created {
+                    match self
+                        .state
+                        .repos
+                        .virtual_contacts
+                        .create_run(draft_run.clone())
+                        .await
+                    {
+                        Ok(_) => {
+                            drain.run_created = true;
+                            self.append_event(
+                                run_id,
+                                VcRunEventKind::Status,
+                                serde_json::json!({"status": "running"}),
+                                now,
+                            )
+                            .await?;
+                        }
+                        Err(err) => {
+                            self.handle_failure(
+                                contact_id,
+                                &conversation,
+                                &valid,
+                                &draft_run,
+                                drain,
+                                &err.to_string(),
+                                now,
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                    }
+                }
+                self.handle_reply(
+                    contact_id,
+                    &conversation,
+                    &active_members,
+                    &valid,
+                    primary_sender_id,
+                    &draft_run,
+                    drain,
+                    &content,
+                    now,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn append_event(
+        &self,
+        run_id: Uuid,
+        kind: VcRunEventKind,
+        payload: serde_json::Value,
+        now: DateTime<Utc>,
+    ) -> AppResult<()> {
+        let _ = self
             .state
             .repos
             .virtual_contacts
-            .create_run(run.clone())
-            .await
-        {
-            tracing::warn!(error = %err, "create_run failed; retrying trigger");
-            return self.fail_or_retry(trigger, "run_not_finished", now).await;
-        }
-        self.state
+            .append_run_event(run_id, kind, payload, now)
+            .await?;
+        Ok(())
+    }
+
+    async fn cancel_run(
+        &self,
+        draft: &VcRun,
+        status: VcRunStatus,
+        error_code: &str,
+        error_message: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Option<VcRun> {
+        let current = self
+            .state
             .repos
             .virtual_contacts
-            .append_run_event(
-                run.id,
-                VcRunEventKind::Status,
-                serde_json::json!({"status": "running"}),
+            .find_run(draft.contact_id, draft.id)
+            .await
+            .ok()
+            .flatten();
+        let mut run = current.unwrap_or_else(|| draft.clone());
+        run.status = status;
+        run.error_code = Some(error_code.to_string());
+        run.error_message = error_message;
+        run.finished_at = Some(now);
+        let saved = self
+            .state
+            .repos
+            .virtual_contacts
+            .save_run(run)
+            .await
+            .ok()
+            .flatten();
+        if let Some(run) = saved.as_ref() {
+            self.sync_owner_run(&draft.contact_id, run, now).await;
+        }
+        saved
+    }
+
+    async fn handle_no_reply(
+        &self,
+        contact_id: Uuid,
+        valid: &[ValidTrigger],
+        draft: &VcRun,
+        drain: DrainOutcome,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> AppResult<()> {
+        let run_id = if drain.run_created {
+            let _ = self
+                .cancel_run(
+                    draft,
+                    VcRunStatus::Cancelled,
+                    "no_reply",
+                    Some(reason.to_string()),
+                    now,
+                )
+                .await;
+            Some(draft.id)
+        } else {
+            None
+        };
+        for v in valid {
+            self.mark_trigger(
+                &v.trigger,
+                VcTriggerStatus::Skipped,
+                Some(reason),
+                run_id,
+                None,
                 now,
             )
             .await?;
+        }
+        let _ = contact_id;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_failure(
+        &self,
+        _contact_id: Uuid,
+        _conversation: &Conversation,
+        valid: &[ValidTrigger],
+        draft: &VcRun,
+        drain: DrainOutcome,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> AppResult<()> {
+        if drain.run_created {
+            let _ = self
+                .cancel_run(
+                    draft,
+                    VcRunStatus::Failed,
+                    "internal_error",
+                    Some(error.to_string()),
+                    now,
+                )
+                .await;
+        }
+        for v in valid {
+            if i32::from(v.trigger.attempt) < self.max_attempts {
+                let retry_at = now + self.backoff(i32::from(v.trigger.attempt));
+                self.requeue_one(&v.trigger, "internal_error", retry_at, now)
+                    .await?;
+            } else {
+                self.mark_trigger(
+                    &v.trigger,
+                    VcTriggerStatus::Failed,
+                    None,
+                    None,
+                    Some("internal_error"),
+                    now,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_reply(
+        &self,
+        contact_id: Uuid,
+        conversation: &Conversation,
+        active_members: &[ConversationMember],
+        valid: &[ValidTrigger],
+        primary_sender_id: Uuid,
+        draft: &VcRun,
+        mut drain: DrainOutcome,
+        content: &str,
+        now: DateTime<Utc>,
+    ) -> AppResult<()> {
+        // Re-check state before writing (policy may have changed while the
+        // agent CLI ran; contact/tombstone/recall must cancel the run).
+        let cancel_reason: Option<&'static str> = match self
+            .state
+            .repos
+            .virtual_contacts
+            .find_virtual_contact(contact_id)
+            .await?
+        {
+            Some((user, _)) if user.deleted_at.is_none() => None,
+            _ => Some("virtual_contact_deleted"),
+        };
+        let cancel_reason = if cancel_reason.is_some() {
+            cancel_reason
+        } else if conversation.conversation_type == ConversationType::Group {
+            let active = match conversation.group_id {
+                Some(gid) => self
+                    .state
+                    .repos
+                    .groups
+                    .find_group(gid)
+                    .await?
+                    .map(|g| g.deleted_at.is_none())
+                    .unwrap_or(false),
+                None => false,
+            };
+            if active {
+                None
+            } else {
+                Some("group_dissolved")
+            }
+        } else {
+            None
+        };
+        let cancel_reason = if cancel_reason.is_some() {
+            cancel_reason
+        } else {
+            let policy = effective_policy(&self.state, contact_id, primary_sender_id).await?;
+            if policy.auto_reply {
+                None
+            } else {
+                Some("auto_reply_off")
+            }
+        };
+        let mut recalled = false;
+        for v in valid {
+            match self
+                .state
+                .repos
+                .messages
+                .find_message(v.trigger.trigger_message_id)
+                .await?
+            {
+                Some(m) if m.deleted_at.is_none() => {}
+                _ => recalled = true,
+            }
+        }
+        let cancel_reason = cancel_reason.or(if recalled {
+            Some("message_recalled")
+        } else {
+            None
+        });
+        if let Some(reason) = cancel_reason {
+            let _ = self
+                .cancel_run(draft, VcRunStatus::Cancelled, reason, None, now)
+                .await;
+            for v in valid {
+                self.mark_trigger(
+                    &v.trigger,
+                    VcTriggerStatus::Cancelled,
+                    Some(reason),
+                    Some(draft.id),
+                    Some(reason),
+                    now,
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+
+        // Ensure status + final events exist for owner-visible logs.
+        self.append_event(
+            draft.id,
+            VcRunEventKind::Status,
+            serde_json::json!({"status": "running"}),
+            now,
+        )
+        .await?;
+        if !drain.events.iter().any(|e| e.kind == VcRunEventKind::Final) {
+            self.append_event(
+                draft.id,
+                VcRunEventKind::Final,
+                serde_json::json!({"text": content}),
+                now,
+            )
+            .await?;
+        }
+        let (model, prompt_tokens, completion_tokens) = summarize_tokens(&drain.events);
+
         let input = OutgoingInput {
             conversation: conversation.clone(),
             active_members: active_members.to_vec(),
-            sender_id: trigger.contact_id,
+            sender_id: contact_id,
             actor_id: None,
             source: MessageSource::Ai,
-            attachment_owner_id: trigger.contact_id,
-            client_msg_id: run_id,
+            attachment_owner_id: contact_id,
+            client_msg_id: draft.id,
             content_type: MessageContentType::Text,
             content: Some(content.to_string()),
             attachment_ids: vec![],
             reply_to_message_id: None,
             mentions: vec![],
-            meta: serde_json::json!({"run_id": run_id, "model": "p1_stub_engine", "latency_ms": 0}),
+            meta: serde_json::json!({
+                "run_id": draft.id,
+                "model": model,
+                "latency_ms": now.signed_duration_since(draft.created_at).num_milliseconds().max(0),
+            }),
             now,
         };
-        match persist_outgoing(&self.state, input).await {
-            Ok((saved, _view, _created, _)) => {
-                self.state
-                    .repos
-                    .virtual_contacts
-                    .append_run_event(
-                        run.id,
-                        VcRunEventKind::Final,
-                        serde_json::json!({"text": content}),
-                        now,
-                    )
-                    .await?;
-                run.status = VcRunStatus::Succeeded;
-                run.output_message_id = Some(saved.id);
-                run.finished_at = Some(now);
-                let saved_run = self.state.repos.virtual_contacts.save_run(run).await?;
-                self.state
-                    .repos
-                    .virtual_contacts
-                    .update_trigger(
-                        trigger.id,
-                        VcTriggerStatus::Succeeded,
-                        None,
-                        Some(run_id),
-                        None,
-                        now,
-                    )
-                    .await?;
-                if let Some(r) = saved_run {
-                    let view = VcRunView::from(&r);
-                    let payload = serde_json::json!({"run": view});
-                    if let Some(owner_id) = self.owner_of(trigger.contact_id).await {
-                        let event = make_sync_event(
-                            vec![owner_id],
-                            "virtual_contact.run.updated",
-                            "run",
-                            Some(run_id),
-                            Some(conversation.id),
-                            payload.clone(),
-                        );
-                        self.state.repos.sync.append_events(&[event], now).await?;
-                        publish_realtime(
-                            &self.state,
-                            &[owner_id],
-                            "virtual_contact.run.updated",
-                            payload,
-                            now,
-                        )
-                        .await;
-                    }
-                }
-                Ok(())
+        let (saved_message, _view, _created, _recipients) =
+            persist_outgoing(&self.state, input).await?;
+
+        let mut run = self
+            .state
+            .repos
+            .virtual_contacts
+            .find_run(contact_id, draft.id)
+            .await?
+            .unwrap_or_else(|| draft.clone());
+        run.status = VcRunStatus::Succeeded;
+        run.output_message_id = Some(saved_message.id);
+        run.model = model;
+        run.prompt_tokens = prompt_tokens;
+        run.completion_tokens = completion_tokens;
+        run.error_code = None;
+        run.error_message = None;
+        run.finished_at = Some(now);
+        let saved_run = self
+            .state
+            .repos
+            .virtual_contacts
+            .save_run(run.clone())
+            .await?
+            .unwrap_or(run);
+        for v in valid {
+            self.mark_trigger(
+                &v.trigger,
+                VcTriggerStatus::Succeeded,
+                None,
+                Some(draft.id),
+                None,
+                now,
+            )
+            .await?;
+        }
+        self.sync_owner_run(&contact_id, &saved_run, now).await;
+
+        // memory_save tool calls -> memories(source = 'ai') only when allow_tools.
+        if draft.allow_tools_snapshot {
+            self.persist_tool_memories(
+                contact_id,
+                conversation.id,
+                conversation.group_id,
+                draft.trigger_message_ids.first().copied(),
+                draft.id,
+                &drain.events,
+                now,
+            )
+            .await?;
+        }
+        drain.events.clear();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_tool_memories(
+        &self,
+        contact_id: Uuid,
+        conversation_id: Uuid,
+        group_id: Option<Uuid>,
+        trigger_message_id: Option<Uuid>,
+        run_id: Uuid,
+        events: &[ReplyProgressEvent],
+        now: DateTime<Utc>,
+    ) -> AppResult<()> {
+        for event in events {
+            if event.kind != VcRunEventKind::ToolCall {
+                continue;
             }
-            Err(err) => {
-                tracing::error!(error = %err, "failed to persist AI reply message");
-                run.status = VcRunStatus::Failed;
-                run.error_code = Some("internal_error".into());
-                run.error_message = Some(err.to_string());
-                run.finished_at = Some(now);
-                let _ = self.state.repos.virtual_contacts.save_run(run).await;
-                self.fail_or_retry(trigger, "internal_error", now).await
+            if event.payload.get("tool").and_then(|v| v.as_str()) != Some("memory_save") {
+                continue;
+            }
+            let Some(args) = event.payload.get("args") else {
+                continue;
+            };
+            let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let content = content.trim();
+            if content.is_empty() || content.chars().count() > 1000 {
+                continue;
+            }
+            let importance = args
+                .get("importance")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(3)
+                .clamp(1, 5) as i16;
+            let content_hash = crate::services::auth::sha256_hex(&content.to_ascii_lowercase());
+            if self
+                .state
+                .repos
+                .virtual_contacts
+                .find_memory_by_hash(contact_id, &content_hash)
+                .await?
+                .is_some()
+            {
+                continue;
+            }
+            let memory = Memory {
+                id: Uuid::new_v4(),
+                contact_id,
+                content: content.to_string(),
+                content_hash,
+                source: MemorySource::Ai,
+                importance,
+                source_message_id: trigger_message_id,
+                source_conversation_id: Some(conversation_id),
+                source_group_id: group_id,
+                created_by: None,
+                created_at: now,
+                updated_at: now,
+            };
+            let saved = self
+                .state
+                .repos
+                .virtual_contacts
+                .insert_memory(memory)
+                .await?;
+            let actor_id = self
+                .state
+                .repos
+                .virtual_contacts
+                .find_virtual_contact(contact_id)
+                .await?
+                .and_then(|(u, _)| u.owner_id)
+                .unwrap_or(contact_id);
+            let _ = self
+                .state
+                .repos
+                .virtual_contacts
+                .append_audit_log(NewAuditLog {
+                    contact_id,
+                    actor_id,
+                    action: "memory_created".to_string(),
+                    detail: serde_json::json!({"memory_id": saved.id, "source": "ai", "run_id": run_id}),
+                    created_at: now,
+                })
+                .await;
+            if let Some(owner_id) = self.owner_of(contact_id).await {
+                let payload = serde_json::json!({
+                    "contact_id": contact_id,
+                    "memory_id": saved.id,
+                    "action": "created",
+                    "source": "ai",
+                });
+                let ev = make_sync_event(
+                    vec![owner_id],
+                    "virtual_contact.memory.updated",
+                    "virtual_contact",
+                    Some(contact_id),
+                    None,
+                    payload.clone(),
+                );
+                let _ = self.state.repos.sync.append_events(&[ev], now).await;
+                publish_realtime(
+                    &self.state,
+                    &[owner_id],
+                    "virtual_contact.memory.updated",
+                    payload,
+                    now,
+                )
+                .await;
             }
         }
+        Ok(())
+    }
+
+    async fn sync_owner_run(&self, contact_id: &Uuid, run: &VcRun, now: DateTime<Utc>) {
+        let Some(owner_id) = self.owner_of(*contact_id).await else {
+            return;
+        };
+        let payload = serde_json::json!({"run": VcRunView::from(run)});
+        let event = make_sync_event(
+            vec![owner_id],
+            "virtual_contact.run.updated",
+            "run",
+            Some(run.id),
+            Some(run.conversation_id),
+            payload.clone(),
+        );
+        let _ = self.state.repos.sync.append_events(&[event], now).await;
+        publish_realtime(
+            &self.state,
+            &[owner_id],
+            "virtual_contact.run.updated",
+            payload,
+            now,
+        )
+        .await;
     }
 
     async fn owner_of(&self, contact_id: Uuid) -> Option<Uuid> {
@@ -413,15 +1139,71 @@ impl ReplyWorker {
     }
 
     pub async fn run(self, cancel: CancellationToken) {
+        let has_queue = self.state.config.redis_url.is_some();
         loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(self.poll_interval) => {
-                    if let Err(err) = self.run_once().await {
-                        tracing::error!(error = %err, "reply worker iteration failed");
+            if has_queue {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(self.poll_interval) => {
+                        if let Err(err) = self.run_once().await {
+                            tracing::error!(error = %err, "reply worker iteration failed");
+                        }
+                    }
+                    messages = self.state.vc_queue.read(VcQueueKind::Trigger, &self.worker_id, 10, 100) => {
+                        for message in messages {
+                            let _ = self.state.vc_queue.ack(VcQueueKind::Trigger, &message.id).await;
+                        }
+                        if let Err(err) = self.run_once().await {
+                            tracing::error!(error = %err, "reply worker iteration failed");
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(self.poll_interval) => {
+                        if let Err(err) = self.run_once().await {
+                            tracing::error!(error = %err, "reply worker iteration failed");
+                        }
                     }
                 }
             }
         }
     }
+}
+
+fn summarize_tokens(events: &[ReplyProgressEvent]) -> (Option<String>, i32, i32) {
+    let mut model: Option<String> = None;
+    let mut prompt = 0i32;
+    let mut completion = 0i32;
+    let mut names_by_id: HashMap<String, String> = HashMap::new();
+    for event in events {
+        match event.kind {
+            VcRunEventKind::LlmRequest => {
+                if let Some(m) = event.payload.get("model").and_then(|v| v.as_str()) {
+                    model = Some(m.to_string());
+                }
+            }
+            VcRunEventKind::LlmResponse => {
+                if let Some(p) = event.payload.get("prompt_tokens").and_then(|v| v.as_i64()) {
+                    prompt = p as i32;
+                }
+                if let Some(c) = event
+                    .payload
+                    .get("completion_tokens")
+                    .and_then(|v| v.as_i64())
+                {
+                    completion = c as i32;
+                }
+            }
+            VcRunEventKind::ToolCall => {
+                if let Some(id) = event.payload.get("tool").and_then(|v| v.as_str()) {
+                    names_by_id.insert(id.to_string(), String::new());
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = names_by_id;
+    (model, prompt, completion)
 }

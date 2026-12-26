@@ -354,10 +354,33 @@ async fn enqueue_virtual_triggers(
             run_id: None,
             attempt: 0,
             error_code: None,
+            available_at: now,
             created_at: now,
             updated_at: now,
         };
+        let is_queued = status == VcTriggerStatus::Queued;
+        let trigger_id = trigger.id;
         state.repos.virtual_contacts.insert_trigger(trigger).await?;
+        if is_queued {
+            // Redis Stream wake-up; failures are fine because the worker polls
+            // `vc_triggers` (available_at <= now) as a fallback.
+            if let Err(err) = state
+                .vc_queue
+                .enqueue(
+                    crate::services::vc_queue::VcQueueKind::Trigger,
+                    trigger_id,
+                    serde_json::json!({
+                        "v": 1,
+                        "trigger_id": trigger_id,
+                        "contact_id": user.id,
+                        "conversation_id": conversation.id,
+                    }),
+                )
+                .await
+            {
+                tracing::warn!(error = %err, trigger_id = %trigger_id, "failed to enqueue trigger to Redis stream; DB polling fallback will deliver");
+            }
+        }
     }
     Ok(())
 }

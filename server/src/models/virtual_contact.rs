@@ -77,6 +77,17 @@ pub enum DistillationStatus {
     Failed,
 }
 
+impl DistillationStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DistillationStatus::Pending => "pending",
+            DistillationStatus::Running => "running",
+            DistillationStatus::Succeeded => "succeeded",
+            DistillationStatus::Failed => "failed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, FromRow)]
 pub struct PersonaDistillation {
     pub id: Uuid,
@@ -153,6 +164,8 @@ pub struct VcTrigger {
     pub run_id: Option<Uuid>,
     pub attempt: i16,
     pub error_code: Option<String>,
+    /// Earliest time this trigger may be claimed (backoff / lock retry).
+    pub available_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

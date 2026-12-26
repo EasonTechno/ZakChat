@@ -26,6 +26,7 @@
 //! `sandbox_sessions` / `sandbox_logs`.
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -82,6 +83,11 @@ pub trait SandboxOrchestrator: Send + Sync {
     ) -> AppResult<SandboxExecResult>;
     /// Removes the container and workspace volume (virtual contact deleted).
     async fn remove(&self, contact_id: Uuid) -> AppResult<()>;
+    /// Stops running sandboxes idle since `now - SANDBOX_IDLE_TIMEOUT`.
+    /// Returns the number of containers stopped (default: no-op).
+    async fn sweep_idle(&self, _now: DateTime<Utc>) -> AppResult<usize> {
+        Ok(0)
+    }
 }
 
 /// P1 placeholder: all mutating operations report `503 sandbox_unavailable`.

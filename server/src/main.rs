@@ -14,8 +14,8 @@ use zakchat_server::realtime::{
 };
 use zakchat_server::repos::Repos;
 use zakchat_server::routes::build_router;
-use zakchat_server::services::reply::{StubReplyEngine, ToolRegistry};
-use zakchat_server::services::sandbox::UnimplementedSandboxOrchestrator;
+use zakchat_server::runtime::build_execution_runtime;
+use zakchat_server::services::reply::ToolRegistry;
 use zakchat_server::state::AppState;
 use zakchat_server::storage::{ObjectStorage, S3Presigner};
 use zakchat_server::workers::spawn_workers;
@@ -54,6 +54,12 @@ async fn main() -> Result<()> {
     }
     let realtime: Arc<dyn RealtimeTransport> = Arc::new(CompositeTransport::new(transports));
 
+    let runtime = build_execution_runtime(&config, &repos)?;
+    tracing::info!(
+        runner = %config.sandbox_runner,
+        redis = config.redis_url.is_some(),
+        "execution runtime configured"
+    );
     let state = Arc::new(AppState::new(
         config.clone(),
         repos,
@@ -61,9 +67,12 @@ async fn main() -> Result<()> {
         storage,
         realtime,
         ws_hub,
-        Arc::new(StubReplyEngine),
+        runtime.reply_engine,
         Arc::new(ToolRegistry::default()),
-        Arc::new(UnimplementedSandboxOrchestrator),
+        runtime.sandbox_orchestrator,
+        runtime.vc_queue,
+        runtime.contact_lock,
+        runtime.sandbox_jwt,
     ));
     let cancel = CancellationToken::new();
     let worker_handles = spawn_workers(state.clone(), cancel.clone());

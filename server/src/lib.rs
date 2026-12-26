@@ -7,6 +7,7 @@ pub mod models;
 pub mod realtime;
 pub mod repos;
 pub mod routes;
+pub mod runtime;
 pub mod services;
 pub mod state;
 pub mod storage;

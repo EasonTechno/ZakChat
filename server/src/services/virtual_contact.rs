@@ -15,7 +15,6 @@ use crate::models::sync::NewSyncEvent;
 use crate::models::user::{Relationship, User};
 use crate::models::virtual_contact::*;
 use crate::services::message::{persist_outgoing, OutgoingInput};
-use crate::services::reply::{DistillInput, PersonaDistiller};
 use crate::services::{default_policy_values, effective_policy, make_sync_event, publish_realtime};
 use crate::state::AppState;
 use crate::validation::{
@@ -465,6 +464,11 @@ pub async fn delete_virtual_contact(
             "virtual_contact_deleted",
             "虚拟联系人已注销",
         ));
+    }
+    // Best-effort Docker cleanup: remove the sandbox container + workspace
+    // volume (sessions are also marked removed by `soft_delete_virtual_contact`).
+    if let Err(err) = state.sandbox_orchestrator.remove(contact_id).await {
+        tracing::warn!(error = %err, contact_id = %contact_id, "sandbox remove on virtual contact delete failed");
     }
     audit(
         state,
@@ -1034,67 +1038,55 @@ pub async fn create_distillation(
         ));
     }
     let now = Utc::now();
-    let output =
-        crate::services::reply::ExtractivePersonaDistiller.distill(&DistillInput { messages });
+    // P2: async state machine pending -> running -> succeeded/failed, executed
+    // by `DistillationWorker` (see workers/distillation_worker.rs). Samples are
+    // only `source='impersonation'` text messages sent by the owner as the
+    // virtual contact — AI replies and friend messages are never read.
     let distillation = PersonaDistillation {
         id: Uuid::new_v4(),
         contact_id,
         requested_by: caller.id,
         mode: mode.clone(),
-        status: DistillationStatus::Succeeded,
-        message_count: output.message_count,
-        sample_hash: Some(crate::services::auth::sha256_hex(&output.result_persona)),
-        result_persona: Some(output.result_persona.clone()),
+        status: DistillationStatus::Pending,
+        message_count: messages.len() as i32,
+        sample_hash: None,
+        result_persona: None,
         error_code: None,
         applied_at: None,
         applied_by: None,
         created_at: now,
-        started_at: Some(now),
-        finished_at: Some(now),
+        started_at: None,
+        finished_at: None,
     };
-    let mut saved = state
+    let saved = state
         .repos
         .virtual_contacts
         .create_distillation(distillation)
         .await?;
-    if mode == "apply" {
-        state
-            .repos
-            .virtual_contacts
-            .apply_distillation(
-                contact_id,
-                saved.id,
-                caller.id,
-                Some(output.result_persona.clone()),
-                now,
-            )
-            .await?;
-        saved.applied_at = Some(now);
-        saved.applied_by = Some(caller.id);
-    }
-    audit(state, contact_id, caller.id, "persona_distill_requested", serde_json::json!({"distillation_id": saved.id, "mode": mode, "message_count": saved.message_count}), now).await;
-    if mode == "apply" {
-        audit(
-            state,
-            contact_id,
-            caller.id,
-            "persona_distill_apply",
-            serde_json::json!({"distillation_id": saved.id}),
-            now,
-        )
-        .await;
-    }
-    let (user_after, vc_after) = load_contact(state, contact_id).await?;
-    let view = build_vc_view(state, caller, &user_after, &vc_after).await?;
-    append_owner_sync(
+    audit(
         state,
-        caller.id,
-        "virtual_contact.updated",
         contact_id,
-        serde_json::json!({"virtual_contact": view}),
+        caller.id,
+        "persona_distill_requested",
+        serde_json::json!({"distillation_id": saved.id, "mode": mode, "message_count": saved.message_count}),
         now,
     )
     .await;
+    if let Err(err) = state
+        .vc_queue
+        .enqueue(
+            crate::services::vc_queue::VcQueueKind::Distill,
+            saved.id,
+            serde_json::json!({
+                "v": 1,
+                "distillation_id": saved.id,
+                "contact_id": contact_id,
+            }),
+        )
+        .await
+    {
+        tracing::warn!(error = %err, distillation_id = %saved.id, "failed to enqueue distillation to Redis; DB polling fallback will process it");
+    }
     Ok(DistillationView::from(&saved))
 }
 

@@ -40,7 +40,7 @@ const POL_COLS: &str = "id, contact_id, scope, friend_user_id, auto_reply, allow
 const MEM_COLS: &str = "id, contact_id, content, content_hash, source, importance, source_message_id, source_conversation_id, source_group_id, created_by, created_at, updated_at";
 const DIS_COLS: &str = "id, contact_id, requested_by, mode, status, message_count, sample_hash, result_persona, error_code, applied_at, applied_by, created_at, started_at, finished_at";
 const RUN_COLS: &str = "id, contact_id, conversation_id, group_id, trigger_message_ids, status, allow_tools_snapshot, auto_reply_snapshot, group_reply_mode_snapshot, model, prompt_tokens, completion_tokens, output_message_id, error_code, error_message, created_at, started_at, finished_at";
-const TRG_COLS: &str = "id, contact_id, conversation_id, group_id, trigger_message_id, sender_id, status, skip_reason, run_id, attempt, error_code, created_at, updated_at";
+const TRG_COLS: &str = "id, contact_id, conversation_id, group_id, trigger_message_id, sender_id, status, skip_reason, run_id, attempt, error_code, available_at, created_at, updated_at";
 const EV_COLS: &str = "run_id, seq, kind, payload, created_at";
 const SBX_COLS: &str = "id, contact_id, container_id, container_name, image, status, stop_reason, started_at, last_active_at, stopped_at, created_at, updated_at";
 const SBL_COLS: &str =
@@ -1699,8 +1699,47 @@ impl VirtualContactRepo for PgVirtualContactRepo {
     async fn has_running_distillation(&self, contact_id: Uuid) -> AppResult<bool> {
         Ok(sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM persona_distillations WHERE contact_id=$1 AND status IN ('pending','running'))").bind(contact_id).fetch_one(&self.pool).await?)
     }
+    async fn claim_pending_distillations(
+        &self,
+        limit: i64,
+        now: DateTime<Utc>,
+        stale_before: DateTime<Utc>,
+    ) -> AppResult<Vec<PersonaDistillation>> {
+        let returning = DIS_COLS
+            .split(", ")
+            .map(|c| format!("d.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("WITH claimed AS (SELECT id FROM persona_distillations WHERE status='pending' OR (status='running' AND (started_at IS NULL OR started_at < $2)) ORDER BY created_at ASC, id ASC LIMIT $3 FOR UPDATE SKIP LOCKED) UPDATE persona_distillations d SET status='running', started_at=$1 FROM claimed c WHERE d.id=c.id RETURNING {returning}");
+        Ok(sqlx::query_as::<_, PersonaDistillation>(&sql)
+            .bind(now)
+            .bind(stale_before)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+    async fn save_distillation(
+        &self,
+        d: PersonaDistillation,
+    ) -> AppResult<Option<PersonaDistillation>> {
+        let sql = format!("UPDATE persona_distillations SET mode=$2, status=$3, message_count=$4, sample_hash=$5, result_persona=$6, error_code=$7, applied_at=$8, applied_by=$9, started_at=$10, finished_at=$11 WHERE id=$1 RETURNING {DIS_COLS}");
+        Ok(sqlx::query_as::<_, PersonaDistillation>(&sql)
+            .bind(d.id)
+            .bind(&d.mode)
+            .bind(d.status)
+            .bind(d.message_count)
+            .bind(&d.sample_hash)
+            .bind(&d.result_persona)
+            .bind(&d.error_code)
+            .bind(d.applied_at)
+            .bind(d.applied_by)
+            .bind(d.started_at)
+            .bind(d.finished_at)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
     async fn insert_trigger(&self, t: VcTrigger) -> AppResult<VcTrigger> {
-        let sql = format!("INSERT INTO vc_triggers ({TRG_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT (trigger_message_id, contact_id) DO NOTHING RETURNING {TRG_COLS}");
+        let sql = format!("INSERT INTO vc_triggers ({TRG_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (trigger_message_id, contact_id) DO NOTHING RETURNING {TRG_COLS}");
         if let Some(saved) = sqlx::query_as::<_, VcTrigger>(&sql)
             .bind(t.id)
             .bind(t.contact_id)
@@ -1713,6 +1752,7 @@ impl VirtualContactRepo for PgVirtualContactRepo {
             .bind(t.run_id)
             .bind(t.attempt)
             .bind(&t.error_code)
+            .bind(t.available_at)
             .bind(t.created_at)
             .bind(t.updated_at)
             .fetch_optional(&self.pool)
@@ -1739,10 +1779,31 @@ impl VirtualContactRepo for PgVirtualContactRepo {
             .map(|c| format!("t.{c}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let sql = format!("WITH claimed AS (SELECT id FROM vc_triggers WHERE status='queued' OR (status='running' AND updated_at < $2) ORDER BY created_at ASC LIMIT $3 FOR UPDATE SKIP LOCKED) UPDATE vc_triggers t SET status='running', attempt=t.attempt+1, updated_at=$1 FROM claimed c WHERE t.id=c.id RETURNING {returning}");
+        let sql = format!("WITH claimed AS (SELECT id FROM vc_triggers WHERE (status='queued' AND available_at <= $1) OR (status='running' AND updated_at < $2) ORDER BY available_at ASC, created_at ASC LIMIT $3 FOR UPDATE SKIP LOCKED) UPDATE vc_triggers t SET status='running', attempt=t.attempt+1, updated_at=$1 FROM claimed c WHERE t.id=c.id RETURNING {returning}");
         Ok(sqlx::query_as::<_, VcTrigger>(&sql)
             .bind(now)
             .bind(stale_before)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+    async fn claim_pending_for_conversation(
+        &self,
+        contact_id: Uuid,
+        conversation_id: Uuid,
+        limit: i64,
+        now: DateTime<Utc>,
+    ) -> AppResult<Vec<VcTrigger>> {
+        let returning = TRG_COLS
+            .split(", ")
+            .map(|c| format!("t.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("WITH claimed AS (SELECT id FROM vc_triggers WHERE contact_id=$1 AND conversation_id=$2 AND status='queued' AND available_at <= $3 ORDER BY created_at ASC, id ASC LIMIT $4 FOR UPDATE SKIP LOCKED) UPDATE vc_triggers t SET status='running', attempt=t.attempt+1, updated_at=$3 FROM claimed c WHERE t.id=c.id RETURNING {returning}");
+        Ok(sqlx::query_as::<_, VcTrigger>(&sql)
+            .bind(contact_id)
+            .bind(conversation_id)
+            .bind(now)
             .bind(limit)
             .fetch_all(&self.pool)
             .await?)
@@ -1771,12 +1832,14 @@ impl VirtualContactRepo for PgVirtualContactRepo {
         &self,
         id: Uuid,
         error_code: &str,
+        available_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> AppResult<Option<VcTrigger>> {
-        let sql = format!("UPDATE vc_triggers SET status='queued', error_code=$2, updated_at=$3 WHERE id=$1 RETURNING {TRG_COLS}");
+        let sql = format!("UPDATE vc_triggers SET status='queued', error_code=$2, available_at=$3, updated_at=$4 WHERE id=$1 RETURNING {TRG_COLS}");
         Ok(sqlx::query_as::<_, VcTrigger>(&sql)
             .bind(id)
             .bind(error_code)
+            .bind(available_at)
             .bind(now)
             .fetch_optional(&self.pool)
             .await?)
@@ -1918,6 +1981,22 @@ impl VirtualContactRepo for PgVirtualContactRepo {
     async fn latest_sandbox_session(&self, contact_id: Uuid) -> AppResult<Option<SandboxSession>> {
         Ok(sqlx::query_as::<_, SandboxSession>(&format!("SELECT {SBX_COLS} FROM sandbox_sessions WHERE contact_id=$1 ORDER BY started_at DESC, id DESC LIMIT 1")).bind(contact_id).fetch_optional(&self.pool).await?)
     }
+    async fn find_sandbox_session(
+        &self,
+        contact_id: Uuid,
+        session_id: Uuid,
+    ) -> AppResult<Option<SandboxSession>> {
+        Ok(sqlx::query_as::<_, SandboxSession>(&format!(
+            "SELECT {SBX_COLS} FROM sandbox_sessions WHERE contact_id=$1 AND id=$2"
+        ))
+        .bind(contact_id)
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+    async fn list_active_sandbox_sessions(&self) -> AppResult<Vec<SandboxSession>> {
+        Ok(sqlx::query_as::<_, SandboxSession>(&format!("SELECT {SBX_COLS} FROM sandbox_sessions WHERE status IN ('starting','running') ORDER BY started_at ASC")).fetch_all(&self.pool).await?)
+    }
     async fn create_sandbox_session(&self, s: SandboxSession) -> AppResult<SandboxSession> {
         let sql = format!("INSERT INTO sandbox_sessions ({SBX_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING {SBX_COLS}");
         Ok(sqlx::query_as::<_, SandboxSession>(&sql)
@@ -1934,6 +2013,22 @@ impl VirtualContactRepo for PgVirtualContactRepo {
             .bind(s.created_at)
             .bind(s.updated_at)
             .fetch_one(&self.pool)
+            .await?)
+    }
+    async fn save_sandbox_session(&self, s: SandboxSession) -> AppResult<Option<SandboxSession>> {
+        let sql = format!("UPDATE sandbox_sessions SET container_id=$2, container_name=$3, image=$4, status=$5, stop_reason=$6, started_at=$7, last_active_at=$8, stopped_at=$9, updated_at=$10 WHERE id=$1 RETURNING {SBX_COLS}");
+        Ok(sqlx::query_as::<_, SandboxSession>(&sql)
+            .bind(s.id)
+            .bind(&s.container_id)
+            .bind(&s.container_name)
+            .bind(&s.image)
+            .bind(s.status)
+            .bind(s.stop_reason)
+            .bind(s.started_at)
+            .bind(s.last_active_at)
+            .bind(s.stopped_at)
+            .bind(s.updated_at)
+            .fetch_optional(&self.pool)
             .await?)
     }
     async fn append_sandbox_log(&self, l: NewSandboxLog) -> AppResult<SandboxLog> {

@@ -13,8 +13,9 @@
 //!   (`thought`, `llm_request`, `llm_response`, `tool_call`, `tool_result`,
 //!   `error`, `final`, `status`). The worker persists them into
 //!   `vc_run_events`; the final text becomes the `source = 'ai'` message.
-//! - When `allow_tools = false`, `tools` MUST be empty: the adapter must not
-//!   register bash/http/workspace/memory tools (only conversation + memory).
+//! - When `allow_tools = false`, `tools` MUST contain only the baseline
+//!   conversation/memory tools (`memory_search`, `reply`); capability tools
+//!   (bash/http_fetch/workspace_*/memory_save) are never advertised.
 //! - Secrets (LLM keys, DB/Redis passwords, IM secrets) never enter the
 //!   sandbox; they live only in the host `sandbox-gateway` (P2).
 //!
@@ -74,7 +75,8 @@ pub struct PiRunRequest {
     pub distilled_persona: Option<String>,
     pub group_reply_mode: GroupReplyMode,
     pub allow_tools: bool,
-    /// Empty whenever `allow_tools == false`.
+    /// Baseline tools when `allow_tools == false` (`memory_search`, `reply`);
+    /// full tool set when `allow_tools == true`.
     pub tools: Vec<ToolSpec>,
     pub memories: Vec<PiMemory>,
     /// Recent conversation window, oldest first, includes the trigger.
@@ -92,10 +94,23 @@ impl PiRunRequest {
         timeout_ms: u64,
         network_allowlist: Vec<String>,
     ) -> Self {
-        let tools = if context.policy.allow_tools {
-            context.tools.clone()
+        let tools: Vec<ToolSpec> = if context.policy.allow_tools {
+            context
+                .tools
+                .iter()
+                .filter(|t| {
+                    crate::services::reply::BASELINE_TOOL_NAMES.contains(&t.name.as_str())
+                        || crate::services::reply::CAPABILITY_TOOL_NAMES.contains(&t.name.as_str())
+                })
+                .cloned()
+                .collect()
         } else {
-            Vec::new()
+            context
+                .tools
+                .iter()
+                .filter(|t| crate::services::reply::BASELINE_TOOL_NAMES.contains(&t.name.as_str()))
+                .cloned()
+                .collect()
         };
         let memories = context
             .memories
@@ -322,37 +337,77 @@ impl ReplyEngine for PiReplyEngine {
         &self,
         context: ReplyContext,
     ) -> Result<ReplyGeneration, ReplyEngineError> {
-        let run_id = Uuid::new_v4();
+        let run_id = context.run_id;
         let request = PiRunRequest::from_reply_context(
             &context,
             run_id,
             self.timeout_ms,
             self.network_allowlist.clone(),
         );
-        let (tx, mut rx) = mpsc::channel(64);
+        let progress = context.progress.clone();
+        let (tx, mut rx) = mpsc::channel::<PiRunEvent>(64);
+        // Stream adapter events to the worker immediately while collecting them
+        // for the final result mapping.
         let drain = tokio::spawn(async move {
             let mut collected = Vec::new();
             while let Some(event) = rx.recv().await {
+                if let Some(sink) = &progress {
+                    let _ = sink
+                        .send(crate::services::reply::ReplyProgressEvent {
+                            kind: event.kind(),
+                            payload: event.payload(),
+                        })
+                        .await;
+                }
                 collected.push(event);
             }
             collected
         });
         let timeout = Duration::from_millis(self.timeout_ms);
         let outcome = tokio::time::timeout(timeout, self.adapter.run(request, tx)).await;
-        let _ = drain.await;
+        let events = drain.await.unwrap_or_default();
         match outcome {
             Err(_) => Err(ReplyEngineError(format!(
                 "pi run timed out after {} ms",
                 self.timeout_ms
             ))),
-            Ok(Ok(result)) => match result.final_text.as_deref().map(str::trim) {
-                Some(text) if !text.is_empty() => Ok(ReplyGeneration::Reply {
-                    content: text.to_string(),
-                }),
-                _ => Ok(ReplyGeneration::NoReply {
-                    reason: "pi_adapter_returned_no_final_text".to_string(),
-                }),
-            },
+            Ok(Ok(mut result)) => {
+                // Derive final text/tokens from the event stream when the
+                // adapter only emitted events (canonical NDJSON).
+                if result
+                    .final_text
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    result.final_text = events.iter().rev().find_map(|e| match e {
+                        PiRunEvent::Final { text } => Some(text.clone()),
+                        _ => None,
+                    });
+                }
+                if result.prompt_tokens == 0 && result.completion_tokens == 0 {
+                    if let Some((p, c)) = events.iter().rev().find_map(|e| match e {
+                        PiRunEvent::LlmResponse {
+                            prompt_tokens,
+                            completion_tokens,
+                            ..
+                        } => Some((*prompt_tokens, *completion_tokens)),
+                        _ => None,
+                    }) {
+                        result.prompt_tokens = p;
+                        result.completion_tokens = c;
+                    }
+                }
+                match result.final_text.as_deref().map(str::trim) {
+                    Some(text) if !text.is_empty() => Ok(ReplyGeneration::Reply {
+                        content: text.to_string(),
+                    }),
+                    _ => Ok(ReplyGeneration::NoReply {
+                        reason: "pi_adapter_returned_no_final_text".to_string(),
+                    }),
+                }
+            }
             Ok(Err(PiAdapterError::NotConfigured(reason))) => {
                 Ok(ReplyGeneration::NoReply { reason })
             }
@@ -405,6 +460,8 @@ mod tests {
             updated_at: now,
         };
         ReplyContext {
+            run_id: Uuid::new_v4(),
+            progress: None,
             trigger_id: Uuid::new_v4(),
             virtual_contact_id: Uuid::new_v4(),
             owner_id: Uuid::new_v4(),
@@ -453,13 +510,26 @@ mod tests {
         assert_eq!(with_tools.messages.len(), 1);
         assert!(with_tools.messages[0].is_trigger);
 
-        // Even if a caller passed tools while allow_tools=false, the contract filters them out.
+        // Even if a caller passed capability tools while allow_tools=false, only
+        // the baseline conversation/memory tools survive the contract.
         let mut ctx = sample_context(false);
-        ctx.tools = vec![ToolSpec {
-            name: "bash".into(),
-            description: "should be dropped".into(),
-            parameters_schema: serde_json::json!({}),
-        }];
+        ctx.tools = vec![
+            ToolSpec {
+                name: "bash".into(),
+                description: "must be dropped".into(),
+                parameters_schema: serde_json::json!({}),
+            },
+            ToolSpec {
+                name: "memory_search".into(),
+                description: "baseline".into(),
+                parameters_schema: serde_json::json!({}),
+            },
+            ToolSpec {
+                name: "reply".into(),
+                description: "baseline".into(),
+                parameters_schema: serde_json::json!({}),
+            },
+        ];
         let without_tools = PiRunRequest::from_reply_context(
             &ctx,
             Uuid::new_v4(),
@@ -467,7 +537,12 @@ mod tests {
             vec!["api.example.com".into()],
         );
         assert!(!without_tools.allow_tools);
-        assert!(without_tools.tools.is_empty());
+        let names: Vec<&str> = without_tools
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["memory_search", "reply"]);
         assert_eq!(
             without_tools.network_allowlist,
             vec!["api.example.com".to_string()]

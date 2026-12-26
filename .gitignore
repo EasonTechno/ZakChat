@@ -4,6 +4,10 @@
 app/build/
 app/.gradle/
 app/local.properties
+*.jks
+*.keystore
+keystore.properties
+*.apk
 server/target/
 .env
 *.log

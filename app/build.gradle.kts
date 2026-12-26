@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application") version "8.13.1"
     id("org.jetbrains.kotlin.android") version "2.3.21"
@@ -17,8 +19,29 @@ android {
         buildConfigField("String", "ZAKCHAT_DEFAULT_API_BASE_URL", "\"http://10.0.2.2:8080\"")
     }
 
+    val signingFile = file(providers.environmentVariable("ZAKCHAT_KEYSTORE_PROPERTIES")
+        .getOrElse("/Volumes/数据盘/开发/ZakChat-signing/keystore.properties"))
+    val releaseSigning = if (signingFile.exists()) {
+        val props = Properties().apply {
+            signingFile.reader(Charsets.UTF_8).use { load(it) }
+        }
+        fun required(key: String) = requireNotNull(props.getProperty(key)?.takeIf { it.isNotBlank() }) {
+            "签名配置缺少字段：$key"
+        }
+        signingConfigs.create("release") {
+            storeFile = signingFile.parentFile.resolve(required("storeFile")).also {
+                require(it.isFile) { "找不到 release 签名密钥库" }
+            }
+            storeType = "JKS"
+            storePassword = required("storePassword")
+            keyAlias = required("keyAlias")
+            keyPassword = required("keyPassword")
+        }
+    } else null
+
     buildTypes {
         release {
+            signingConfig = releaseSigning
             isMinifyEnabled = false
         }
     }

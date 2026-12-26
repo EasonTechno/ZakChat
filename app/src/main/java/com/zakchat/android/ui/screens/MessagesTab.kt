@@ -1,11 +1,17 @@
 package com.zakchat.android.ui.screens
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -23,10 +29,15 @@ import com.zakchat.android.ui.glue.LocalToast
 import com.zakchat.android.ui.glue.Routes
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
+import ui.feice.mochi.basic.MochiButtonDefaults
+import ui.feice.mochi.basic.MochiButtonStyle
 import ui.feice.mochi.basic.MochiFloatingActionButton
 import ui.feice.mochi.basic.MochiSegmentedControl
 import ui.feice.mochi.basic.MochiSegmentedDefaults
 import ui.feice.mochi.basic.rememberMochiSheetState
+import ui.feice.mochi.effect.glass.LocalMochiBackdrop
+import ui.feice.mochi.effect.glass.mochiBackdropSource
+import ui.feice.mochi.effect.glass.rememberMochiBackdrop
 import ui.feice.mochi.icons.MochiLucideIcon
 import ui.feice.mochi.list.MochiIndexBar
 import ui.feice.mochi.navigation.MochiLazyCompactTitleScaffold
@@ -41,7 +52,9 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
     val nav = LocalNav.current
     val toast = LocalToast.current
 
-    val conversations by graph.chat.conversations.collectAsState()
+    val allConversations by graph.chat.conversations.collectAsState()
+    // 代发视角（impersonatorId != null）的会话只在虚拟联系人视角聊天列表里显示，不混入主消息列表
+    val conversations = remember(allConversations) { allConversations.filter { it.impersonatorId == null } }
     val contacts by graph.contacts.contacts.collectAsState()
     val requests by graph.contacts.requests.collectAsState()
     val virtuals by graph.virtualContacts.virtualContacts.collectAsState()
@@ -79,9 +92,12 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
         if (keyword.isEmpty()) people
         else people.filter { it.name.contains(keyword, true) || it.subtitle.contains(keyword, true) }
     }
-    val filteredGroups = remember(groups, keyword) {
-        if (keyword.isEmpty()) groups
-        else groups.filter { it.name.contains(keyword, true) || it.announcement.contains(keyword, true) }
+    val visibleGroups = remember(groups) {
+        groups.filter { it.ownerId == com.zakchat.android.data.model.ME_ID || com.zakchat.android.data.model.ME_ID in it.memberIds }
+    }
+    val filteredGroups = remember(visibleGroups, keyword) {
+        if (keyword.isEmpty()) visibleGroups
+        else visibleGroups.filter { it.name.contains(keyword, true) || it.announcement.contains(keyword, true) }
     }
     val allLetters = remember(people) { people.map { indexLetter(it.name) }.distinct().sorted() }
     val groupedPeople = remember(filteredPeople) {
@@ -96,14 +112,21 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
     } else {
         buildString {
             if (peopleCount > 0) append("$peopleCount 位好友")
-            if (groups.isNotEmpty()) {
+            if (visibleGroups.isNotEmpty()) {
                 if (isNotEmpty()) append(" / ")
-                append("${groups.size} 个群聊")
+                append("${visibleGroups.size} 个群聊")
             }
         }.ifBlank { null }
     }
 
+    // 发起聊天 / 添加好友按钮：浮在底部液态玻璃标签栏正上方，右侧与底栏右缘（24dp 外边距）对齐，
+    // 与底栏保持 14dp 间距；使用 MochiFloatingActionButton + 页面 backdrop，真机呈玻璃材质，模拟器回退实色。
+    val fabBackdrop = rememberMochiBackdrop()
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val fabBottomPadding = navBottom + 64.dp + 24.dp + 14.dp
+
     Box(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize().mochiBackdropSource(fabBackdrop)) {
         MochiLazyCompactTitleScaffold(
             title = "消息",
             subtitle = subtitle,
@@ -165,18 +188,28 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
                     groupedPeople = groupedPeople,
                 )
             }
+            // 给悬浮在底栏上方的 FAB 留出空间，最后一项不会被遮挡
+            item(key = "fab-clearance") {
+                Spacer(Modifier.height(88.dp))
+            }
+        }
         }
 
-        MochiFloatingActionButton(
-            onClick = {
-                if (safePage == 0) startSheet.show() else nav.push(Routes.CONTACT_REQUESTS)
-            },
-            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 20.dp),
-        ) {
-            MochiLucideIcon(
-                if (safePage == 0) "square-pen" else "user-round-plus",
-                contentDescription = if (safePage == 0) "发起聊天" else "添加好友",
-            )
+        CompositionLocalProvider(LocalMochiBackdrop provides fabBackdrop) {
+            MochiFloatingActionButton(
+                onClick = {
+                    if (safePage == 0) startSheet.show() else nav.push(Routes.CONTACT_REQUESTS)
+                },
+                colors = MochiButtonDefaults.colors(MochiButtonStyle.Filled),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 24.dp, bottom = fabBottomPadding),
+            ) {
+                MochiLucideIcon(
+                    if (safePage == 0) "square-pen" else "user-round-plus",
+                    contentDescription = if (safePage == 0) "发起聊天" else "添加好友",
+                )
+            }
         }
 
         if (safePage == 1 && allLetters.size > 1 && contactsQuery.isBlank()) {

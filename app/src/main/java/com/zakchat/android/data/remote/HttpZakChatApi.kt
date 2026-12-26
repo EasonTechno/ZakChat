@@ -6,6 +6,7 @@ import com.zakchat.android.data.model.Conversation
 import com.zakchat.android.data.model.Distillation
 import com.zakchat.android.data.model.EmailCodeResult
 import com.zakchat.android.data.model.FriendItem
+import com.zakchat.android.data.model.FriendRequestStatus
 import com.zakchat.android.data.model.Friendship
 import com.zakchat.android.data.model.Group
 import com.zakchat.android.data.model.GroupMemberInfo
@@ -29,8 +30,11 @@ import com.zakchat.android.data.model.UserProfile
 import com.zakchat.android.data.model.VcRun
 import com.zakchat.android.data.model.VcRunEvent
 import com.zakchat.android.data.model.VirtualContact
+import com.zakchat.android.data.model.VirtualFriend
+import com.zakchat.android.data.model.VirtualFriendRequest
 import com.zakchat.android.data.model.VirtualMemory
 import com.zakchat.android.data.model.VirtualPolicies
+import com.zakchat.android.data.model.VirtualRequestDirection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -219,7 +223,7 @@ class HttpZakChatApi(
         put("device_id", deviceId)
         put("platform", "android")
         put("name", android.os.Build.MODEL.ifBlank { "Android" })
-        put("app_version", "0.2.0")
+        put("app_version", com.zakchat.android.BuildConfig.VERSION_NAME)
     }
 
     private fun items(json: JSONObject): List<JSONObject> {
@@ -264,8 +268,8 @@ class HttpZakChatApi(
         val json = execute("POST", "/api/v1/auth/email-code", body = body, auth = false)
         EmailCodeResult(
             sent = if (json.has("sent")) json.optBoolean("sent", true) else true,
-            expiresIn = json.optLong("expires_in", 600),
-            resendAfter = json.optLong("resend_after", 60),
+            expiresIn = json.optInt("expires_in", 600),
+            resendAfter = json.optInt("resend_after", 60),
         )
     }
 
@@ -517,6 +521,12 @@ class HttpZakChatApi(
 
     override suspend fun removeGroupMember(groupId: String, userId: String) {
         withContext(Dispatchers.IO) { executeEmpty("DELETE", "/api/v1/groups/${enc(groupId)}/members/${enc(userId)}") }
+    }
+
+    override suspend fun setGroupMemberRole(groupId: String, userId: String, role: String) {
+        withContext(Dispatchers.IO) {
+            execute("PATCH", "/api/v1/groups/${enc(groupId)}/members/${enc(userId)}", body = JSONObject().put("role", role))
+        }
     }
 
     override suspend fun leaveGroup(groupId: String) {
@@ -821,5 +831,80 @@ class HttpZakChatApi(
             if (timeoutMs != null) put("timeout_ms", timeoutMs)
         }
         parseSandboxExec(execute("POST", "/api/v1/virtual-contacts/${enc(contactId)}/sandbox/exec", body = body))
+    }
+
+    // ---------------------------------------------------------------- 虚拟联系人视角好友（r4 POV）
+
+    private fun JSONObject.textOrNull(key: String): String? =
+        if (!has(key) || isNull(key)) null else optString(key, "").takeIf { it.isNotBlank() }
+
+    override suspend fun fetchVirtualFriends(virtualId: String): List<VirtualFriend> = withContext(Dispatchers.IO) {
+        val json = execute("GET", "/api/v1/virtual-contacts/${enc(virtualId)}/friends")
+        items(json).map { item ->
+            val user = item.optJSONObject("user") ?: item
+            VirtualFriend(
+                id = user.optString("id").ifBlank { item.optString("user_id") },
+                name = user.optString("display_name").ifBlank { user.optString("name") },
+                avatarPath = user.textOrNull("avatar_url"),
+                subtitle = user.optString("rain_id"),
+                isVirtual = user.optBoolean("is_virtual", false),
+            )
+        }.filter { it.id.isNotBlank() }
+    }
+
+    private fun parseVirtualRequest(json: JSONObject, virtualId: String): VirtualFriendRequest? {
+        val id = json.optString("id").takeIf { it.isNotBlank() } ?: return null
+        val other = when {
+            json.optJSONObject("requester") != null && json.optJSONObject("addressee") != null -> {
+                val requester = json.optJSONObject("requester")!!
+                val addressee = json.optJSONObject("addressee")!!
+                // 若 addressee 是虚拟联系人自己，则是收到的申请；否则是发出的申请
+                val isVirtualAddressee = addressee.optBoolean("is_virtual", false) ||
+                    addressee.optString("id") == virtualId
+                if (isVirtualAddressee) {
+                    Triple(requester.optString("display_name"), VirtualRequestDirection.Incoming, addressee)
+                } else {
+                    Triple(addressee.optString("display_name"), VirtualRequestDirection.Outgoing, requester)
+                }
+            }
+            else -> Triple(json.optString("name"), VirtualRequestDirection.Incoming, json)
+        }
+        val status = when (json.optString("status").lowercase()) {
+            "accepted" -> FriendRequestStatus.Accepted
+            "rejected" -> FriendRequestStatus.Rejected
+            else -> FriendRequestStatus.Pending
+        }
+        return VirtualFriendRequest(
+            id = id,
+            virtualId = virtualId,
+            name = other.first.ifBlank { "好友" },
+            note = json.textOrNull("message") ?: "",
+            direction = other.second,
+            status = status,
+            createdAt = System.currentTimeMillis(),
+        )
+    }
+
+    override suspend fun fetchVirtualFriendRequests(virtualId: String): List<VirtualFriendRequest> = withContext(Dispatchers.IO) {
+        val json = execute("GET", "/api/v1/virtual-contacts/${enc(virtualId)}/friend-requests")
+        items(json).mapNotNull { parseVirtualRequest(it, virtualId) }
+    }
+
+    override suspend fun createVirtualFriendRequest(virtualId: String, target: String, note: String) {
+        withContext(Dispatchers.IO) {
+            val body = JSONObject().apply {
+                val trimmed = target.trim()
+                if (trimmed.matches(Regex("^[0-9a-fA-F-]{36}$"))) put("user_id", trimmed) else put("rain_id", trimmed.lowercase())
+                if (note.isNotBlank()) put("message", note.trim().take(100))
+            }
+            execute("POST", "/api/v1/virtual-contacts/${enc(virtualId)}/friend-requests", body = body)
+        }
+    }
+
+    override suspend fun respondVirtualFriendRequest(virtualId: String, requestId: String, accept: Boolean) {
+        withContext(Dispatchers.IO) {
+            val action = if (accept) "accept" else "reject"
+            execute("POST", "/api/v1/virtual-contacts/${enc(virtualId)}/friend-requests/${enc(requestId)}/$action", body = JSONObject())
+        }
     }
 }

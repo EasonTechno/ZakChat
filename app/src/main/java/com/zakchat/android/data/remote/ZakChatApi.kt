@@ -29,6 +29,8 @@ import com.zakchat.android.data.model.UserProfile
 import com.zakchat.android.data.model.VcRun
 import com.zakchat.android.data.model.VcRunEvent
 import com.zakchat.android.data.model.VirtualContact
+import com.zakchat.android.data.model.VirtualFriend
+import com.zakchat.android.data.model.VirtualFriendRequest
 import com.zakchat.android.data.model.VirtualMemory
 import com.zakchat.android.data.model.VirtualPolicies
 import org.json.JSONObject
@@ -39,13 +41,16 @@ import org.json.JSONObject
  */
 class ApiException(
     val code: String,
-    message: String,
+    override val message: String,
     val httpStatus: Int = 0,
     val details: JSONObject? = null,
     val requestId: String? = null,
     val retryable: Boolean = httpStatus == 0 || httpStatus >= 500,
 ) : Exception(message) {
     val isNetwork: Boolean get() = httpStatus == 0
+
+    /** 兼容 r4 UI 使用的错误状态字段命名。 */
+    val status: Int get() = httpStatus
 
     /** 按错误码映射面向用户的中文提示（不直接展示服务端 message）。 */
     fun userMessage(): String {
@@ -195,6 +200,7 @@ interface ZakChatApi {
     suspend fun fetchGroupMembers(groupId: String): List<GroupMemberInfo>
     suspend fun addGroupMembers(groupId: String, userIds: List<String>)
     suspend fun removeGroupMember(groupId: String, userId: String)
+    suspend fun setGroupMemberRole(groupId: String, userId: String, role: String)
     suspend fun leaveGroup(groupId: String)
 
     // ---------------------------------------------------------------- 朋友圈
@@ -260,4 +266,10 @@ interface ZakChatApi {
     suspend fun restartSandbox(contactId: String): SandboxStatus
     suspend fun fetchSandboxLogs(contactId: String, afterId: Long? = null): List<SandboxLog>
     suspend fun execSandbox(contactId: String, command: String, timeoutMs: Int? = null): SandboxExecResult
+
+    // ---------------------------------------------------------------- 虚拟联系人视角好友（r4 POV）
+    suspend fun fetchVirtualFriends(virtualId: String): List<VirtualFriend>
+    suspend fun fetchVirtualFriendRequests(virtualId: String): List<VirtualFriendRequest>
+    suspend fun createVirtualFriendRequest(virtualId: String, target: String, note: String)
+    suspend fun respondVirtualFriendRequest(virtualId: String, requestId: String, accept: Boolean)
 }

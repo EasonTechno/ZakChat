@@ -25,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.data.model.ConversationKind
+import com.zakchat.android.ui.glue.GroupAvatarFor
 import com.zakchat.android.data.model.FriendRequestStatus
 import com.zakchat.android.data.remote.ApiException
 import com.zakchat.android.ui.glue.LocalGraph
@@ -417,7 +418,9 @@ fun GroupCreateScreen() {
     val scope = rememberCoroutineScope()
     val contacts by graph.contacts.contacts.collectAsState()
     val virtuals by graph.virtualContacts.virtualContacts.collectAsState()
+    val profile by graph.auth.profile.collectAsState()
     var name by rememberSaveable { mutableStateOf("") }
+    var announcement by rememberSaveable { mutableStateOf("") }
     val selected = remember { mutableStateListOf<String>() }
     var creating by remember { mutableStateOf(false) }
 
@@ -427,6 +430,10 @@ fun GroupCreateScreen() {
             contacts.forEach { add(MemberItem(it.id, it.name, it.avatarPath, false)) }
         }
     }
+    val selectedNames = remember(selected.toList(), members) {
+        selected.toList().mapNotNull { id -> members.firstOrNull { it.id == id }?.name }
+    }
+    val previewNames = listOf(profile.nickname.ifBlank { "我" }) + selectedNames
 
     val canCreate = name.isNotBlank() && selected.isNotEmpty() && !creating
 
@@ -435,7 +442,7 @@ fun GroupCreateScreen() {
         creating = true
         scope.launch {
             runCatching {
-                val group = graph.groups.createGroup(name.trim(), "", selected.toList())
+                val group = graph.groups.createGroup(name.trim(), announcement.trim(), selected.toList())
                 graph.chat.ensureConversation(
                     kind = ConversationKind.Group,
                     groupId = group.id,
@@ -459,13 +466,35 @@ fun GroupCreateScreen() {
             MochiBarButton(text = "创建", enabled = canCreate, onClick = { create() })
         },
     ) {
+        item(key = "group-hero") {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                GroupAvatarFor(memberNames = previewNames, size = 64.dp)
+                Text(
+                    text = if (selectedNames.isEmpty()) "选择成员后即可创建群聊" else "群头像由 ${previewNames.size} 位成员头像堆叠",
+                    style = MochiTheme.textStyles.footnote,
+                    color = MochiTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         item(key = "group-name") {
-            MochiListSection(header = "群名称") {
+            MochiListSection(header = "群资料", footer = "群名称与群公告创建后仍可在群设置中修改。") {
                 MochiListTextFieldRow(
                     value = name,
                     onValueChange = { name = it.take(32) },
                     label = "群名称",
                     placeholder = "输入群聊名称",
+                )
+                MochiListTextFieldRow(
+                    value = announcement,
+                    onValueChange = { announcement = it.take(500) },
+                    label = "群公告",
+                    placeholder = "可选，写一条群公告",
+                    singleLine = false,
+                    maxLines = 3,
                 )
             }
         }

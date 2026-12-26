@@ -67,8 +67,10 @@ fun ProfileEditScreen() {
         }
     }
 
+    val canSave = nickname.trim().isNotEmpty() && !avatarPath.isNullOrBlank() && !saving
+
     fun save() {
-        if (saving) return
+        if (!canSave) return
         saving = true
         scope.launch {
             runCatching {
@@ -94,7 +96,7 @@ fun ProfileEditScreen() {
         title = "编辑资料",
         navigationIcon = { MochiBackButton() },
         actions = {
-            MochiBarButton(text = "保存", enabled = !saving, onClick = { save() })
+            MochiBarButton(text = "保存", enabled = canSave, onClick = { save() })
         },
     ) {
         item(key = "profile-hero") {
@@ -112,7 +114,12 @@ fun ProfileEditScreen() {
             }
         }
         item(key = "profile-fields") {
-            MochiListSection(header = "个人资料", footer = "保存后通过 PATCH /api/v1/me 同步到服务端；昵称非空且已设置头像后资料完成（profile_completed=true）。") {
+            MochiListSection(header = "个人资料", footer = "昵称与头像为必填项；昵称、签名与头像会显示在聊天、群聊与朋友圈。") {
+                MochiListRow(
+                    title = "邮箱",
+                    value = profile.email.ifBlank { "本地账号" },
+                    leading = { MochiLucideIcon("mail") },
+                )
                 MochiListRow(
                     title = "头像",
                     subtitle = "从系统相册选择（压缩后上传为 avatar 附件）",

@@ -9,6 +9,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -19,11 +20,21 @@ import coil.request.SuccessResult
 import coil.size.Scale
 import com.zakchat.android.AppGraph
 import com.zakchat.android.data.model.Attachment
+import com.zakchat.android.data.model.Contact
+import com.zakchat.android.data.model.Group
+import com.zakchat.android.data.model.ME_ID
 import com.zakchat.android.data.model.Message
 import com.zakchat.android.data.model.MessageKind
+import com.zakchat.android.data.model.VirtualContact
+import kotlinx.collections.immutable.toImmutableList
+import com.zakchat.android.data.remote.ApiException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import ui.feice.mochi.basic.MochiAvatar
+import ui.feice.mochi.basic.MochiAvatarGroup
 import ui.feice.mochi.basic.MochiBrowserState
 import ui.feice.mochi.basic.MochiToastState
 import ui.feice.mochi.effect.content.MochiProgressiveImage
@@ -39,6 +50,24 @@ import java.util.Locale
 val LocalGraph = staticCompositionLocalOf<AppGraph> { error("AppGraph is not provided") }
 val LocalNav = staticCompositionLocalOf<MochiNavigator> { error("MochiNavigator is not provided") }
 val LocalToast = staticCompositionLocalOf<MochiToastState> { error("MochiToastState is not provided") }
+
+/** 将远端操作的失败反馈给当前页面，同时保留页面退出时的协程取消行为。 */
+internal fun CoroutineScope.launchRequest(
+    toast: MochiToastState,
+    onFinish: () -> Unit = {},
+    action: suspend () -> Unit,
+) = launch {
+    try {
+        action()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        toast.show((e as? ApiException)?.userMessage() ?: e.message ?: "操作失败，请稍后重试")
+    } finally {
+        onFinish()
+    }
+}
+
 val LocalBrowser = staticCompositionLocalOf<MochiBrowserState> { error("MochiBrowserState is not provided") }
 
 object Routes {
@@ -58,9 +87,12 @@ object Routes {
 
     fun chat(id: String) = "chat/$id"
     fun contact(id: String) = "contact/$id"
+    fun groupSettings(id: String) = "group/$id/settings"
+    fun groupMembers(id: String) = "group/$id/members"
     fun virtualProfile(id: String) = "virtual/$id"
     fun virtualUnlock(id: String) = "virtual/$id/unlock"
     fun virtualPanel(id: String) = "virtual/$id/panel"
+    fun virtualActAs(id: String) = "virtual/$id/actas"
     fun virtualSandbox(id: String) = "virtual/$id/sandbox"
 }
 
@@ -114,6 +146,7 @@ fun MediaImage(
     )
 }
 
+/** 所有头像统一为 mochi 圆形 MochiAvatar；有图片用图片，否则用姓名首字。 */
 @Composable
 fun MochiAvatarFor(
     name: String,
@@ -136,6 +169,97 @@ fun MochiAvatarFor(
     }
 }
 
+/**
+ * 群聊头像：多层圆形头像堆叠（MochiAvatarGroup）。
+ * 传入成员昵称（含群主/我）；成员较多时自动用「+N」收尾并适配 42dp 等列表头像槽位宽度。
+ */
+@Composable
+fun GroupAvatarFor(
+    memberNames: List<String>,
+    modifier: Modifier = Modifier,
+    size: Dp = 42.dp,
+    borderColor: Color? = null,
+) {
+    val names = memberNames.map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("群聊") }
+    val max = if (size >= 56.dp) 3 else 2
+    val avatarSize = when {
+        names.size <= 1 -> size
+        max == 2 -> size / 1.72f
+        else -> size / 2.42f
+    }
+    val initials = names.map { initialsOf(it) }.toImmutableList()
+    if (borderColor != null) {
+        MochiAvatarGroup(
+            initials = initials,
+            modifier = modifier,
+            size = avatarSize,
+            max = max,
+            borderColor = borderColor,
+        )
+    } else {
+        MochiAvatarGroup(
+            initials = initials,
+            modifier = modifier,
+            size = avatarSize,
+            max = max,
+        )
+    }
+}
+
+enum class GroupMemberRole(val label: String) {
+    Owner("群主"),
+    Admin("管理员"),
+    Member("成员"),
+}
+
+data class GroupMemberInfo(
+    val id: String,
+    val name: String,
+    val avatarPath: String?,
+    val role: GroupMemberRole,
+    val isVirtual: Boolean,
+    val isMe: Boolean,
+)
+
+/** 解析群成员（含群主与我）并按角色排序：群主 → 管理员 → 成员 → 昵称。 */
+fun groupMembersOf(
+    group: Group,
+    contacts: List<Contact>,
+    virtuals: List<VirtualContact>,
+    meName: String,
+    meAvatar: String?,
+): List<GroupMemberInfo> {
+    val ids = (group.memberIds + group.ownerId).distinct()
+    return ids.map { id ->
+        val role = when {
+            id == group.ownerId -> GroupMemberRole.Owner
+            id in group.adminIds -> GroupMemberRole.Admin
+            else -> GroupMemberRole.Member
+        }
+        when {
+            id == ME_ID -> GroupMemberInfo(
+                id = id,
+                name = meName.ifBlank { "我" },
+                avatarPath = meAvatar,
+                role = role,
+                isVirtual = false,
+                isMe = true,
+            )
+            else -> {
+                val virtual = virtuals.firstOrNull { it.id == id }
+                val contact = contacts.firstOrNull { it.id == id }
+                val remote = group.memberProfiles.firstOrNull { it.id == id }
+                when {
+                    virtual != null -> GroupMemberInfo(id, virtual.name, virtual.avatarPath, role, isVirtual = true, isMe = false)
+                    contact != null -> GroupMemberInfo(id, contact.name, contact.avatarPath, role, isVirtual = false, isMe = false)
+                    remote != null -> GroupMemberInfo(id, remote.name, remote.avatarUrl, role, remote.isVirtual, isMe = false)
+                    else -> GroupMemberInfo(id, "已注销成员", null, role, isVirtual = true, isMe = false)
+                }
+            }
+        }
+    }.sortedWith(compareBy({ it.role.ordinal }, { it.name.lowercase() }))
+}
+
 fun initialsOf(name: String): String {
     val trimmed = name.trim()
     if (trimmed.isEmpty()) return "?"
@@ -143,7 +267,8 @@ fun initialsOf(name: String): String {
     return if (parts.size >= 2) {
         (parts[0].take(1) + parts[1].take(1)).uppercase(Locale.getDefault())
     } else {
-        trimmed.take(2).uppercase(Locale.getDefault())
+        // 单字昵称：统一取首字符（中文取首字、英文取首字母大写），圆形头像里更干净
+        trimmed.take(1).uppercase(Locale.getDefault())
     }
 }
 

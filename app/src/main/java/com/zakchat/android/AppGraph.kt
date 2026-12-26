@@ -26,10 +26,12 @@ import com.zakchat.android.data.repository.LocalGroupRepository
 import com.zakchat.android.data.repository.LocalMomentRepository
 import com.zakchat.android.data.repository.LocalSettingsRepository
 import com.zakchat.android.data.repository.LocalVirtualContactRepository
+import com.zakchat.android.data.repository.LocalVirtualSocialRepository
 import com.zakchat.android.data.repository.MediaRepository
 import com.zakchat.android.data.repository.MomentRepository
 import com.zakchat.android.data.repository.SettingsRepository
 import com.zakchat.android.data.repository.VirtualContactRepository
+import com.zakchat.android.data.repository.VirtualSocialRepository
 import com.zakchat.android.data.sync.SyncManager
 import com.zakchat.android.domain.VirtualContactEngine
 import kotlinx.coroutines.CoroutineScope
@@ -97,6 +99,26 @@ class ChatDraftStore {
     }
 }
 
+/** 分享面板「收藏」：把消息 / 朋友圈 / 文件收藏到本机列表（键形如 message:<id>、moment:<id>）。 */
+class FavoritesStore(private val store: LocalStore) {
+    private val _ids = MutableStateFlow(load())
+    val ids: StateFlow<Set<String>> = _ids.asStateFlow()
+
+    private fun load(): Set<String> =
+        store.kvGet("favorites")?.split('\n')?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet().orEmpty()
+
+    fun clearCache() { _ids.value = emptySet() }
+
+    fun toggle(key: String): Boolean {
+        val current = _ids.value
+        val nowFavorite = key !in current
+        val next = if (nowFavorite) current + key else current - key
+        store.kvPut("favorites", next.joinToString("\n"))
+        _ids.value = next
+        return nowFavorite
+    }
+}
+
 /** 朋友圈发布页图片草稿（支持排序与移除）。 */
 class MomentDraftStore {
     private val _images = MutableStateFlow<List<Attachment>>(emptyList())
@@ -156,6 +178,13 @@ class AppGraph(val application: Application) {
     val groups: GroupRepository = groupImpl
     val moments: MomentRepository = momentImpl
     val virtualContacts: VirtualContactRepository = virtualImpl
+    private val socialImpl = LocalVirtualSocialRepository(
+        store = store,
+        api = api,
+        contactsProvider = { contactImpl.contacts.value },
+        virtualsProvider = { virtualImpl.virtualContacts.value },
+    )
+    val virtualSocial: VirtualSocialRepository = socialImpl
     val media: MediaRepository = LocalMediaRepository(application)
 
     val wsRealtime = WsRealtimeTransport(
@@ -183,6 +212,7 @@ class AppGraph(val application: Application) {
     val engine = VirtualContactEngine(this)
     val chatDrafts = ChatDraftStore()
     val momentDrafts = MomentDraftStore()
+    val favorites = FavoritesStore(store)
     val editor = EditorSession(this)
 
     private var booted = false
@@ -224,6 +254,8 @@ class AppGraph(val application: Application) {
     private suspend fun handleLoggedOut() {
         sync.stop()
         store.clearAll()
+        socialImpl.clearCache()
+        favorites.clearCache()
         runCatching { media.clearMedia() }
         chatImpl.reload()
         contactImpl.reload()

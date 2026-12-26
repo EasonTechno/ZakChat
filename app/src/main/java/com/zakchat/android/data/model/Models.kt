@@ -14,6 +14,7 @@ data class UserProfile(
     val isElite: Boolean = false,
     val unreadTotal: Int = 0,
     val email: String = "",
+    /** 昵称与头像均设置完成；为 true 才允许进入主界面。 */
     val profileCompleted: Boolean = false,
 )
 
@@ -73,6 +74,8 @@ data class Conversation(
     val groupId: String? = null,
     val title: String = "",
     val avatarPath: String? = null,
+    /** 非空表示这是「以该虚拟联系人视角」的代发会话（消息以虚拟联系人身份落库）。 */
+    val impersonatorId: String? = null,
     val pinned: Boolean = false,
     val muted: Boolean = false,
     val unreadCount: Int = 0,
@@ -166,6 +169,9 @@ data class Group(
     val announcement: String = "",
     val memberIds: List<String> = emptyList(),
     val ownerId: String = ME_ID,
+    /** 被群主设为管理员的成员 id（owner 权限最高，不在此列）。 */
+    val adminIds: List<String> = emptyList(),
+    val dissolved: Boolean = false,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
     val conversationId: String = "",
@@ -466,8 +472,8 @@ data class AuthSession(
 /** POST /api/v1/auth/email-code 响应：{sent, expires_in, resend_after}。 */
 data class EmailCodeResult(
     val sent: Boolean = true,
-    val expiresIn: Long = 600,
-    val resendAfter: Long = 60,
+    val expiresIn: Int = 600,
+    val resendAfter: Int = 60,
 )
 
 data class MessagePage(
@@ -513,4 +519,26 @@ data class MomentLikeResult(
     val momentId: String,
     val likedByMe: Boolean,
     val likeCount: Int,
+)
+
+/** 虚拟联系人视角下的好友（用于代发模式的聊天列表 / 好友管理）。 */
+data class VirtualFriend(
+    val id: String,
+    val name: String,
+    val avatarPath: String? = null,
+    val subtitle: String = "",
+    val isVirtual: Boolean = false,
+)
+
+enum class VirtualRequestDirection { Incoming, Outgoing }
+
+/** 以虚拟联系人身份收到 / 发出的好友申请（服务端按虚拟联系人身份执行；本地离线时作为缓存）。 */
+data class VirtualFriendRequest(
+    val id: String,
+    val virtualId: String,
+    val name: String,
+    val note: String = "",
+    val direction: VirtualRequestDirection = VirtualRequestDirection.Incoming,
+    val status: FriendRequestStatus = FriendRequestStatus.Pending,
+    val createdAt: Long = 0L,
 )

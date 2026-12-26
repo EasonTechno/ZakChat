@@ -398,7 +398,7 @@ fun AboutScreen() {
                     color = MochiTheme.colorScheme.onSurface,
                 )
                 Text(
-                    text = "版本 0.2.0 (P3) / Android",
+                    text = "版本 ${com.zakchat.android.BuildConfig.VERSION_NAME} / Android",
                     style = MochiTheme.textStyles.footnote,
                     color = MochiTheme.colorScheme.onSurfaceVariant,
                 )
@@ -418,7 +418,7 @@ fun AboutScreen() {
         }
         item(key = "about-rows") {
             MochiListSection(header = "应用") {
-                MochiListRow(title = "版本", value = "0.2.0 (P3)", leading = { MochiLucideIcon("info") })
+                MochiListRow(title = "版本", value = "${com.zakchat.android.BuildConfig.VERSION_NAME}", leading = { MochiLucideIcon("info") })
                 MochiListRow(title = "UI 组件库", value = "mochi-compose 0.7.1", leading = { MochiLucideIcon("palette") })
                 MochiListRow(title = "图标", value = "mochi-icons / Lucide", leading = { MochiLucideIcon("sparkles") })
                 MochiListRow(title = "本地缓存", value = "SQLite + 媒体目录", leading = { MochiLucideIcon("database") })

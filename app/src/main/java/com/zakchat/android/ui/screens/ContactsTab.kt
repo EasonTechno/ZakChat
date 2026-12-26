@@ -9,16 +9,15 @@ import com.zakchat.android.data.model.Contact
 import com.zakchat.android.data.model.ConversationKind
 import com.zakchat.android.data.model.Group
 import com.zakchat.android.data.model.VirtualContact
+import com.zakchat.android.ui.glue.GroupAvatarFor
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
 import com.zakchat.android.ui.glue.LocalToast
+import com.zakchat.android.ui.glue.launchRequest
 import com.zakchat.android.ui.glue.MochiAvatarFor
 import com.zakchat.android.ui.glue.Routes
-import com.zakchat.android.ui.glue.initialsOf
 import kotlinx.collections.immutable.persistentListOf
-import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.launch
-import ui.feice.mochi.basic.MochiAvatarGroup
 import ui.feice.mochi.basic.MochiBadge
 import ui.feice.mochi.basic.MochiButton
 import ui.feice.mochi.basic.MochiEditMenuItem
@@ -104,21 +103,18 @@ fun LazyListScope.contactsListItems(
         rows(filteredGroups, key = { it.id }) { group ->
             val graph = LocalGraph.current
             val nav = LocalNav.current
+            val toast = LocalToast.current
             val scope = rememberCoroutineScope()
-            val initials = group.memberIds.mapNotNull { id -> peopleById[id]?.name }.map { initialsOf(it) }.toImmutableList()
+            val memberNames = (group.memberIds + group.ownerId).distinct().mapNotNull { id -> peopleById[id]?.name ?: if (id == "me") "我" else null }.ifEmpty { listOf(group.name) }
             MochiListRow(
                 title = group.name,
-                subtitle = "${group.memberIds.size + 1} 人",
+                subtitle = "${(group.memberIds + group.ownerId).distinct().size} 人",
                 leading = {
-                    if (initials.size > 1) {
-                        MochiAvatarGroup(initials = initials, max = 4, size = 30.dp)
-                    } else {
-                        MochiAvatarFor(group.name, null, 42.dp)
-                    }
+                    GroupAvatarFor(memberNames = memberNames, size = 42.dp)
                 },
                 chevron = true,
                 onClick = {
-                    scope.launch {
+                    scope.launchRequest(toast) {
                         val conversation = graph.chat.ensureConversation(
                             kind = ConversationKind.Group,
                             groupId = group.id,

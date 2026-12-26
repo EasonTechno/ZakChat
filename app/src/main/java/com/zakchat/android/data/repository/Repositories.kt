@@ -27,6 +27,8 @@ import com.zakchat.android.data.model.UserProfile
 import com.zakchat.android.data.model.VcRun
 import com.zakchat.android.data.model.VcRunEvent
 import com.zakchat.android.data.model.VirtualContact
+import com.zakchat.android.data.model.VirtualFriend
+import com.zakchat.android.data.model.VirtualFriendRequest
 import com.zakchat.android.data.model.VirtualLogEntry
 import com.zakchat.android.data.model.VirtualLogKind
 import com.zakchat.android.data.model.VirtualMemory
@@ -34,11 +36,12 @@ import com.zakchat.android.data.model.VirtualPolicies
 import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 
-/** 认证状态：启动恢复中 / 未登录（显示登录注册页）/ 已登录。 */
+/** 认证状态：启动恢复中 / 未登录 → 需要补全资料（强制）→ 资料完整可进入主界面。 */
 sealed interface AuthState {
     data object Restoring : AuthState
     data object LoggedOut : AuthState
-    data class LoggedIn(val userId: String) : AuthState
+    data class NeedsProfile(val profile: UserProfile) : AuthState
+    data class Ready(val profile: UserProfile) : AuthState
 }
 
 /** 同步状态（界面显示在线/离线与最近同步时间）。 */
@@ -57,15 +60,22 @@ interface AuthRepository {
 
     suspend fun restore(): Result<Unit>
     suspend fun login(identifier: String, password: String): Result<Unit>
-    suspend fun register(email: String, displayName: String, password: String, code: String = ""): Result<Unit>
+    suspend fun register(email: String, password: String, code: String = ""): Result<Unit>
     suspend fun requestEmailCode(email: String, purpose: String): Result<EmailCodeResult>
+    suspend fun sendEmailCode(email: String, purpose: String): Result<EmailCodeResult>
     suspend fun forgotPassword(email: String): Result<Unit>
+    /** 找回密码：优先 /auth/email-code(reset_password)，旧服务端回落 /auth/password/forgot。 */
+    suspend fun requestPasswordResetCode(email: String): Result<EmailCodeResult>
     suspend fun resetPassword(email: String, code: String, newPassword: String): Result<Unit>
     suspend fun logout()
     suspend fun updateProfile(transform: (UserProfile) -> UserProfile): UserProfile
+    /** 首次注册 / 老账号补全的强制资料保存；昵称与头像必填，成功后 profileCompleted=true。 */
+    suspend fun completeProfile(nickname: String, avatarPath: String, bio: String = ""): Result<UserProfile>
     suspend fun refreshProfile(): Result<Unit>
     suspend fun refreshImToken(): Result<ImCredentials>
     suspend fun applyRemoteProfile(profile: UserProfile)
+    /** 本地邮箱语法校验（域名白名单以服务端 email_domain_not_allowed 为准）。 */
+    fun validateEmail(email: String): String?
     fun reload()
 }
 
@@ -80,6 +90,7 @@ interface ChatRepository {
         groupId: String? = null,
         title: String,
         avatarPath: String? = null,
+        impersonatorId: String? = null,
     ): Conversation
 
     suspend fun sendMessage(
@@ -123,6 +134,8 @@ interface ContactRepository {
     suspend fun sendFriendRequest(name: String, note: String = ""): Pair<FriendRequest, Contact?>
     suspend fun acceptRequest(requestId: String)
     suspend fun rejectRequest(requestId: String)
+    /** 直接加入联系人（用于代替虚拟联系人通过好友申请）。 */
+    suspend fun ensureContact(name: String, note: String = ""): Contact
     suspend fun removeContact(contactId: String)
     suspend fun updateContact(
         contactId: String,
@@ -144,8 +157,23 @@ interface GroupRepository {
     suspend fun updateGroup(groupId: String, name: String? = null, announcement: String? = null): Group?
     suspend fun addMembers(groupId: String, memberIds: List<String>)
     suspend fun removeMember(groupId: String, memberId: String)
+    suspend fun setAdmin(groupId: String, memberId: String, isAdmin: Boolean): Group?
+    suspend fun transferOwner(groupId: String, newOwnerId: String): Group?
+    suspend fun leaveGroup(groupId: String)
+    suspend fun dissolveGroup(groupId: String): Group?
     suspend fun refresh(): Result<Unit>
     fun reload()
+}
+
+/** 虚拟联系人视角（代发 / 好友管理）：好友列表、好友申请与按虚拟联系人身份执行的好友接口。 */
+interface VirtualSocialRepository {
+    val requests: StateFlow<List<VirtualFriendRequest>>
+    fun friendsOf(virtualId: String): List<VirtualFriend>
+    suspend fun refreshFriends(virtualId: String): Result<List<VirtualFriend>>
+    fun requestsFor(virtualId: String): List<VirtualFriendRequest>
+    suspend fun refreshRequests(virtualId: String): Result<Unit>
+    suspend fun sendRequest(virtualId: String, name: String, note: String = ""): Result<VirtualFriendRequest>
+    suspend fun respondRequest(requestId: String, accept: Boolean): Result<Unit>
 }
 
 /** 朋友圈。 */

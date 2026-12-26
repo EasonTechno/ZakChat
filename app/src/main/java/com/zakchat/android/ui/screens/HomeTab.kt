@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
@@ -23,9 +24,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.data.model.Conversation
 import com.zakchat.android.data.model.ConversationKind
@@ -46,13 +50,16 @@ import ui.feice.mochi.basic.MochiEmptyState
 import ui.feice.mochi.basic.MochiStat
 import ui.feice.mochi.basic.MochiStatRow
 import ui.feice.mochi.basic.MochiSwitch
+import ui.feice.mochi.anim.MochiSprings
 import ui.feice.mochi.basic.Text
 import ui.feice.mochi.chart.MochiBarChart
 import ui.feice.mochi.chart.MochiChartPoint
 import ui.feice.mochi.effect.content.MochiBlurCrossfade
+import ui.feice.mochi.effect.content.MochiBlurTransition
 import ui.feice.mochi.icons.MochiLucideIcon
 import ui.feice.mochi.list.MochiListCard
 import ui.feice.mochi.list.MochiListDefaults
+import ui.feice.mochi.list.MochiListIconTile
 import ui.feice.mochi.list.MochiListStatusChip
 import ui.feice.mochi.navigation.MochiGuideHost
 import ui.feice.mochi.navigation.MochiGuideStep
@@ -84,14 +91,14 @@ private fun startOfTodayMillis(): Long {
 }
 
 @Composable
-private fun homeCardColors(type: HomeCardType): Pair<Color, Color> {
+private fun homeCardAccent(type: HomeCardType): Color {
     val cs = MochiTheme.colorScheme
     return when (type) {
-        HomeCardType.Schedule -> cs.primaryContainer to cs.onPrimaryContainer
-        HomeCardType.Reply -> cs.tertiaryContainer to cs.onTertiaryContainer
-        HomeCardType.Summary -> cs.secondaryContainer to cs.onSecondaryContainer
-        HomeCardType.Advice -> cs.surfaceContainerHigh to cs.onSurface
-        HomeCardType.Control -> cs.surfaceContainerHighest to cs.onSurface
+        HomeCardType.Schedule -> cs.primary
+        HomeCardType.Reply -> cs.tertiary
+        HomeCardType.Summary -> cs.secondary
+        HomeCardType.Advice -> cs.primary
+        HomeCardType.Control -> cs.onSurfaceVariant
     }
 }
 
@@ -119,12 +126,14 @@ fun HomeTab(
     val toast = LocalToast.current
     val scope = rememberCoroutineScope()
 
-    val conversations by graph.chat.conversations.collectAsState()
+    val allConversations by graph.chat.conversations.collectAsState()
+    val conversations = remember(allConversations) { allConversations.filter { it.impersonatorId == null } }
     val messages by graph.chat.messages.collectAsState()
     val contacts by graph.contacts.contacts.collectAsState()
     val requests by graph.contacts.requests.collectAsState()
     val virtuals by graph.virtualContacts.virtualContacts.collectAsState()
-    val groups by graph.groups.groups.collectAsState()
+    val allGroups by graph.groups.groups.collectAsState()
+    val groups = remember(allGroups) { allGroups.filter { it.ownerId == com.zakchat.android.data.model.ME_ID || com.zakchat.android.data.model.ME_ID in it.memberIds } }
     val moments by graph.moments.moments.collectAsState()
     val settings by graph.settings.settings.collectAsState()
 
@@ -241,23 +250,59 @@ fun HomeTab(
     )
     val empties = listOf(scheduleEmpty, replyEmpty, summaryEmpty, adviceItems.isEmpty(), controlEmpty)
 
+    val configuration = LocalConfiguration.current
+    // 前景卡片随屏高自适应：把剩余纵向空间交给主卡，避免底部大片留白（不新增任何内容）
+    val cardMinHeight = remember(configuration.screenHeightDp) {
+        // 整页一屏显示：预留状态栏/大标题/顶部提示/两排胶囊/底部标签栏后，前景卡最多 330dp，避免滚动且不被 dock 遮挡
+        (configuration.screenHeightDp - 594).coerceIn(280, 330).dp
+    }
     var focusIndex by rememberSaveable { mutableIntStateOf(0) }
+    var slideDirection by remember { mutableIntStateOf(1) }
     val types = HomeCardType.entries
     val focusType = types[focusIndex]
+    val pillIndices = types.indices.filter { it != focusIndex }
 
-    // 首次使用分步引导（MochiGuideHost）：先介绍前景卡，再介绍胶囊切换。
+    // 卡片 / 胶囊切换：mochi 官方模糊过渡 + 弹簧（MochiBlurCrossfade + MochiSprings），带轻微上/下方向滑动
+    val cardTransition = remember {
+        MochiBlurTransition(
+            blur = 8.dp,
+            scale = 0.92f,
+            slide = 0.16f,
+            enter = MochiSprings.smooth(440, visibilityThreshold = 0.001f),
+            exit = MochiSprings.smooth(240, visibilityThreshold = 0.001f),
+            overflow = 16.dp,
+        )
+    }
+    val pillTransition = remember {
+        MochiBlurTransition(
+            blur = 6.dp,
+            scale = 0.9f,
+            slide = 0f,
+            enter = MochiSprings.crisp(360, visibilityThreshold = 0.001f),
+            exit = MochiSprings.smooth(200, visibilityThreshold = 0.001f),
+            overflow = 14.dp,
+        )
+    }
+
+    fun selectCard(index: Int) {
+        if (index == focusIndex) return
+        slideDirection = if (index > focusIndex) 1 else -1
+        focusIndex = index
+    }
+
+    // 首次使用分步引导（MochiGuideHost）：先介绍前景卡，再介绍浮动玻璃胶囊。
     var guideStage by rememberSaveable { mutableIntStateOf(0) }
     val guideStep: MochiGuideStep? = when {
         settings.guideSeen -> null
         guideStage == 0 -> MochiGuideStep(
             anchorKey = "home-focus",
             title = "智能建议主页",
-            message = "一张前景卡片加四枚悬浮胶囊，内容全部来自本机真实状态。",
+            message = "一张前景卡片加四枚悬浮玻璃胶囊，内容全部来自本机真实状态。",
         )
         guideStage == 1 -> MochiGuideStep(
             anchorKey = "home-pill",
-            title = "轻点胶囊切换",
-            message = "点任意胶囊把它切到前景，查看日程、消息、总结、建议与控制。",
+            title = "轻点浮动胶囊切换",
+            message = "点任意胶囊把它切到前景，卡片之间使用弹簧模糊过渡。",
         )
         else -> null
     }
@@ -303,109 +348,129 @@ fun HomeTab(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "现在，最重要的是",
-                    style = MochiTheme.textStyles.subhead.emphasized(),
-                    color = MochiTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = "轻点胶囊切换",
-                    style = MochiTheme.textStyles.footnote,
-                    color = MochiTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            // 上排两枚胶囊
-            val pillIndices = types.indices.filter { it != focusIndex }
-            val rotations = listOf(-1.2f, 1.0f, -0.8f, 1.2f)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                pillIndices.take(2).forEachIndexed { slot, index ->
-                    HomePill(
-                        index = index,
-                        summary = summaries[index],
-                        rotation = rotations[slot],
-                        modifier = Modifier.weight(1f).then(
-                            if (slot == 0) Modifier.mochiGuideAnchor("home-pill") else Modifier,
-                        ),
-                        onClick = { focusIndex = index },
-                    )
-                }
-            }
-
-            // 前景大卡
-            Box(
-                modifier = Modifier.fillMaxWidth().then(Modifier.mochiGuideAnchor("home-focus")),
-            ) {
-                MochiBlurCrossfade(focusIndex, modifier = Modifier.fillMaxWidth()) { shownIndex ->
-                    val shownType = types[shownIndex]
-                    HomeFocusCard(
-                        type = shownType,
-                        positionLabel = "${shownIndex + 1} / ${types.size}",
-                        weekPoints = weekData.first,
-                        weekTotal = weekData.second,
-                        todayMessageCount = todayMessages.size,
-                        todayActivityCount = todayActivity.size,
-                        todayMomentCount = todayMoments,
-                        todayContactCount = todayContactsAdded,
-                        todaySent = todaySent,
-                        todayReceived = todayReceived,
-                        unreadCount = totalUnread,
-                        pendingRequests = pendingRequests,
-                        notifyMessages = settings.notifyMessages,
-                        notifySound = settings.notifySound,
-                        groupDnd = settings.groupDnd,
-                        activityRows = todayActivity.take(2).map { (conversation, lastMessage) ->
-                            Triple(
-                                conversationTitle(conversation),
-                                conversationIcon(conversation),
-                                "${formatGroupStamp(lastMessage.createdAt)} · ${lastMessage.text.ifBlank { "新消息" }.take(18)}",
-                            )
-                        },
-                        replyRows = buildList {
-                            if (pendingRequests > 0) add(Triple("好友申请", "user-round-plus", "$pendingRequests 条等待处理"))
-                            unreadConversations.take(2).forEach { conv ->
-                                add(Triple(conversationTitle(conv), "message-circle", conv.lastMessagePreview ?: "有新消息"))
-                            }
-                        },
-                        advice = adviceItems.take(2),
-                        secondaryActions = when (shownType) {
-                            HomeCardType.Schedule -> listOf("去聊天" to onOpenChats, "看动态" to onOpenMoments)
-                            HomeCardType.Reply -> listOf("去处理" to onOpenChats, "全部已读" to { markAllRead() })
-                            HomeCardType.Summary -> listOf("发动态" to { nav.push(Routes.MOMENT_COMPOSE) }, "看消息" to onOpenChats)
-                            HomeCardType.Advice -> listOf("去消息" to onOpenChats, "添加好友" to { nav.push(Routes.CONTACT_REQUESTS) })
-                            HomeCardType.Control -> listOf("通知设置" to { nav.push(Routes.SETTINGS_NOTIFICATIONS) }, "全部已读" to { markAllRead() })
-                        },
-                        onNotifyMessages = { graph.settings.setNotifyMessages(it) },
-                        onNotifySound = { graph.settings.setNotifySound(it) },
-                        onGroupDnd = { graph.settings.setGroupDnd(it) },
-                        onAdviceClick = { index -> adviceItems.getOrNull(index)?.onClick?.invoke() },
-                    )
-                }
-            }
-
-            // 下排两枚胶囊
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                pillIndices.drop(2).forEachIndexed { slot, index ->
-                    HomePill(
-                        index = index,
-                        summary = summaries[index],
-                        rotation = rotations[slot + 2],
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "现在，最重要的是",
+                        style = MochiTheme.textStyles.subhead.emphasized(),
+                        color = MochiTheme.colorScheme.onSurface,
                         modifier = Modifier.weight(1f),
-                        onClick = { focusIndex = index },
+                    )
+                    Text(
+                        text = "轻点浮动胶囊切换",
+                        style = MochiTheme.textStyles.footnote,
+                        color = MochiTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-            }
+
+                // 四枚浮动液态玻璃胶囊围绕主卡：上排两枚、主卡、下排两枚，互不重叠；胶囊用阴影 + 玻璃材质呈现悬浮层次
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    pillIndices.take(2).forEachIndexed { slot, index ->
+                        Box(
+                            modifier = Modifier.weight(1f).then(
+                                if (slot == 0) Modifier.mochiGuideAnchor("home-pill") else Modifier,
+                            ),
+                        ) {
+                            MochiBlurCrossfade(
+                                targetState = index,
+                                modifier = Modifier.fillMaxWidth(),
+                                transition = pillTransition,
+                            ) { shown ->
+                                HomePill(
+                                    index = shown,
+                                    summary = summaries[shown],
+                                    onClick = { selectCard(shown) },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .mochiGuideAnchor("home-focus"),
+                ) {
+                    MochiBlurCrossfade(
+                        targetState = focusIndex,
+                        modifier = Modifier.fillMaxWidth(),
+                        transition = cardTransition,
+                        direction = slideDirection,
+                        contentAlignment = Alignment.TopCenter,
+                    ) { shownIndex ->
+                        val shownType = types[shownIndex]
+                        HomeFocusCard(
+                            type = shownType,
+                            minHeight = cardMinHeight,
+                            positionLabel = "${shownIndex + 1} / ${types.size}",
+                            weekPoints = weekData.first,
+                            weekTotal = weekData.second,
+                            todayMessageCount = todayMessages.size,
+                            todayActivityCount = todayActivity.size,
+                            todayMomentCount = todayMoments,
+                            todayContactCount = todayContactsAdded,
+                            todaySent = todaySent,
+                            todayReceived = todayReceived,
+                            unreadCount = totalUnread,
+                            pendingRequests = pendingRequests,
+                            notifyMessages = settings.notifyMessages,
+                            notifySound = settings.notifySound,
+                            groupDnd = settings.groupDnd,
+                            activityRows = todayActivity.take(2).map { (conversation, lastMessage) ->
+                                Triple(
+                                    conversationTitle(conversation),
+                                    conversationIcon(conversation),
+                                    "${formatGroupStamp(lastMessage.createdAt)} · ${lastMessage.text.ifBlank { "新消息" }.take(18)}",
+                                )
+                            },
+                            replyRows = buildList {
+                                if (pendingRequests > 0) add(Triple("好友申请", "user-round-plus", "$pendingRequests 条等待处理"))
+                                unreadConversations.take(2).forEach { conv ->
+                                    add(Triple(conversationTitle(conv), "message-circle", conv.lastMessagePreview ?: "有新消息"))
+                                }
+                            },
+                            advice = adviceItems.take(2),
+                            secondaryActions = when (shownType) {
+                                HomeCardType.Schedule -> listOf("去聊天" to onOpenChats, "看动态" to onOpenMoments)
+                                HomeCardType.Reply -> listOf("去处理" to onOpenChats, "全部已读" to { markAllRead() })
+                                HomeCardType.Summary -> listOf("发动态" to { nav.push(Routes.MOMENT_COMPOSE) }, "看消息" to onOpenChats)
+                                HomeCardType.Advice -> listOf("去消息" to onOpenChats, "添加好友" to { nav.push(Routes.CONTACT_REQUESTS) })
+                                HomeCardType.Control -> listOf("通知设置" to { nav.push(Routes.SETTINGS_NOTIFICATIONS) }, "全部已读" to { markAllRead() })
+                            },
+                            onNotifyMessages = { graph.settings.setNotifyMessages(it) },
+                            onNotifySound = { graph.settings.setNotifySound(it) },
+                            onGroupDnd = { graph.settings.setGroupDnd(it) },
+                            onAdviceClick = { index -> adviceItems.getOrNull(index)?.onClick?.invoke() },
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    pillIndices.drop(2).forEachIndexed { slot, index ->
+                        Box(modifier = Modifier.weight(1f)) {
+                            MochiBlurCrossfade(
+                                targetState = index,
+                                modifier = Modifier.fillMaxWidth(),
+                                transition = pillTransition,
+                            ) { shown ->
+                                HomePill(
+                                    index = shown,
+                                    summary = summaries[shown],
+                                    onClick = { selectCard(shown) },
+                                )
+                            }
+                        }
+                    }
+                }
+
             }
         }
     }
@@ -415,38 +480,46 @@ fun HomeTab(
 private fun HomePill(
     index: Int,
     summary: String,
-    rotation: Float,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     val type = HomeCardType.entries[index]
-    val (container, content) = homeCardColors(type)
-    Box(modifier = modifier.graphicsLayer { rotationZ = rotation }) {
+    val cs = MochiTheme.colorScheme
+    val accent = homeCardAccent(type)
+    // 中性玻璃底：真机为 MochiGlass 液态玻璃（白/深灰染色的通透材质），模拟器回退为中性实色，避免主题容器色在 Monet 下偏紫
+    val container = cs.surfaceContainerHigh
+    val content = cs.onSurface
+    val shape = remember { MochiRoundedRectangle(24.dp) }
+    // 浮动玻璃胶囊：mochi 官方 ProminentGlass 按钮（MochiGlass 液态玻璃材质 + 折射高光 + 按压反馈），
+    // 叠加阴影与压在主卡边缘上的层次；模拟器 SwiftShader 回退时自动变为实色。
+    Box(modifier = modifier.shadow(elevation = 6.dp, shape = shape, clip = false)) {
         MochiButton(
             onClick = onClick,
-            style = MochiButtonStyle.Tonal,
-            colors = MochiButtonDefaults.colors(MochiButtonStyle.Tonal).copy(
+            style = MochiButtonStyle.ProminentGlass,
+            colors = MochiButtonDefaults.colors(MochiButtonStyle.ProminentGlass).copy(
                 container = container,
                 content = content,
-                glow = Color.White.copy(alpha = 0.22f),
+                glow = Color.White.copy(alpha = 0.28f),
             ),
-            cornerRadius = 26.dp,
-            minHeight = 80.dp,
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-            modifier = Modifier.fillMaxWidth().height(80.dp),
+            cornerRadius = 24.dp,
+            minHeight = 68.dp,
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+            modifier = Modifier.fillMaxWidth().height(68.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Box(
-                    modifier = Modifier.size(30.dp).clip(MochiRoundedRectangle(11.dp)).background(content.copy(alpha = 0.12f)),
-                    contentAlignment = Alignment.Center,
+                MochiListIconTile(
+                    containerColor = accent.copy(alpha = 0.14f),
+                    contentColor = accent,
+                    size = 30.dp,
+                    cornerRadius = 11.dp,
                 ) {
-                    MochiLucideIcon(type.icon, size = 17.dp, tint = content)
+                    MochiLucideIcon(type.icon, size = 16.dp, tint = accent)
                 }
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
                         text = type.title,
                         style = MochiTheme.textStyles.subhead.emphasized(),
@@ -457,7 +530,7 @@ private fun HomePill(
                     Text(
                         text = summary,
                         style = MochiTheme.textStyles.footnote,
-                        color = content.copy(alpha = 0.74f),
+                        color = content.copy(alpha = 0.66f),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -470,6 +543,7 @@ private fun HomePill(
 @Composable
 private fun HomeFocusCard(
     type: HomeCardType,
+    minHeight: Dp,
     positionLabel: String,
     weekPoints: List<Pair<String, Int>>,
     weekTotal: Int,
@@ -493,8 +567,9 @@ private fun HomeFocusCard(
     onGroupDnd: (Boolean) -> Unit,
     onAdviceClick: (Int) -> Unit,
 ) {
-    val (container, content) = homeCardColors(type)
     val cs = MochiTheme.colorScheme
+    val accent = homeCardAccent(type)
+    val content = cs.onSurface
     val empty = when (type) {
         HomeCardType.Schedule -> activityRows.isEmpty() && todayMomentCount == 0
         HomeCardType.Reply -> replyRows.isEmpty() && pendingRequests == 0
@@ -502,33 +577,26 @@ private fun HomeFocusCard(
         HomeCardType.Advice -> advice.isEmpty()
         HomeCardType.Control -> false
     }
+    // 官方默认分组卡片（中性表面色），不再整张铺主题容器色；强调色只用在图标 / 状态小区域
     MochiListCard(
-        colors = MochiListDefaults.colors(
-            container = container,
-            content = content,
-            secondary = content.copy(alpha = 0.72f),
-            divider = content.copy(alpha = 0.12f),
-            highlight = content.copy(alpha = 0.08f),
-            accent = content,
-            destructive = content,
-            chevron = content.copy(alpha = 0.6f),
-        ),
-        modifier = Modifier.fillMaxWidth().height(308.dp),
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
-            modifier = Modifier.fillMaxSize().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(min = minHeight).padding(16.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Box(
-                    modifier = Modifier.size(36.dp).clip(MochiRoundedRectangle(13.dp)).background(content.copy(alpha = 0.14f)),
-                    contentAlignment = Alignment.Center,
+                MochiListIconTile(
+                    containerColor = accent.copy(alpha = 0.14f),
+                    contentColor = accent,
+                    size = 34.dp,
+                    cornerRadius = 12.dp,
                 ) {
-                    MochiLucideIcon(type.icon, size = 20.dp, tint = content)
+                    MochiLucideIcon(type.icon, size = 19.dp, tint = accent)
                 }
                 Column(Modifier.weight(1f)) {
                     Text(
@@ -541,20 +609,20 @@ private fun HomeFocusCard(
                     Text(
                         text = type.subtitle,
                         style = MochiTheme.textStyles.footnote,
-                        color = content.copy(alpha = 0.72f),
+                        color = cs.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
                 MochiListStatusChip(
                     text = positionLabel,
-                    containerColor = content.copy(alpha = 0.12f),
-                    contentColor = content,
+                    containerColor = cs.surfaceContainerHigh,
+                    contentColor = cs.onSurfaceVariant,
                 )
             }
 
             Box(
-                modifier = Modifier.fillMaxWidth().weight(1f),
+                modifier = Modifier.fillMaxWidth(),
                 contentAlignment = Alignment.TopStart,
             ) {
                 when (type) {
@@ -632,7 +700,6 @@ private fun ScheduleBody(
         MochiEmptyState(
             title = "今日暂无日程",
             message = "今天的聊天、群聊与动态会汇总在这里。",
-            icon = { MochiLucideIcon("calendar", size = 36.dp, tint = content) },
         )
         return
     }
@@ -675,7 +742,6 @@ private fun ReplyBody(
         MochiEmptyState(
             title = "没有待处理消息",
             message = "所有会话都已读，新的未读消息与好友申请会出现在这里。",
-            icon = { MochiLucideIcon("inbox", size = 36.dp, tint = content) },
         )
         return
     }
@@ -724,7 +790,6 @@ private fun SummaryBody(
         MochiEmptyState(
             title = "今天还没有记录",
             message = "发送消息、发布动态或新增联系人后，这里会生成今日总结。",
-            icon = { MochiLucideIcon("book-open", size = 36.dp, tint = content) },
         )
         return
     }
@@ -760,7 +825,6 @@ private fun AdviceBody(
         MochiEmptyState(
             title = "暂时没有建议",
             message = "当前状态良好，有新的建议时会出现在这里。",
-            icon = { MochiLucideIcon("lightbulb", size = 36.dp, tint = content) },
         )
         return
     }

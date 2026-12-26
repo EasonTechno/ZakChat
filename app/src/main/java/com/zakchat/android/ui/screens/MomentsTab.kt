@@ -11,10 +11,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -31,21 +33,33 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.AppGraph
+import com.zakchat.android.data.model.Conversation
+import com.zakchat.android.data.model.ConversationKind
+import com.zakchat.android.data.model.ME_ID
+import com.zakchat.android.data.model.MessageKind
 import com.zakchat.android.data.model.Moment
+import com.zakchat.android.ui.glue.GroupAvatarFor
+import com.zakchat.android.ui.glue.LocalBrowser
 import com.zakchat.android.data.remote.ApiException
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
 import com.zakchat.android.ui.glue.LocalToast
+import com.zakchat.android.ui.glue.launchRequest
 import com.zakchat.android.ui.glue.MediaImage
 import com.zakchat.android.ui.glue.MochiAvatarFor
 import com.zakchat.android.ui.glue.Routes
+import com.zakchat.android.ui.glue.formatFullTime
 import com.zakchat.android.ui.glue.formatRelativeTime
+import com.zakchat.android.ui.glue.hostOf
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import ui.feice.mochi.basic.MochiBarIconButton
 import ui.feice.mochi.basic.MochiButton
 import ui.feice.mochi.basic.MochiButtonStyle
@@ -59,13 +73,20 @@ import ui.feice.mochi.basic.MochiIconDropdown
 import ui.feice.mochi.basic.MochiItem
 import ui.feice.mochi.basic.MochiLightbox
 import ui.feice.mochi.basic.MochiRemovableChip
+import ui.feice.mochi.basic.MochiShareAction
+import ui.feice.mochi.basic.MochiShareContact
 import ui.feice.mochi.basic.MochiSharePreview
 import ui.feice.mochi.basic.MochiShareSheet
+import ui.feice.mochi.basic.MochiShareSheetDefaults
 import ui.feice.mochi.basic.MochiShareTarget
+import ui.feice.mochi.basic.MochiSheet
+import ui.feice.mochi.basic.MochiSheetContent
+import ui.feice.mochi.basic.MochiSheetHeader
 import ui.feice.mochi.basic.MochiTextField
 import ui.feice.mochi.basic.Text
 import ui.feice.mochi.basic.mochiEditMenu
 import ui.feice.mochi.basic.mochiLightboxSource
+import ui.feice.mochi.basic.mochiSheetBackdrop
 import ui.feice.mochi.basic.rememberMochiLightboxState
 import ui.feice.mochi.basic.rememberMochiSheetState
 import ui.feice.mochi.effect.content.MochiExpandableText
@@ -75,6 +96,9 @@ import ui.feice.mochi.icons.MochiIconStyle
 import ui.feice.mochi.icons.MochiLucideIcon
 import ui.feice.mochi.list.MochiEditableGrid
 import ui.feice.mochi.list.MochiListCard
+import ui.feice.mochi.list.MochiListIconTile
+import ui.feice.mochi.list.MochiListRow
+import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.navigation.MochiLazyLargeTitleScaffold
 import ui.feice.mochi.theme.MochiTheme
 import ui.feice.mochi.theme.emphasized
@@ -92,8 +116,15 @@ fun MomentsTab() {
     val backdrop = rememberMochiBackdrop()
     val lightbox = rememberMochiLightboxState()
     val shareSheet = rememberMochiSheetState()
+    val shareOptionsSheet = rememberMochiSheetState()
     var sharingMoment by remember { mutableStateOf<Moment?>(null) }
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    val browser = LocalBrowser.current
+    val favoriteIds by graph.favorites.ids.collectAsState()
+    val conversations by graph.chat.conversations.collectAsState()
+    val contacts by graph.contacts.contacts.collectAsState()
+    val virtuals by graph.virtualContacts.virtualContacts.collectAsState()
 
     val coverPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
         if (uri != null) {
@@ -110,16 +141,19 @@ fun MomentsTab() {
     }
 
     val authorName = profile.nickname.ifBlank { "我" }
-    val captionMap = remember(moments) {
+    val captionMap = remember(moments, authorName) {
         moments.flatMap { moment ->
-            moment.images.map { att -> att.path to "${moment.authorName.ifBlank { authorName }} / ${att.name.ifBlank { "图片" }}" }
+            val author = moment.authorName.ifBlank { authorName }
+            moment.images.mapIndexed { index, att ->
+                att.path to "${index + 1} / ${moment.images.size} · $author / ${att.name.ifBlank { "图片" }}"
+            }
         }.toMap()
     }
 
     Box(Modifier.fillMaxSize()) {
         MochiLazyLargeTitleScaffold(
             title = "朋友圈",
-            modifier = Modifier.fillMaxSize().mochiBackdropSource(backdrop),
+            modifier = Modifier.fillMaxSize().mochiBackdropSource(backdrop).mochiSheetBackdrop(shareSheet),
             subtitle = if (moments.isEmpty()) null else "${moments.size} 条动态",
             actions = {
                 MochiBarIconButton(onClick = { nav.push(Routes.MOMENT_COMPOSE) }) {
@@ -142,7 +176,8 @@ fun MomentsTab() {
                             .clip(ui.feice.mochi.shape.MochiRoundedRectangle(24.dp))
                             .background(
                                 if (coverPath == null) {
-                                    Brush.linearGradient(listOf(cs.primaryContainer, cs.tertiaryContainer))
+                                    // 中性表面渐变，避免主题 tertiaryContainer 在 Monet 下调成大片紫色
+                                    Brush.linearGradient(listOf(cs.surfaceContainerHigh, cs.surfaceContainerHighest))
                                 } else {
                                     Brush.linearGradient(listOf(cs.surfaceContainerHigh, cs.surfaceContainerHigh))
                                 },
@@ -162,11 +197,11 @@ fun MomentsTab() {
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                MochiLucideIcon("images", size = 30.dp, tint = cs.onPrimaryContainer.copy(alpha = 0.78f))
+                                MochiLucideIcon("images", size = 30.dp, tint = cs.onSurfaceVariant.copy(alpha = 0.78f))
                                 Text(
                                     text = "还没有封面背景",
                                     style = MochiTheme.textStyles.footnote.emphasized(),
-                                    color = cs.onPrimaryContainer.copy(alpha = 0.78f),
+                                    color = cs.onSurfaceVariant.copy(alpha = 0.78f),
                                 )
                             }
                         }
@@ -273,7 +308,7 @@ fun MomentsTab() {
                         path = path,
                         modifier = Modifier.fillMaxSize(),
                         contentDescription = "动态图片",
-                        contentScale = ContentScale.Fit,
+                        contentScale = ContentScale.Crop,
                         maxSize = 1600,
                     )
                 }
@@ -281,38 +316,378 @@ fun MomentsTab() {
         }
     }
 
+    // ---------------------------------------------------------------- 朋友圈分享面板（MochiShareSheet）
     val sharing = sharingMoment
+    val sharingText = sharing?.text.orEmpty()
+    val sharingUrl = remember(sharing) { findFirstUrl(sharingText) }
+    val sharingImages = sharing?.images.orEmpty()
+    val favoriteKey = sharing?.let { "moment:${it.id}" }
+    val isFavorited = favoriteKey != null && favoriteKey in favoriteIds
+
+    fun copyMomentText() {
+        clipboard.setText(AnnotatedString(sharingText))
+        toast.show("已复制动态文字")
+    }
+
+    fun toggleMomentFavorite() {
+        val key = favoriteKey ?: return
+        val added = graph.favorites.toggle(key)
+        toast.show(if (added) "已收藏" else "已取消收藏")
+    }
+
+    fun saveMomentImages() {
+        val imageList = sharingImages
+        if (imageList.isEmpty()) {
+            toast.show("这条动态没有图片")
+            return
+        }
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                imageList.all { att -> saveImageToGallery(context, att.path, att.name.ifBlank { "zakchat_${System.currentTimeMillis()}.jpg" }) }
+            }
+            toast.show(if (saved) "已保存 ${imageList.size} 张图片到相册" else "保存失败")
+        }
+    }
+
+    val momentCatalog: List<ShareActionMeta> = buildList {
+        add(ShareActionMeta("copy", "复制文字", "复制这条动态的文字", group = 0, icon = "copy", defaultPinned = true))
+        if (sharingImages.isNotEmpty()) {
+            add(ShareActionMeta("save", "保存图片", "保存 ${sharingImages.size} 张图片到相册", group = 0, icon = "download", defaultPinned = true))
+        }
+        add(
+            ShareActionMeta(
+                "bookmark",
+                if (isFavorited) "取消收藏" else "收藏",
+                if (isFavorited) "从本机收藏移除" else "收藏到本机列表",
+                group = 0,
+                icon = "bookmark",
+                defaultPinned = true,
+            ),
+        )
+        if (sharingUrl != null) {
+            add(ShareActionMeta("copy-link", "复制链接", sharingUrl.take(56), group = 1, icon = "link"))
+            add(ShareActionMeta("open-browser", "在浏览器中打开", hostOf(sharingUrl), group = 1, icon = "globe"))
+        }
+        val author = sharing?.authorName.orEmpty().ifBlank { authorName }
+        add(ShareActionMeta("author", "查看作者", author, group = 1, icon = "user-round", defaultPinned = false))
+        if (sharing != null && sharing.authorId == profile.id) {
+            add(ShareActionMeta("delete", "删除动态", "删除后不可恢复", group = 2, destructive = true, icon = "trash-2"))
+        }
+    }
+    var momentOrder by remember(sharing?.id) {
+        mutableStateOf(loadShareOrder(graph.store, "moment", momentCatalog))
+    }
+    val momentActions = momentOrder.mapNotNull { item ->
+        val meta = momentCatalog.firstOrNull { it.id == item.id } ?: return@mapNotNull null
+        MochiShareAction(
+            id = meta.id,
+            label = meta.label,
+            subtitle = meta.subtitle,
+            destructive = meta.destructive,
+            pinned = item.pinned,
+            group = meta.group,
+            icon = { tint -> MochiLucideIcon(meta.icon, tint = tint) },
+            onClick = {
+                when (meta.id) {
+                    "copy" -> copyMomentText()
+                    "save" -> saveMomentImages()
+                    "bookmark" -> toggleMomentFavorite()
+                    "copy-link" -> {
+                        val url = sharingUrl
+                        if (url != null) {
+                            clipboard.setText(AnnotatedString(url))
+                            toast.show("已复制链接")
+                        }
+                    }
+                    "open-browser" -> sharingUrl?.let { browser.open(it) }
+                    "author" -> {
+                        val moment = sharing
+                        if (moment != null && moment.authorId == profile.id) {
+                            nav.push(Routes.PROFILE_EDIT)
+                        } else {
+                            toast.show("作者：${moment?.authorName.orEmpty().ifBlank { authorName }}")
+                        }
+                    }
+                    "delete" -> sharing?.let { moment ->
+                        scope.launchRequest(toast) {
+                            graph.moments.deleteMoment(moment.id)
+                            toast.show("已删除动态")
+                        }
+                    }
+                }
+            },
+        )
+    }.toImmutableList()
+
+    fun groupNamesFor(groupId: String?): List<String> {
+        val g = graph.findGroup(groupId) ?: return emptyList()
+        return (g.memberIds + g.ownerId).distinct().mapNotNull { id ->
+            when {
+                id == ME_ID -> profile.nickname.ifBlank { "我" }
+                else -> virtuals.firstOrNull { it.id == id }?.name ?: contacts.firstOrNull { it.id == id }?.name
+            }
+        }.ifEmpty { listOf(g.name) }
+    }
+
+    suspend fun forwardMomentTo(target: Conversation, targetTitle: String) {
+        val moment = sharing ?: return
+        val hasImages = moment.images.isNotEmpty()
+        graph.chat.sendMessage(
+            conversationId = target.id,
+            senderId = profile.id.ifBlank { ME_ID },
+            senderName = profile.nickname.ifBlank { "我" },
+            outgoing = true,
+            kind = if (hasImages) MessageKind.Image else MessageKind.Text,
+            text = moment.text,
+            attachments = moment.images,
+        )
+        toast.show("已转发动态到「$targetTitle」")
+    }
+
+    val momentContacts = buildList {
+        conversations.filter { it.impersonatorId == null }.forEach { target ->
+            val targetTitle = when (target.kind) {
+                ConversationKind.Group -> graph.findGroup(target.groupId)?.name ?: target.title
+                ConversationKind.Virtual -> graph.findVirtual(target.peerId)?.name ?: target.title
+                ConversationKind.Direct -> graph.findContact(target.peerId)?.name ?: target.title
+            }.ifBlank { "未命名会话" }
+            val targetAvatar = when (target.kind) {
+                ConversationKind.Group -> null
+                ConversationKind.Virtual -> graph.findVirtual(target.peerId)?.avatarPath ?: target.avatarPath
+                ConversationKind.Direct -> graph.findContact(target.peerId)?.avatarPath ?: target.avatarPath
+            }
+            add(
+                MochiShareContact(
+                    id = "conv:${target.id}",
+                    name = targetTitle,
+                    channelLabel = if (target.kind == ConversationKind.Group) "群聊" else "最近聊天",
+                    avatar = {
+                        if (target.kind == ConversationKind.Group) {
+                            GroupAvatarFor(groupNamesFor(target.groupId), size = MochiShareSheetDefaults.ContactAvatarSize)
+                        } else {
+                            MochiAvatarFor(targetTitle, targetAvatar, MochiShareSheetDefaults.ContactAvatarSize)
+                        }
+                    },
+                    onClick = {
+                        shareSheet.hide()
+                        if (sharing != null) scope.launchRequest(toast) { forwardMomentTo(target, targetTitle) }
+                    },
+                ),
+            )
+        }
+        if (size < 12) {
+            val existingPeers = conversations.mapNotNull { it.peerId }.toSet()
+            val extra = buildList {
+                contacts.forEach { add(Triple(it.id, it.name, it.avatarPath)) }
+                virtuals.forEach { add(Triple(it.id, it.name, it.avatarPath)) }
+            }.filter { it.first !in existingPeers }
+            for (peer in extra) {
+                if (size >= 12) break
+                val (peerId, peerName, peerAvatar) = peer
+                val peerKind = if (virtuals.any { it.id == peerId }) ConversationKind.Virtual else ConversationKind.Direct
+                add(
+                    MochiShareContact(
+                        id = "friend:$peerId",
+                        name = peerName,
+                        channelLabel = "好友",
+                        avatar = { MochiAvatarFor(peerName, peerAvatar, MochiShareSheetDefaults.ContactAvatarSize) },
+                        onClick = {
+                            shareSheet.hide()
+                            scope.launchRequest(toast) {
+                                val target = graph.chat.ensureConversation(
+                                    kind = peerKind,
+                                    peerId = peerId,
+                                    title = peerName,
+                                    avatarPath = peerAvatar,
+                                )
+                                forwardMomentTo(target, peerName)
+                            }
+                        },
+                    ),
+                )
+            }
+        }
+    }.toImmutableList()
+
+    val momentTargets = buildList {
+        add(
+            MochiShareTarget(
+                id = "system",
+                label = "系统分享",
+                icon = { MochiLucideIcon("share-2", size = 24.dp, tint = MochiTheme.colorScheme.primary) },
+                onClick = {
+                    shareSheet.hide()
+                    val first = sharingImages.firstOrNull()?.path
+                    val text = sharingText.ifBlank { if (sharingImages.isNotEmpty()) "分享图片动态" else "分享动态" }
+                    systemShareTextOrImage(context, "分享动态", text, first)
+                },
+            ),
+        )
+        add(
+            MochiShareTarget(
+                id = "copy-text",
+                label = "复制文字",
+                icon = { MochiLucideIcon("copy", size = 24.dp, tint = MochiTheme.colorScheme.secondary) },
+                onClick = {
+                    shareSheet.hide()
+                    copyMomentText()
+                },
+            ),
+        )
+        if (sharingImages.isNotEmpty()) {
+            add(
+                MochiShareTarget(
+                    id = "save",
+                    label = "保存图片",
+                    icon = { MochiLucideIcon("download", size = 24.dp, tint = MochiTheme.colorScheme.tertiary) },
+                    onClick = {
+                        shareSheet.hide()
+                        saveMomentImages()
+                    },
+                ),
+            )
+        }
+        if (sharingUrl != null) {
+            add(
+                MochiShareTarget(
+                    id = "copy-link",
+                    label = "复制链接",
+                    icon = { MochiLucideIcon("link", size = 24.dp, tint = MochiTheme.colorScheme.primary) },
+                    onClick = {
+                        shareSheet.hide()
+                        clipboard.setText(AnnotatedString(sharingUrl))
+                        toast.show("已复制链接")
+                    },
+                ),
+            )
+            add(
+                MochiShareTarget(
+                    id = "browser",
+                    label = "浏览器",
+                    icon = { MochiLucideIcon("globe", size = 24.dp, tint = MochiTheme.colorScheme.tertiary) },
+                    onClick = {
+                        shareSheet.hide()
+                        browser.open(sharingUrl)
+                    },
+                ),
+            )
+        }
+        add(
+            MochiShareTarget(
+                id = "favorite",
+                label = if (isFavorited) "已收藏" else "收藏",
+                icon = { MochiLucideIcon("bookmark", size = 24.dp, tint = MochiTheme.colorScheme.secondary) },
+                onClick = {
+                    shareSheet.hide()
+                    toggleMomentFavorite()
+                },
+            ),
+        )
+    }.toImmutableList()
+
     MochiShareSheet(
         state = shareSheet,
         preview = MochiSharePreview(
-            title = sharing?.text?.take(28)?.ifBlank { "图片动态" } ?: "分享动态",
-            subtitle = sharing?.let { "${it.authorName.ifBlank { authorName }} / ${formatRelativeTime(it.createdAt)}" } ?: "分享到其他应用或复制内容",
-            optionsLabel = "复制文字",
+            title = sharing?.let { moment ->
+                moment.text.replace('\n', ' ').take(28).ifBlank {
+                    if (moment.images.isNotEmpty()) "图片动态（${moment.images.size} 张）" else "我的动态"
+                }
+            } ?: "分享动态",
+            subtitle = sharing?.let { moment ->
+                val who = moment.authorName.ifBlank { authorName }
+                "$who · ${formatRelativeTime(moment.createdAt)} · ${moment.likeCount} 赞 / ${moment.comments.size} 评论"
+            } ?: "选择好友或操作",
+            optionsLabel = "动态详情",
             onOptionsClick = {
-                val moment = sharing
-                if (moment != null) {
-                    clipboard.setText(AnnotatedString(moment.text))
-                    toast.show("已复制")
+                shareSheet.hide()
+                shareOptionsSheet.show()
+            },
+            thumbnail = sharing?.let { moment ->
+                {
+                    val firstImage = moment.images.firstOrNull()
+                    if (firstImage != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(MochiShareSheetDefaults.PreviewThumbnailSize)
+                                .clip(ui.feice.mochi.shape.MochiRoundedRectangle(MochiShareSheetDefaults.PreviewThumbnailCorner)),
+                        ) {
+                            MediaImage(
+                                path = firstImage.path,
+                                modifier = Modifier.fillMaxSize(),
+                                contentDescription = "动态缩略图",
+                                contentScale = ContentScale.Crop,
+                                maxSize = 256,
+                            )
+                        }
+                    } else {
+                        MochiListIconTile(
+                            containerColor = MochiTheme.colorScheme.primaryContainer,
+                            contentColor = MochiTheme.colorScheme.onPrimaryContainer,
+                            size = MochiShareSheetDefaults.PreviewThumbnailSize,
+                            cornerRadius = MochiShareSheetDefaults.PreviewThumbnailCorner,
+                        ) {
+                            MochiLucideIcon("images", size = 22.dp, tint = MochiTheme.colorScheme.onPrimaryContainer)
+                        }
+                    }
                 }
             },
         ),
-        targets = persistentListOf(
-            MochiShareTarget(
-                id = "copy",
-                label = "复制文字",
-                icon = { MochiLucideIcon("copy") },
-                onClick = {
-                    val moment = sharing
-                    if (moment != null) {
-                        clipboard.setText(AnnotatedString(moment.text))
-                        toast.show("已复制")
-                    }
-                    shareSheet.hide()
-                },
-            ),
-        ),
-        actions = persistentListOf(),
+        contacts = momentContacts,
+        targets = momentTargets,
+        actions = momentActions.toImmutableList(),
+        onActionsOrderChange = { updated ->
+            val items = updated.map { ShareOrderItem(it.id, it.pinned) }
+            momentOrder = items
+            saveShareOrder(graph.store, "moment", items)
+        },
     )
+
+    MochiSheet(state = shareOptionsSheet) {
+        MochiSheetHeader(
+            title = "动态详情",
+            navigationIcon = {
+                MochiBarIconButton(onClick = { shareOptionsSheet.hide() }) {
+                    MochiLucideIcon("x", contentDescription = "关闭")
+                }
+            },
+        )
+        MochiSheetContent {
+            val moment = sharing
+            MochiListSection(header = "分享内容") {
+                MochiListRow(
+                    title = "作者",
+                    value = moment?.authorName.orEmpty().ifBlank { authorName },
+                    leading = { MochiLucideIcon("user-round") },
+                )
+                MochiListRow(
+                    title = "发布时间",
+                    value = if (moment != null) formatFullTime(moment.createdAt) else "-",
+                    leading = { MochiLucideIcon("clock") },
+                )
+                MochiListRow(
+                    title = "互动",
+                    value = if (moment != null) "${moment.likeCount} 赞 · ${moment.comments.size} 条评论" else "-",
+                    leading = { MochiLucideIcon("heart") },
+                )
+                MochiListRow(
+                    title = "收藏状态",
+                    value = if (isFavorited) "已收藏" else "未收藏",
+                    leading = { MochiLucideIcon("bookmark") },
+                )
+            }
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                MochiButton(
+                    onClick = {
+                        shareOptionsSheet.hide()
+                        toggleMomentFavorite()
+                    },
+                    style = MochiButtonStyle.Tonal,
+                ) {
+                    Text(if (isFavorited) "取消收藏" else "收藏这条动态")
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -445,10 +820,11 @@ private fun MomentCard(
                             }
                         },
                     ) {
+                        val rawRatio = if (att.width > 0 && att.height > 0) att.width.toFloat() / att.height.toFloat() else 4f / 3f
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(190.dp)
+                                .aspectRatio(rawRatio.coerceIn(0.8f, 1.7f))
                                 .mochiLightboxSource(lightbox, key = att.path, cornerRadius = 20.dp)
                                 .clip(ui.feice.mochi.shape.MochiRoundedRectangle(20.dp))
                                 .clickable { lightbox.open(att.path) },
@@ -457,20 +833,24 @@ private fun MomentCard(
                                 path = att.path,
                                 modifier = Modifier.fillMaxSize(),
                                 contentDescription = "动态图片",
-                                maxSize = 768,
+                                contentScale = ContentScale.Crop,
+                                maxSize = 1024,
                             )
                         }
                     }
                 } else {
+                    // 对齐官方 EditableGridPage：默认 104dp 行高、12dp 间距、26dp 连续圆角与分组底色；
+                    // 2–4 张按 2×2 排布，5–9 张按 3×3 九宫格排布，点按由格子 morph 进 MochiLightbox。
+                    val twoColumns = moment.images.size in 2..4
                     MochiEditableGrid(
                         items = moment.images.toImmutableList(),
                         key = { it.id },
                         onMove = { _, _ -> },
                         editing = false,
                         onItemClick = { att -> lightbox.open(att.path) },
-                        minColumnWidth = 88.dp,
-                        rowHeight = 96.dp,
-                        spacing = 6.dp,
+                        minColumnWidth = if (twoColumns) 130.dp else 88.dp,
+                        rowHeight = 104.dp,
+                        spacing = 12.dp,
                     ) { att, _ ->
                         MochiContextMenu(
                             items = persistentListOf(
@@ -511,7 +891,8 @@ private fun MomentCard(
                                     path = att.path,
                                     modifier = Modifier.fillMaxSize(),
                                     contentDescription = "动态图片",
-                                    maxSize = 512,
+                                    contentScale = ContentScale.Crop,
+                                    maxSize = 768,
                                 )
                             }
                         }

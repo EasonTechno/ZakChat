@@ -126,7 +126,7 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
             MeInfoCard(
                 id = "version",
                 title = "ZakChat",
-                subtitle = "Android P3 / 0.2.0",
+                subtitle = "Android / ${com.zakchat.android.BuildConfig.VERSION_NAME}",
                 value = "mochi 0.7.1",
                 icon = "info",
                 route = Routes.SETTINGS_ABOUT,
@@ -348,6 +348,26 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                 )
             }
         }
+        item(key = "me-account") {
+            MochiListSection(header = "账号", footer = "退出登录会清空本账号的本地缓存与媒体文件，并停止同步与实时连接。") {
+                MochiListRow(
+                    title = "邮箱",
+                    value = profile.email.ifBlank { "旧版本地账号" },
+                    leading = { MochiLucideIcon("mail") },
+                )
+                MochiListRow(
+                    title = "资料状态",
+                    value = if (profile.profileCompleted) "已完成" else "待完善",
+                    leading = { MochiLucideIcon("badge-check") },
+                )
+                MochiListButton(
+                    text = "退出登录",
+                    destructive = true,
+                    centered = true,
+                    onClick = { confirmLogout = true },
+                )
+            }
+        }
         item(key = "me-developer") {
             MochiListSection(header = "开发者", footer = "组件展示用于逐项验收 mochi 组件与设计系统。") {
                 MochiListRow(
@@ -359,19 +379,7 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                 )
             }
         }
-        item(key = "me-logout") {
-            MochiListSection(
-                header = "账号",
-                footer = "退出登录会清空本账号的本地 SQLite 缓存与媒体文件，并停止同步与实时连接。",
-            ) {
-                MochiListRow(
-                    title = "当前账号",
-                    subtitle = profile.email.ifBlank { profile.rainId.ifBlank { profile.id } },
-                    leading = { MochiLucideIcon("circle-user-round") },
-                )
-                MochiListButton(text = "退出登录", destructive = true, onClick = { confirmLogout = true })
-            }
-        }
+
         item(key = "me-spacer") {
             Spacer(Modifier.height(24.dp))
         }

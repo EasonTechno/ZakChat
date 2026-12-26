@@ -22,7 +22,9 @@ import com.zakchat.android.data.model.UserProfile
 import com.zakchat.android.data.model.VirtualContact
 import com.zakchat.android.data.model.VirtualLogEntry
 import com.zakchat.android.data.model.VirtualLogKind
+import com.zakchat.android.data.model.VirtualFriendRequest
 import com.zakchat.android.data.model.VirtualMemory
+import com.zakchat.android.data.model.VirtualRequestDirection
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -109,17 +111,27 @@ fun UserProfile.toJson(): JSONObject = JSONObject().apply {
     put("profileCompleted", profileCompleted)
 }
 
-fun JSONObject.toUserProfile(): UserProfile = UserProfile(
-    id = str("id"),
-    rainId = str("rainId"),
-    nickname = str("nickname"),
-    bio = str("bio"),
-    avatarPath = strOrNull("avatarPath"),
-    isElite = bool("isElite"),
-    unreadTotal = int("unreadTotal"),
-    email = str("email"),
-    profileCompleted = bool("profileCompleted"),
-)
+fun JSONObject.toUserProfile(): UserProfile {
+    val nickname = str("nickname")
+    val avatar = strOrNull("avatarPath")
+    // 旧版本 profile JSON 没有 profileCompleted：昵称与头像都齐全才视为已完成
+    val completed = if (has("profileCompleted") && !isNull("profileCompleted")) {
+        optBoolean("profileCompleted", false)
+    } else {
+        nickname.isNotBlank() && !avatar.isNullOrBlank()
+    }
+    return UserProfile(
+        id = str("id"),
+        rainId = str("rainId"),
+        nickname = nickname,
+        bio = str("bio"),
+        avatarPath = avatar,
+        isElite = bool("isElite"),
+        unreadTotal = int("unreadTotal"),
+        email = str("email"),
+        profileCompleted = completed,
+    )
+}
 
 fun ImCredentials.toJson(): JSONObject = JSONObject().apply {
     put("imUserId", imUserId)
@@ -176,6 +188,7 @@ fun Conversation.toJson(): JSONObject = JSONObject().apply {
     put("groupId", groupId ?: JSONObject.NULL)
     put("title", title)
     put("avatarPath", avatarPath ?: JSONObject.NULL)
+    put("impersonatorId", impersonatorId ?: JSONObject.NULL)
     put("pinned", pinned)
     put("muted", muted)
     put("unreadCount", unreadCount)
@@ -197,6 +210,7 @@ fun JSONObject.toConversation(): Conversation = Conversation(
     groupId = strOrNull("groupId"),
     title = str("title"),
     avatarPath = strOrNull("avatarPath"),
+    impersonatorId = strOrNull("impersonatorId"),
     pinned = bool("pinned"),
     muted = bool("muted"),
     unreadCount = int("unreadCount"),
@@ -335,6 +349,8 @@ fun Group.toJson(): JSONObject = JSONObject().apply {
     put("announcement", announcement)
     put("memberIds", JSONArray().putStrings(memberIds))
     put("ownerId", ownerId)
+    put("adminIds", JSONArray().putStrings(adminIds))
+    put("dissolved", dissolved)
     put("createdAt", createdAt)
     put("updatedAt", updatedAt)
     put("conversationId", conversationId)
@@ -348,6 +364,8 @@ fun JSONObject.toGroup(): Group = Group(
     announcement = str("announcement"),
     memberIds = strList("memberIds"),
     ownerId = str("ownerId", "me"),
+    adminIds = strList("adminIds"),
+    dissolved = bool("dissolved"),
     createdAt = lng("createdAt"),
     updatedAt = lng("updatedAt"),
     conversationId = str("conversationId"),
@@ -496,5 +514,27 @@ fun JSONObject.toVirtualLogEntry(): VirtualLogEntry = VirtualLogEntry(
     virtualId = str("virtualId"),
     kind = enumOr("kind", VirtualLogKind.Info),
     message = str("message"),
+    createdAt = lng("createdAt"),
+)
+
+// ---------------------------------------------------------------- Virtual social (impersonation POV)
+
+fun VirtualFriendRequest.toJson(): JSONObject = JSONObject().apply {
+    put("id", id)
+    put("virtualId", virtualId)
+    put("name", name)
+    put("note", note)
+    put("direction", direction.name)
+    put("status", status.name)
+    put("createdAt", createdAt)
+}
+
+fun JSONObject.toVirtualFriendRequest(): VirtualFriendRequest = VirtualFriendRequest(
+    id = str("id"),
+    virtualId = str("virtualId"),
+    name = str("name"),
+    note = str("note"),
+    direction = enumOr("direction", VirtualRequestDirection.Incoming),
+    status = enumOr("status", FriendRequestStatus.Pending),
     createdAt = lng("createdAt"),
 )

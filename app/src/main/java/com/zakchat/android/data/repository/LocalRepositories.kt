@@ -11,6 +11,7 @@ import com.zakchat.android.data.codec.toJson
 import com.zakchat.android.data.codec.toMessage
 import com.zakchat.android.data.codec.toMoment
 import com.zakchat.android.data.codec.toVirtualContact
+import com.zakchat.android.data.codec.toVirtualFriendRequest
 import com.zakchat.android.data.codec.toVirtualLogEntry
 import com.zakchat.android.data.codec.toVirtualMemory
 import com.zakchat.android.data.local.LocalStore
@@ -22,11 +23,13 @@ import com.zakchat.android.data.model.Contact
 import com.zakchat.android.data.model.Conversation
 import com.zakchat.android.data.model.ConversationKind
 import com.zakchat.android.data.model.Distillation
+import com.zakchat.android.data.model.EmailCodeResult
 import com.zakchat.android.data.model.FriendItem
 import com.zakchat.android.data.model.FriendRequest
 import com.zakchat.android.data.model.FriendRequestStatus
 import com.zakchat.android.data.model.Group
 import com.zakchat.android.data.model.ImCredentials
+import com.zakchat.android.data.model.ME_ID
 import com.zakchat.android.data.model.MemorySource
 import com.zakchat.android.data.model.Message
 import com.zakchat.android.data.model.MessageKind
@@ -43,10 +46,13 @@ import com.zakchat.android.data.model.UserProfile
 import com.zakchat.android.data.model.VcRun
 import com.zakchat.android.data.model.VcRunEvent
 import com.zakchat.android.data.model.VirtualContact
+import com.zakchat.android.data.model.VirtualFriend
+import com.zakchat.android.data.model.VirtualFriendRequest
 import com.zakchat.android.data.model.VirtualLogEntry
 import com.zakchat.android.data.model.VirtualLogKind
 import com.zakchat.android.data.model.VirtualMemory
 import com.zakchat.android.data.model.VirtualPolicies
+import com.zakchat.android.data.model.VirtualRequestDirection
 import com.zakchat.android.data.remote.friendItemToContact
 import com.zakchat.android.data.remote.ApiException
 import com.zakchat.android.data.remote.MediaUploader
@@ -62,8 +68,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 
 private fun newId(): String = UUID.randomUUID().toString()
@@ -109,6 +117,12 @@ class LocalAuthRepository(
     /** 登出或会话失效后的全局回调（由 AppGraph 注入：停同步、清空本账号数据）。 */
     var onLoggedOut: suspend () -> Unit = {}
 
+    private fun isCompleted(profile: UserProfile): Boolean =
+        profile.profileCompleted || (profile.nickname.isNotBlank() && !profile.avatarPath.isNullOrBlank())
+
+    private fun stateFor(profile: UserProfile): AuthState =
+        if (isCompleted(profile)) AuthState.Ready(profile) else AuthState.NeedsProfile(profile)
+
     override suspend fun restore(): Result<Unit> = runCatching {
         if (!session.hasSession()) {
             _state.value = AuthState.LoggedOut
@@ -131,7 +145,7 @@ class LocalAuthRepository(
                 return@runCatching
             }
         }
-        _state.value = AuthState.LoggedIn(profile.value.id)
+        _state.value = stateFor(profile.value)
         onLoggedIn()
     }
 
@@ -140,27 +154,78 @@ class LocalAuthRepository(
         completeAuth(result)
     }
 
-    override suspend fun register(email: String, displayName: String, password: String, code: String): Result<Unit> = runCatching {
+    override suspend fun register(email: String, password: String, code: String): Result<Unit> = runCatching {
+        val cleanEmail = email.trim().lowercase(Locale.ROOT)
+        validateEmail(cleanEmail)?.let { throw IllegalArgumentException(it) }
+        if (password.length !in 8..72) throw IllegalArgumentException("密码长度需为 8–72 位")
         val result = api.register(
-            email = email.trim().lowercase(),
+            email = cleanEmail,
             password = password,
-            displayName = displayName.trim().takeIf { it.isNotEmpty() },
+            displayName = null,
             deviceId = session.deviceId,
             code = code.trim().takeIf { it.isNotEmpty() },
         )
         completeAuth(result)
     }
 
-    override suspend fun requestEmailCode(email: String, purpose: String): Result<com.zakchat.android.data.model.EmailCodeResult> = runCatching {
-        api.requestEmailCode(email.trim().lowercase(), purpose)
+    override suspend fun requestEmailCode(email: String, purpose: String): Result<EmailCodeResult> = runCatching {
+        val cleanEmail = email.trim().lowercase(Locale.ROOT)
+        validateEmail(cleanEmail)?.let { throw IllegalArgumentException(it) }
+        api.requestEmailCode(cleanEmail, purpose)
+    }
+
+    override suspend fun sendEmailCode(email: String, purpose: String): Result<EmailCodeResult> =
+        requestEmailCode(email, purpose)
+
+    override suspend fun requestPasswordResetCode(email: String): Result<EmailCodeResult> = runCatching {
+        val cleanEmail = email.trim().lowercase(Locale.ROOT)
+        validateEmail(cleanEmail)?.let { throw IllegalArgumentException(it) }
+        try {
+            api.requestEmailCode(cleanEmail, "reset_password")
+        } catch (e: ApiException) {
+            if (e.httpStatus == 404 || e.httpStatus == 405 || e.code == "not_found") {
+                // 旧服务端没有 /auth/email-code：回落到 /auth/password/forgot
+                api.forgotPassword(cleanEmail)
+                EmailCodeResult(sent = true, expiresIn = 600, resendAfter = 60)
+            } else {
+                throw e
+            }
+        }
     }
 
     override suspend fun forgotPassword(email: String): Result<Unit> = runCatching {
-        api.forgotPassword(email.trim().lowercase())
+        api.forgotPassword(email.trim().lowercase(Locale.ROOT))
     }
 
     override suspend fun resetPassword(email: String, code: String, newPassword: String): Result<Unit> = runCatching {
-        api.resetPassword(email.trim().lowercase(), code.trim(), newPassword)
+        val cleanEmail = email.trim().lowercase(Locale.ROOT)
+        validateEmail(cleanEmail)?.let { throw IllegalArgumentException(it) }
+        val cleanCode = code.trim()
+        if (cleanCode.length != 6 || !cleanCode.all { it.isDigit() }) {
+            throw IllegalArgumentException("请输入 6 位邮箱验证码")
+        }
+        if (newPassword.length !in 8..72) throw IllegalArgumentException("密码长度需为 8–72 位")
+        api.resetPassword(cleanEmail, cleanCode, newPassword)
+    }
+
+    override fun validateEmail(email: String): String? {
+        val normalized = email.trim().lowercase(Locale.ROOT)
+        if (normalized.isEmpty()) return "请输入邮箱"
+        if (normalized.length > 254 || normalized.any { it.isWhitespace() }) return "邮箱格式不正确"
+        val at = normalized.indexOf('@')
+        if (at <= 0 || at != normalized.lastIndexOf('@') || at == normalized.length - 1) return "邮箱格式不正确"
+        val local = normalized.substring(0, at)
+        val domain = normalized.substring(at + 1)
+        if (local.length > 64 || local.startsWith(".") || local.endsWith(".") || local.contains("..")) return "邮箱格式不正确"
+        val localAllowed = "abcdefghijklmnopqrstuvwxyz0123456789.!#$%&'*+/=?^_`{|}~-"
+        if (!local.all { it in localAllowed }) return "邮箱格式不正确"
+        if (domain.length !in 3..253 || !domain.contains('.')) return "邮箱格式不正确"
+        if (!domain.split('.').all { label ->
+                label.isNotEmpty() && !label.startsWith("-") && !label.endsWith("-") &&
+                    label.all { it in 'a'..'z' || it in '0'..'9' || it == '-' }
+            }
+        ) return "邮箱格式不正确"
+        return null
     }
 
     private suspend fun completeAuth(auth: com.zakchat.android.data.model.AuthSession) {
@@ -170,7 +235,7 @@ class LocalAuthRepository(
             onLoggedOut()
         }
         session.saveSession(auth)
-        _state.value = AuthState.LoggedIn(newId)
+        _state.value = stateFor(profile.value)
         onLoggedIn()
     }
 
@@ -204,15 +269,40 @@ class LocalAuthRepository(
             val finalProfile = updated.copy(
                 avatarPath = if (avatarChanged && next.avatarPath != null && !next.avatarPath.startsWith("http")) next.avatarPath
                 else updated.avatarPath ?: next.avatarPath,
-            )
+            ).let { profile ->
+                profile.copy(
+                    profileCompleted = profile.profileCompleted ||
+                        (profile.nickname.isNotBlank() && !profile.avatarPath.isNullOrBlank()),
+                )
+            }
             session.updateProfile(finalProfile)
+            if (_state.value is AuthState.Ready || _state.value is AuthState.NeedsProfile) {
+                _state.value = stateFor(finalProfile)
+            }
             finalProfile
         }
     }
 
+    override suspend fun completeProfile(nickname: String, avatarPath: String, bio: String): Result<UserProfile> = runCatching {
+        val cleanNickname = nickname.trim()
+        if (cleanNickname.isEmpty()) throw IllegalArgumentException("请设置昵称")
+        if (avatarPath.isBlank()) throw IllegalArgumentException("请设置头像")
+        val updated = updateProfile { current ->
+            current.copy(
+                nickname = cleanNickname,
+                bio = bio.trim(),
+                avatarPath = avatarPath,
+                profileCompleted = true,
+            )
+        }
+        updated.copy(profileCompleted = true).also { _state.value = AuthState.Ready(it) }
+    }
+
     override suspend fun refreshProfile(): Result<Unit> = runCatching {
         val remote = api.fetchMe()
-        session.updateProfile(mergeProfile(profile.value, remote))
+        val merged = mergeProfile(profile.value, remote)
+        session.updateProfile(merged)
+        _state.value = stateFor(merged)
     }
 
     override suspend fun refreshImToken(): Result<ImCredentials> = runCatching {
@@ -222,11 +312,15 @@ class LocalAuthRepository(
     }
 
     override suspend fun applyRemoteProfile(profile: UserProfile) {
-        session.updateProfile(mergeProfile(this.profile.value, profile))
+        val merged = mergeProfile(this.profile.value, profile)
+        session.updateProfile(merged)
+        if (_state.value is AuthState.Ready || _state.value is AuthState.NeedsProfile) {
+            _state.value = stateFor(merged)
+        }
     }
 
     override fun reload() {
-        _state.value = if (session.hasSession()) AuthState.LoggedIn(session.profile.value.id) else AuthState.LoggedOut
+        _state.value = if (session.hasSession()) stateFor(session.profile.value) else AuthState.LoggedOut
     }
 
     /** 单飞刷新 access token（由 HTTP 层 401 回调调用；独立锁避免与资料更新互相等待）。 */
@@ -256,16 +350,19 @@ class LocalAuthRepository(
 
     private fun mergeProfile(local: UserProfile, remote: UserProfile): UserProfile {
         val keepLocalAvatar = local.avatarPath?.takeIf { it.startsWith("/") && File(it).exists() }
+        val nickname = remote.nickname.ifBlank { local.nickname }
+        val avatar = keepLocalAvatar ?: remote.avatarPath ?: local.avatarPath
         return remote.copy(
             id = remote.id.ifBlank { local.id },
             rainId = remote.rainId.ifBlank { local.rainId },
-            nickname = remote.nickname.ifBlank { local.nickname },
+            nickname = nickname,
             bio = remote.bio,
-            avatarPath = keepLocalAvatar ?: remote.avatarPath ?: local.avatarPath,
+            avatarPath = avatar,
             isElite = remote.isElite,
             unreadTotal = remote.unreadTotal,
             email = remote.email.ifBlank { local.email },
-            profileCompleted = remote.profileCompleted,
+            profileCompleted = remote.profileCompleted || local.profileCompleted ||
+                (nickname.isNotBlank() && !avatar.isNullOrBlank()),
         )
     }
 }
@@ -350,7 +447,8 @@ class LocalChatRepository(
     private fun applyRemoteConversationsLocked(remote: List<Conversation>) {
         val existing = _conversations.value.associateBy { it.id }
         val hidden = hiddenMap()
-        val accepted = ArrayList<Conversation>()
+        // 代发视角会话不属于当前用户的服务端会话列表，不能被全量同步删除。
+        val accepted = existing.values.filterTo(ArrayList()) { it.impersonatorId != null }
         remote.forEach { r ->
             val hiddenAt = hidden[r.id]
             if (hiddenAt != null) {
@@ -376,10 +474,10 @@ class LocalChatRepository(
     private fun findLocalConversation(kind: ConversationKind, peerId: String?, groupId: String?): Conversation? {
         return when (kind) {
             ConversationKind.Group -> _conversations.value.firstOrNull {
-                it.kind == ConversationKind.Group && (it.groupId == groupId || (groupId == null && it.id == peerId))
+                it.impersonatorId == null && it.kind == ConversationKind.Group && (it.groupId == groupId || (groupId == null && it.id == peerId))
             }
             else -> _conversations.value.firstOrNull {
-                it.kind != ConversationKind.Group && peerId != null && it.peerId == peerId
+                it.impersonatorId == null && it.kind != ConversationKind.Group && peerId != null && it.peerId == peerId
             }
         }
     }
@@ -390,7 +488,48 @@ class LocalChatRepository(
         groupId: String?,
         title: String,
         avatarPath: String?,
+        impersonatorId: String?,
     ): Conversation {
+        // 虚拟联系人 POV（代它聊天）：仅为本地视角会话，不向服务端创建 direct 会话
+        if (impersonatorId != null) {
+            return locked {
+                val existing = _conversations.value.firstOrNull { c ->
+                    c.impersonatorId == impersonatorId && when (kind) {
+                        ConversationKind.Group -> c.kind == ConversationKind.Group && c.groupId == groupId
+                        else -> c.kind == kind && c.peerId == peerId && c.groupId == null
+                    }
+                }
+                if (existing != null) {
+                    val updated = existing.copy(
+                        title = title.ifBlank { existing.title },
+                        avatarPath = avatarPath ?: existing.avatarPath,
+                        updatedAt = now(),
+                    )
+                    if (updated != existing) {
+                        persist(updated)
+                        replaceConversation(updated)
+                    }
+                    updated
+                } else {
+                    val timestamp = now()
+                    val created = Conversation(
+                        id = newId(),
+                        kind = kind,
+                        peerId = peerId,
+                        groupId = groupId,
+                        title = title,
+                        avatarPath = avatarPath,
+                        impersonatorId = impersonatorId,
+                        createdAt = timestamp,
+                        lastMessageAt = timestamp,
+                        updatedAt = timestamp,
+                    )
+                    persist(created)
+                    _conversations.value = (_conversations.value + created).sortedWith(conversationOrder)
+                    created
+                }
+            }
+        }
         val local = findLocalConversation(kind, peerId, groupId)
         if (local != null) {
             val updated = local.copy(
@@ -444,8 +583,8 @@ class LocalChatRepository(
         val message = Message(
             id = localId,
             conversationId = conversationId,
-            senderId = myId().ifBlank { senderId },
-            senderName = profile.nickname.ifBlank { senderName.ifBlank { "我" } },
+            senderId = conversation.impersonatorId ?: myId().ifBlank { senderId },
+            senderName = if (conversation.impersonatorId != null) senderName else profile.nickname.ifBlank { senderName.ifBlank { "我" } },
             outgoing = true,
             kind = kind,
             text = text.trim(),
@@ -454,15 +593,15 @@ class LocalChatRepository(
             replySender = replyTo?.let { if (it.outgoing) "我" else it.senderName.ifBlank { "对方" } },
             replyPreview = replyTo?.let { messagePreview(it) },
             createdAt = timestamp,
-            status = MessageStatus.Sending,
+            status = if (conversation.impersonatorId != null) MessageStatus.Sent else MessageStatus.Sending,
             autoReply = false,
-            impersonation = false,
+            impersonation = conversation.impersonatorId != null,
             mentions = mentions,
             seq = 0L,
             clientMsgId = clientMsgId,
             errorMessage = null,
-            retryable = true,
-            source = "user",
+            retryable = conversation.impersonatorId == null,
+            source = if (conversation.impersonatorId != null) "impersonation" else "user",
         )
         locked {
             persist(message)
@@ -475,7 +614,7 @@ class LocalChatRepository(
             persist(updatedConversation)
             replaceConversation(updatedConversation)
         }
-        scope.launch { deliverMessage(localId) }
+        if (conversation.impersonatorId == null) scope.launch { deliverMessage(localId) }
         return message
     }
 
@@ -662,6 +801,7 @@ class LocalChatRepository(
         val conversation = _conversations.value.firstOrNull { it.id == conversationId } ?: return
         val optimistic = conversation.copy(pinned = pinned, updatedAt = now())
         locked { persist(optimistic); replaceConversation(optimistic) }
+        if (conversation.impersonatorId != null) return
         runCatching {
             val remote = api.updateConversation(conversationId, isPinned = pinned, isMuted = null)
             locked {
@@ -678,6 +818,7 @@ class LocalChatRepository(
         val conversation = _conversations.value.firstOrNull { it.id == conversationId } ?: return
         val optimistic = conversation.copy(muted = muted, updatedAt = now())
         locked { persist(optimistic); replaceConversation(optimistic) }
+        if (conversation.impersonatorId != null) return
         runCatching {
             val remote = api.updateConversation(conversationId, isPinned = null, isMuted = muted)
             locked {
@@ -738,6 +879,7 @@ class LocalChatRepository(
     }
 
     override suspend fun pullMessages(conversationId: String, limit: Int): Result<Unit> = runCatching {
+        if (_conversations.value.any { it.id == conversationId && it.impersonatorId != null }) return@runCatching
         val page = api.fetchMessages(conversationId, limit = limit)
         upsertRemoteMessages(conversationId, page.items)
     }
@@ -905,7 +1047,7 @@ class LocalContactRepository(
         if (UUID_PATTERN.matches(input)) return input to null
         if (RAIN_ID_PATTERN.matches(input.lowercase())) {
             val byRain = runCatching { api.fetchUserByRainId(input.lowercase()) }.getOrNull()
-            if (byRain != null) return null to byRain.summary.id
+            if (byRain != null) return byRain.summary.id to null
         }
         val found = runCatching { api.searchUsers(input) }.getOrNull().orEmpty()
         val exact = found.firstOrNull {
@@ -913,7 +1055,7 @@ class LocalContactRepository(
                 it.summary.displayName.equals(input, ignoreCase = true) ||
                 it.summary.id == input
         } ?: found.firstOrNull()
-        if (exact != null) return null to exact.summary.id
+        if (exact != null) return exact.summary.id to null
         throw ApiException("not_found", "未找到用户：$input")
     }
 
@@ -987,6 +1129,23 @@ class LocalContactRepository(
         runCatching { refreshRequests() }
     }
 
+    override suspend fun ensureContact(name: String, note: String): Contact = locked {
+        val cleanName = name.trim()
+        val existing = _contacts.value.firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+        if (existing != null) return@locked existing
+        val timestamp = now()
+        val contact = Contact(
+            id = newId(),
+            name = cleanName,
+            note = note.trim(),
+            createdAt = timestamp,
+            updatedAt = timestamp,
+        )
+        persist(contact)
+        _contacts.value = (_contacts.value + contact).sortedBy { it.name.lowercase() }
+        contact
+    }
+
     override suspend fun removeContact(contactId: String) {
         api.deleteFriend(contactId)
         locked {
@@ -1050,10 +1209,16 @@ class LocalGroupRepository(
 
     private suspend fun withMembers(group: Group, fallback: Group? = null): Group {
         val members = runCatching { api.fetchGroupMembers(group.id) }.getOrNull()
-        val others = members?.filter { it.id != myId() }
+        val self = myId()
+        val others = members?.filter { it.id != self } ?: fallback?.memberProfiles.orEmpty()
+        val role = members?.firstOrNull { it.id == self }?.role ?: group.myRole
+        val admins = others.filter { it.role == "admin" }.map { it.id }
         return group.copy(
-            memberIds = others?.map { it.id } ?: fallback?.memberIds ?: emptyList(),
-            memberProfiles = others ?: fallback?.memberProfiles ?: emptyList(),
+            ownerId = if (group.ownerId == self) ME_ID else group.ownerId,
+            memberIds = others.map { it.id } + ME_ID,
+            memberProfiles = others,
+            adminIds = if (role == "admin") admins + ME_ID else admins,
+            myRole = role,
         )
     }
 
@@ -1078,6 +1243,8 @@ class LocalGroupRepository(
             announcement = announcement?.trim(),
         )
         val updated = remote.copy(
+            ownerId = current.ownerId,
+            adminIds = current.adminIds,
             memberIds = current.memberIds,
             memberProfiles = current.memberProfiles,
             conversationId = remote.conversationId.ifBlank { current.conversationId },
@@ -1105,11 +1272,48 @@ class LocalGroupRepository(
         val updated = current.copy(
             memberIds = current.memberIds.filterNot { it == memberId },
             memberProfiles = current.memberProfiles.filterNot { it.id == memberId },
+            adminIds = current.adminIds - memberId,
         )
         locked {
             persist(updated)
             _groups.value = _groups.value.map { if (it.id == updated.id) updated else it }
         }
+    }
+
+    private suspend fun changeRole(groupId: String, memberId: String, role: String): Group? {
+        val current = _groups.value.firstOrNull { it.id == groupId } ?: return null
+        api.setGroupMemberRole(groupId, memberId, role)
+        val updated = withMembers(api.fetchGroup(groupId), current)
+        locked {
+            persist(updated)
+            _groups.value = _groups.value.map { if (it.id == groupId) updated else it }
+        }
+        return updated
+    }
+
+    override suspend fun setAdmin(groupId: String, memberId: String, isAdmin: Boolean): Group? =
+        changeRole(groupId, memberId, if (isAdmin) "admin" else "member")
+
+    override suspend fun transferOwner(groupId: String, newOwnerId: String): Group? =
+        changeRole(groupId, newOwnerId, "owner")
+
+    override suspend fun leaveGroup(groupId: String) {
+        api.leaveGroup(groupId)
+        locked {
+            store.delete(ZakDatabase.GROUPS, groupId)
+            _groups.value = _groups.value.filterNot { it.id == groupId }
+        }
+    }
+
+    override suspend fun dissolveGroup(groupId: String): Group? {
+        val group = _groups.value.firstOrNull { it.id == groupId } ?: return null
+        api.deleteGroup(groupId)
+        val updated = group.copy(dissolved = true, updatedAt = now())
+        locked {
+            persist(updated)
+            _groups.value = _groups.value.map { if (it.id == updated.id) updated else it }
+        }
+        return updated
     }
 
     override suspend fun refresh(): Result<Unit> = runCatching {
@@ -1765,6 +1969,112 @@ class LocalVirtualContactRepository(
         _logs.value = loadLogs()
         _policies.value = emptyMap()
         _distillations.value = emptyMap()
+    }
+}
+
+// ------------------------------------------------------------------ Virtual social (impersonation POV)
+
+class LocalVirtualSocialRepository(
+    private val store: LocalStore,
+    private val api: ZakChatApi,
+    private val contactsProvider: () -> List<Contact>,
+    private val virtualsProvider: () -> List<VirtualContact>,
+) : VirtualSocialRepository {
+    private val mutex = Mutex()
+    private val _requests = MutableStateFlow(loadRequests())
+    override val requests: StateFlow<List<VirtualFriendRequest>> = _requests.asStateFlow()
+
+    private fun loadRequests(): List<VirtualFriendRequest> =
+        store.loadAll(ZakDatabase.KV)
+            .filter { it.first.startsWith(REQ_KEY_PREFIX) }
+            .flatMap { (_, payload) ->
+                runCatching {
+                    val arr = JSONArray(payload)
+                    (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.toVirtualFriendRequest() }
+                }.getOrDefault(emptyList())
+            }
+            .sortedByDescending { it.createdAt }
+
+    fun clearCache() { _requests.value = emptyList() }
+
+    private fun persistRequests(virtualId: String) {
+        val rows = _requests.value.filter { it.virtualId == virtualId }
+        val arr = JSONArray().apply { rows.forEach { put(it.toJson()) } }
+        store.kvPut(REQ_KEY_PREFIX + virtualId, arr.toString())
+    }
+
+    override fun friendsOf(virtualId: String): List<VirtualFriend> {
+        val contacts = contactsProvider().map {
+            VirtualFriend(id = it.id, name = it.name, avatarPath = it.avatarPath, subtitle = it.note.ifBlank { it.bio }.ifBlank { "好友" }, isVirtual = false)
+        }
+        val others = virtualsProvider().filter { it.id != virtualId }.map {
+            VirtualFriend(id = it.id, name = it.name, avatarPath = it.avatarPath, subtitle = it.note.ifBlank { it.bio }.ifBlank { "好友" }, isVirtual = true)
+        }
+        return (contacts + others).distinctBy { it.id }.sortedBy { it.name.lowercase() }
+    }
+
+    override suspend fun refreshFriends(virtualId: String): Result<List<VirtualFriend>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val remote = api.fetchVirtualFriends(virtualId)
+            if (remote.isNotEmpty()) remote else friendsOf(virtualId)
+        }
+    }
+
+    override fun requestsFor(virtualId: String): List<VirtualFriendRequest> =
+        _requests.value.filter { it.virtualId == virtualId }.sortedByDescending { it.createdAt }
+
+    override suspend fun refreshRequests(virtualId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val remote = api.fetchVirtualFriendRequests(virtualId)
+            if (remote.isNotEmpty()) {
+                mutex.withLock {
+                    val other = _requests.value.filterNot { it.virtualId == virtualId }
+                    val existing = _requests.value.filter { it.virtualId == virtualId }
+                    val merged = remote + existing.filter { local -> remote.none { it.id == local.id } }
+                    _requests.value = (other + merged).sortedByDescending { it.createdAt }
+                    persistRequests(virtualId)
+                }
+            }
+        }
+    }
+
+    override suspend fun sendRequest(virtualId: String, name: String, note: String): Result<VirtualFriendRequest> =
+        withContext(Dispatchers.IO) {
+            val clean = name.trim()
+            if (clean.isEmpty()) return@withContext Result.failure(IllegalArgumentException("请输入好友 ID 或昵称"))
+            // 服务端按虚拟联系人身份执行好友接口；离线 / 服务端未同步该契约时回落为本地待通过记录
+            runCatching { api.createVirtualFriendRequest(virtualId, clean, note) }
+            val request = mutex.withLock {
+                val created = VirtualFriendRequest(
+                    id = newId(),
+                    virtualId = virtualId,
+                    name = clean,
+                    note = note.trim(),
+                    direction = VirtualRequestDirection.Outgoing,
+                    status = FriendRequestStatus.Pending,
+                    createdAt = now(),
+                )
+                _requests.value = (_requests.value + created).sortedByDescending { it.createdAt }
+                persistRequests(virtualId)
+                created
+            }
+            Result.success(request)
+        }
+
+    override suspend fun respondRequest(requestId: String, accept: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        val current = _requests.value.firstOrNull { it.id == requestId }
+            ?: return@withContext Result.failure(IllegalArgumentException("好友申请不存在"))
+        runCatching { api.respondVirtualFriendRequest(current.virtualId, current.id, accept) }
+        mutex.withLock {
+            val updated = current.copy(status = if (accept) FriendRequestStatus.Accepted else FriendRequestStatus.Rejected)
+            _requests.value = _requests.value.map { if (it.id == requestId) updated else it }
+            persistRequests(current.virtualId)
+        }
+        Result.success(Unit)
+    }
+
+    companion object {
+        private const val REQ_KEY_PREFIX = "vfreq:"
     }
 }
 

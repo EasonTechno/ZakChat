@@ -1,6 +1,7 @@
 package com.zakchat.android
 
 import android.app.Application
+import coil.ImageLoader
 import com.zakchat.android.data.local.LocalStore
 import com.zakchat.android.data.media.LocalMediaRepository
 import com.zakchat.android.data.model.Attachment
@@ -30,6 +31,39 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+
+/** 图片编辑页的来源：聊天会话附件或朋友圈发布草稿（owner 批准的 G1 方案 C）。 */
+sealed interface EditorTarget {
+    data class Chat(val conversationId: String) : EditorTarget
+    data object Moments : EditorTarget
+}
+
+data class EditorRequest(val target: EditorTarget, val sources: List<String>)
+
+/**
+ * 图片编辑会话：记录来源图（content:// 或本地路径）与目标草稿；
+ * 每张编辑完成后立即追加到目标草稿（聊天附件 / 朋友圈图片），未保存的当前图片在返回时丢弃。
+ */
+class EditorSession(private val graph: AppGraph) {
+    private val _request = MutableStateFlow<EditorRequest?>(null)
+    val request: StateFlow<EditorRequest?> = _request.asStateFlow()
+
+    fun start(target: EditorTarget, sources: List<String>) {
+        if (sources.isEmpty()) return
+        _request.value = EditorRequest(target, sources)
+    }
+
+    fun addResult(target: EditorTarget, attachment: Attachment) {
+        when (target) {
+            is EditorTarget.Chat -> graph.chatDrafts.add(target.conversationId, listOf(attachment))
+            EditorTarget.Moments -> graph.momentDrafts.add(listOf(attachment))
+        }
+    }
+
+    fun finish() {
+        _request.value = null
+    }
+}
 
 /** 聊天输入框待发送附件（内存草稿，发送或清空后释放）。 */
 class ChatDraftStore {
@@ -92,9 +126,12 @@ class AppGraph(val application: Application) {
     val moments: MomentRepository = LocalMomentRepository(store, api) { auth.profile.value }
     val virtualContacts: VirtualContactRepository = LocalVirtualContactRepository(store, api)
     val media: MediaRepository = LocalMediaRepository(application)
+    // G2：Coil 仅作为非 UI 图片加载基础设施（默认内存缓存 + 磁盘缓存），图片展示仍由 mochi 内容槽承载
+    val imageLoader: ImageLoader = ImageLoader.Builder(application).build()
     val engine = VirtualContactEngine(this)
     val chatDrafts = ChatDraftStore()
     val momentDrafts = MomentDraftStore()
+    val editor = EditorSession(this)
 
     suspend fun deleteVirtualContact(virtualId: String) {
         chat.conversations.value.filter { it.peerId == virtualId }.forEach { chat.deleteConversation(it.id) }

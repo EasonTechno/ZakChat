@@ -44,6 +44,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.AppGraph
+import com.zakchat.android.EditorTarget
 import com.zakchat.android.data.model.Contact
 import com.zakchat.android.data.model.Conversation
 import com.zakchat.android.data.model.ConversationKind
@@ -235,29 +236,26 @@ fun ChatScreen(conversationId: String) {
         if (name !in mentionNames) mentionNames.add(name)
     }
 
-    fun importPickedImages(uris: List<Uri>) {
+    fun openEditor(uris: List<Uri>) {
         if (uris.isEmpty()) return
         trayExpanded = false
-        scope.launch {
-            val imported = uris.mapNotNull { uri -> graph.media.importImage(uri) }
-            if (imported.isNotEmpty()) graph.chatDrafts.add(conversationId, imported)
-            if (imported.size < uris.size) toast.show("部分图片读取失败")
-        }
+        graph.editor.start(EditorTarget.Chat(conversationId), uris.map { it.toString() })
+        nav.push(Routes.EDITOR)
     }
 
     val pickMultipleLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(9)) { uris: List<Uri> ->
-        importPickedImages(uris)
+        openEditor(uris)
     }
 
     val pickSingleLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
-        if (uri != null) importPickedImages(listOf(uri))
+        if (uri != null) openEditor(listOf(uri))
     }
 
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     val takePictureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
         val uri = pendingCameraUri
         pendingCameraUri = null
-        if (success && uri != null) importPickedImages(listOf(uri))
+        if (success && uri != null) openEditor(listOf(uri))
     }
 
     val pickFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->

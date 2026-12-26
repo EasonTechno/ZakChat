@@ -1,19 +1,22 @@
 package com.zakchat.android.ui.glue
 
+import android.graphics.drawable.BitmapDrawable
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.staticCompositionLocalOf
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import coil.request.ImageRequest
+import coil.request.SuccessResult
+import coil.size.Scale
 import com.zakchat.android.AppGraph
 import com.zakchat.android.data.model.Attachment
 import com.zakchat.android.data.model.Message
@@ -22,9 +25,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import ui.feice.mochi.basic.MochiAvatar
 import ui.feice.mochi.basic.MochiToastState
-import ui.feice.mochi.icons.MochiLucideIcon
+import ui.feice.mochi.effect.content.MochiProgressiveImage
 import ui.feice.mochi.navigation.MochiNavigator
+import ui.feice.mochi.shape.MochiRoundedRectangle
 import ui.feice.mochi.theme.MochiTheme
+import androidx.compose.ui.platform.LocalContext
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -36,6 +41,7 @@ val LocalToast = staticCompositionLocalOf<MochiToastState> { error("MochiToastSt
 
 object Routes {
     const val MAIN = "main"
+    const val EDITOR = "editor"
     const val CONTACT_REQUESTS = "contacts/requests"
     const val GROUP_NEW = "groups/new"
     const val MOMENT_COMPOSE = "moments/compose"
@@ -55,18 +61,33 @@ object Routes {
     fun virtualSandbox(id: String) = "virtual/$id/sandbox"
 }
 
-/** 仅做本地图片解码 → Compose Image / MochiAvatar 接线；mochi 不自带图片加载器。 */
+/**
+ * 图片加载接线（G2）：Coil 负责下载 / 解码 / 内存与磁盘缓存并返回 ImageBitmap，
+ * 画面仍由 mochi 组件内容槽（MochiProgressiveImage / MochiLightbox 等）承载。
+ */
+/** G2：Coil 仅作图片基础设施（解码 / 内存与磁盘缓存为 Bitmap），供 mochi 内容槽使用。 */
+suspend fun loadMediaBitmap(context: android.content.Context, graph: AppGraph, target: String, maxSize: Int): ImageBitmap? =
+    withContext(Dispatchers.IO) {
+        runCatching {
+            val request = ImageRequest.Builder(context.applicationContext)
+                .data(target)
+                .size(maxSize, maxSize)
+                .scale(Scale.FIT)
+                .allowHardware(false)
+                .memoryCacheKey("zakchat:$target@$maxSize")
+                .build()
+            val result = graph.imageLoader.execute(request)
+            ((result as? SuccessResult)?.drawable as? BitmapDrawable)?.bitmap?.asImageBitmap()
+        }.getOrNull()
+    }
+
 @Composable
 fun rememberMediaBitmap(path: String?, maxSize: Int = 768): ImageBitmap? {
     val graph = LocalGraph.current
+    val context = LocalContext.current
     val bitmap by produceState<ImageBitmap?>(initialValue = null, path, maxSize) {
-        value = if (path.isNullOrBlank()) {
-            null
-        } else {
-            withContext(Dispatchers.IO) {
-                runCatching { graph.media.decodeBitmap(path, maxSize)?.asImageBitmap() }.getOrNull()
-            }
-        }
+        val target = path?.takeIf { it.isNotBlank() } ?: return@produceState
+        value = loadMediaBitmap(context, graph, target, maxSize)
     }
     return bitmap
 }
@@ -80,21 +101,14 @@ fun MediaImage(
     maxSize: Int = 768,
 ) {
     val bitmap = rememberMediaBitmap(path, maxSize)
-    if (bitmap != null) {
-        Image(
-            bitmap = bitmap,
-            contentDescription = contentDescription,
-            contentScale = contentScale,
-            modifier = modifier,
-        )
-    } else {
-        Box(
-            modifier = modifier.background(MochiTheme.colorScheme.surfaceContainerHigh),
-            contentAlignment = Alignment.Center,
-        ) {
-            MochiLucideIcon("image", tint = MochiTheme.colorScheme.onSurfaceVariant, size = 24.dp)
-        }
-    }
+    MochiProgressiveImage(
+        image = bitmap,
+        modifier = modifier,
+        contentDescription = contentDescription,
+        contentScale = contentScale,
+        shape = MochiRoundedRectangle(0.dp),
+        placeholderColor = MochiTheme.colorScheme.surfaceContainerHigh,
+    )
 }
 
 @Composable

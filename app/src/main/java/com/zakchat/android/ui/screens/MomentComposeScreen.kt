@@ -25,10 +25,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.zakchat.android.EditorTarget
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
 import com.zakchat.android.ui.glue.LocalToast
 import com.zakchat.android.ui.glue.MediaImage
+import com.zakchat.android.ui.glue.Routes
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.launch
@@ -66,14 +68,16 @@ fun MomentComposeScreen() {
     var visibility by rememberSaveable { mutableStateOf(0) }
     var publishing by remember { mutableStateOf(false) }
 
-    val pickMultiple = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(9)) { uris: List<Uri> ->
+    val pickMultiple = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_IMAGES)) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
-            scope.launch {
-                val remaining = (MAX_IMAGES - images.size).coerceAtLeast(0)
-                val imported = uris.take(remaining).mapNotNull { uri -> graph.media.importImage(uri) }
-                if (imported.isNotEmpty()) graph.momentDrafts.add(imported)
-                if (uris.size > remaining) toast.show("最多选择 $MAX_IMAGES 张图片")
-                else if (imported.size < uris.size) toast.show("部分图片读取失败")
+            val remaining = (MAX_IMAGES - images.size).coerceAtLeast(0)
+            if (remaining <= 0) {
+                toast.show("最多选择 $MAX_IMAGES 张图片")
+            } else {
+                val picked = uris.take(remaining)
+                if (uris.size > remaining) toast.show("最多选择 $MAX_IMAGES 张图片，已选取前 $remaining 张")
+                graph.editor.start(EditorTarget.Moments, picked.map { it.toString() })
+                nav.push(Routes.EDITOR)
             }
         }
     }
@@ -83,13 +87,11 @@ fun MomentComposeScreen() {
         val uri = pendingCameraUri
         pendingCameraUri = null
         if (success && uri != null) {
-            scope.launch {
-                val imported = graph.media.importImage(uri)
-                if (imported != null) {
-                    if (images.size >= MAX_IMAGES) toast.show("最多选择 $MAX_IMAGES 张图片") else graph.momentDrafts.add(listOf(imported))
-                } else {
-                    toast.show("照片读取失败")
-                }
+            if (images.size >= MAX_IMAGES) {
+                toast.show("最多选择 $MAX_IMAGES 张图片")
+            } else {
+                graph.editor.start(EditorTarget.Moments, listOf(uri.toString()))
+                nav.push(Routes.EDITOR)
             }
         }
     }

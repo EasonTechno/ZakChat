@@ -61,4 +61,6 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("org.jetbrains.kotlinx:kotlinx-collections-immutable:0.5.2")
+    // G2 决策：Coil 仅作非 UI 图片加载基础设施（下载 / 解码 / 内存与磁盘缓存为 Bitmap），展示仍走 mochi 内容槽
+    implementation("io.coil-kt:coil:2.7.0")
 }

@@ -139,3 +139,25 @@ app/src/main/java/com/zakchat/android/
 - **官方 demo 复用核对**：mochi 仓库 `mochi-compose` / `example` / `docs` 中**没有**图片编辑面板（无 crop/filter/editor 页面或组件），G1 编辑器继续保留「mochi 外壳 + Compose Canvas」豁免；分享面板为官方 `MochiShareSheet`，聊天转发与朋友圈分享均复用。
 - **闪退排查与修复**：模拟器（SwiftShader）历史 tombstone 指向 `libhwui RenderThread` `RenderNode::prepareTreeImpl` SIGSEGV（AGSL 着色器）；`ZakChatApp` 在软件 GPU 上改为**首次组合前同步**设置 `MochiGraphics.glslEnabled=false` 与 `MochiGraphics.level=Mid`（不再放 `LaunchedEffect`），并回退实色材质；实测从列表/主页/资料页/新建联系人进入虚拟联系人聊天、发送消息、长按菜单、五连击/口令/控制面板/沙箱、切换页签均无 FATAL / SIGSEGV。
 - **实测记录（emulator-5554，API 35）**：截图见 `~/orca-artifacts/zakchat-r3/`（`01-guide-step1`、`02-guide-step2`、`03-home`、`04-home-focus-advice`、`05-messages-chat`、`06-messages-contacts`、`07-add-friend-sheet`、`08-create-contact`、`09-virtual-profile`、`10-virtual-chat`、`11-virtual-chat-reply`、`12-unlock-screen`、`13-unlock-error`、`14-panel-policy`、`15-panel-impersonation`、`16-panel-memory`、`17-panel-log`、`18-panel-sandbox`、`21-moments-default-cover`、`22-cover-photo-picker`、`23-moments-cover-set`、`24-moments-cover-restored`、`25-moment-image-longpress`、`26-chat-longpress-preview`、`27-browser-input-sheet`、`28-browser-sheet`、`29-appearance`、`30-contact-profile`、`31-contact-chat`、`32-share-sheet`）。`./gradlew assembleDebug lintDebug`：**BUILD SUCCESSFUL，lint 0 errors / 24 warnings / 12 hints**；无 `material3` / `material.icons` / `RoundedCornerShape` 引用。
+
+## 6. 第四轮（P3）真实服务端接入
+
+客户端已从本地占位改为真实接入 Rust 服务端（`docs/openapi.yaml`，含 main 合入的邮箱认证契约）：
+
+- **真实 API 客户端**（`data/remote/`）：`SessionStore`（access/refresh token + 设备 id + 当前用户 + IM 凭证，SharedPreferences `zakchat_session`）、`HttpZakChatApi`（`HttpURLConnection` + `org.json`，`/api/v1` snake_case，401 单飞 refresh 重试，`ErrorEnvelope → ApiException` 按 code 映射中文文案，特判 403 `not_virtual_owner`、`email_taken`/`email_domain_not_allowed` 等）、`ApiCodec`、`MediaUploader`、`RealtimeClient`。覆盖认证（邮箱注册/登录/refresh/logout/me、`POST /auth/im-token`）、好友与申请（接受/拒绝）、会话/消息（`client_msg_id` 幂等、分页、撤回、已读）、群、朋友圈（发布/流/点赞/评论/媒体）、媒体预签名上传、虚拟联系人全部接口（创建/编辑/策略含按好友覆盖/代发/记忆/蒸馏/运行日志/沙箱 start/stop/restart/exec/logs）与 `sync/bootstrap` + `sync/events` 游标。
+- **本地缓存与同步**（`data/sync/SyncManager.kt` + `data/repository/LocalRepositories.kt`）：SQLite 仍为唯一本地缓存（`(id, payload JSON)`，camelCase，epoch ms）；拉取后 upsert 并与服务端对齐；离线待发队列（乐观消息 `Sending` → `Failed(retryable)` → 重试/自动 outbox，`client_msg_id` 幂等替换为服务端消息，附件已上传的复用 `remoteId`）；登出清空 SQLite 全部业务表与 `files/media`、停止同步/WS，仅保留外观/服务端地址等设置；离线重启时从缓存进入应用并显示离线状态，恢复网络后自动重连并补齐事件。
+- **实时**：默认使用 WS 开发通道 `ws://<baseUrl>/api/v1/realtime/ws?token=<access>`（JDK Socket 实现 RFC6455，断线指数退避重连）；信封仅作唤醒，统一调用 `GET /sync/events?cursor=` 增量拉取并推进游标，`cursor_expired` 自动重新 bootstrap；每 6 秒轮询兜底。保留 `MobileImSdkBridge` / `MobileImSdkRealtimeAdapter` 适配接口（登录时调用 `/auth/im-token` 更新设备级 IM 凭证，sidecar 收到信封可经 `onSidecarEnvelope` 复用同一唤醒链路）。
+- **图片压缩与上传**：`MediaUploader` 将图片解码压缩为最长边 ≤1600px、JPEG 质量 85 后申请预签名 PUT 直传 MinIO/S3，再调用 `complete`；头像 512px；朋友圈/聊天/头像分别使用 `moment_image`/`chat_image`/`avatar` 用途；本地保留原图路径用于离线展示。
+- **UI 接线（仍 100% mochi 组件，无 material3 等 UI 库）**：
+  - 新增 `AuthScreen`：登录（邮箱/用户名/Rain ID）与邮箱注册，错误用 `MochiDialog` 展示；服务端地址可在登录页与「我的 → 服务端」配置/测试 `/healthz`。
+  - 根 `ZakChatApp` 按 `AuthState` 门控（恢复会话 / 登录注册 / 主界面），登出后按 userId key 重置导航栈。
+  - `MeTab` 显示 Rain ID/email/`profile_completed`、同步与实时状态，并提供退出登录（`MochiDialog` 确认）；`ProfileEditScreen` 真实 `PATCH /me`（头像上传为 avatar 附件）。
+  - 聊天页：移除本地规则引擎假回复；失败/发送中/重试状态与「重新发送」菜单；进入会话拉取最新消息；虚拟联系人未回复时显示明确状态条（`自动回复已关闭（策略 auto_reply=false）` 或 `服务端未返回回复：AI 运行时未配置或暂不可用（按服务端策略跳过）`）；群聊成员/公告真实接口。
+  - 好友申请页：真实申请列表、接受/拒绝、错误 `MochiDialog`；输入 `virtual` 仍进入隐藏新建联系人向导（`POST /virtual-contacts`，本地加盐口令存 `vc_local_<id>`）。
+  - 虚拟联系人控制面板：真实策略开关（`PUT policies/default`）与按好友覆盖展示、记忆列表/新增/删除、代发（`/impersonate`）、人格蒸馏（`POST distillations` 轮询 + `apply`）、日志（合并服务端 runs/events/sandbox logs + 本地审计）、沙箱状态；沙箱页为服务端沙箱控制台（启动/停止/重启/exec/日志，`sandbox_unavailable` 等错误用 `MochiDialog` 明确提示）。
+  - 朋友圈：真实发布/流/点赞/评论/删除，发布页移除服务端不支持的 location 字段，改为图片压缩上传说明。
+- **本地联调启动**（详见 `server/README.md`、`infra/README.md`）：PostgreSQL 16+pgvector、Redis、MinIO（bucket `zakchat-media`）、`zakchat-server`（`--migrate` 后启动）。模拟器访问宿主机 `POSTGRES_PORT/REDIS_PORT/S3` 需：
+  - 服务端 `S3_ENDPOINT=http://10.0.2.2:19000`（预签名 URL 需在模拟器内可达；MinIO 绑定 127.0.0.1:19000 经 10.0.2.2 映射可达）；
+  - `REGISTER_GRANTS_ELITE=true` 以便创建虚拟联系人；
+  - 可选 `SANDBOX_RUNNER=docker SANDBOX_IMAGE=zakchat/sandbox-pi:dev SANDBOX_NETWORK=zakchat_sandbox`（真实沙箱；镜像未安装 agent CLI 时回复任务会以 `llm_error` 失败并要求重试，UI 显示明确未回复状态）。
+- **验证状态**：`./gradlew assembleDebug lintDebug` → **BUILD SUCCESSFUL，lint 0 errors / 39 warnings / 12 hints**；无 `material3`/`material.icons` 引用。服务端 API 契约测试（邮箱注册白名单/重复/登录、`profile_completed` + avatar 附件、好友申请/接受、虚拟联系人策略/按好友覆盖/代发/记忆/蒸馏/运行/沙箱 stub 503 与真实 Docker start/exec/logs/stop、群/朋友圈/媒体上传、sync bootstrap/events、WS 101 + connected 帧、IM token）全部通过。**emulator-5554 端到端实测与截图待 owner 允许后执行**（清单见 `~/orca-artifacts/zakchat-p3/VERIFY_CHECKLIST.md`）。

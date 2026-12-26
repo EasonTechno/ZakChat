@@ -15,6 +15,7 @@ use zakchat_server::realtime::{
 use zakchat_server::repos::Repos;
 use zakchat_server::routes::build_router;
 use zakchat_server::services::reply::{StubReplyEngine, ToolRegistry};
+use zakchat_server::services::sandbox::UnimplementedSandboxOrchestrator;
 use zakchat_server::state::AppState;
 use zakchat_server::storage::{ObjectStorage, S3Presigner};
 use zakchat_server::workers::spawn_workers;
@@ -62,6 +63,7 @@ async fn main() -> Result<()> {
         ws_hub,
         Arc::new(StubReplyEngine),
         Arc::new(ToolRegistry::default()),
+        Arc::new(UnimplementedSandboxOrchestrator),
     ));
     let cancel = CancellationToken::new();
     let worker_handles = spawn_workers(state.clone(), cancel.clone());

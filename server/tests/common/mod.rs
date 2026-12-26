@@ -15,6 +15,7 @@ use zakchat_server::realtime::{HubTransport, RealtimeTransport, WsHub};
 use zakchat_server::repos::Repos;
 use zakchat_server::routes::build_router;
 use zakchat_server::services::reply::{ReplyEngine, StubReplyEngine, ToolRegistry};
+use zakchat_server::services::sandbox::UnimplementedSandboxOrchestrator;
 use zakchat_server::state::AppState;
 use zakchat_server::storage::S3Presigner;
 
@@ -53,6 +54,7 @@ pub async fn build_test_app(config: Config, engine: Arc<dyn ReplyEngine>) -> Tes
         ws_hub,
         engine,
         Arc::new(ToolRegistry::default()),
+        Arc::new(UnimplementedSandboxOrchestrator),
     ));
     let router = build_router(state.clone());
     TestApp { state, router }

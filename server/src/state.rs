@@ -9,6 +9,7 @@ use crate::config::Config;
 use crate::realtime::{RealtimeTransport, WsHub};
 use crate::repos::Repos;
 use crate::services::reply::{ReplyEngine, ToolRegistry};
+use crate::services::sandbox::SandboxOrchestrator;
 use crate::storage::ObjectStorage;
 
 pub struct AppState {
@@ -21,6 +22,8 @@ pub struct AppState {
     pub ws_hub: Arc<WsHub>,
     pub reply_engine: Arc<dyn ReplyEngine>,
     pub tools: Arc<ToolRegistry>,
+    /// Docker/Pi sandbox lifecycle port (P1 = `UnimplementedSandboxOrchestrator`).
+    pub sandbox_orchestrator: Arc<dyn SandboxOrchestrator>,
 }
 
 impl AppState {
@@ -34,6 +37,7 @@ impl AppState {
         ws_hub: Arc<WsHub>,
         reply_engine: Arc<dyn ReplyEngine>,
         tools: Arc<ToolRegistry>,
+        sandbox_orchestrator: Arc<dyn SandboxOrchestrator>,
     ) -> Self {
         let jwt = JwtService::new(
             &config.jwt_secret,
@@ -50,6 +54,7 @@ impl AppState {
             ws_hub,
             reply_engine,
             tools,
+            sandbox_orchestrator,
         }
     }
 }

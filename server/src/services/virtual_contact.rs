@@ -1336,22 +1336,17 @@ pub async fn list_run_events(
 }
 
 // ---------------------------------------------------------------------------
-// Sandbox status/logs (Docker orchestration is P2: start/stop/exec return 503)
+// Sandbox status/logs + orchestration port (P2 Docker/Pi runtime; P1 port is
+// `UnimplementedSandboxOrchestrator`, so mutations return 503 sandbox_unavailable)
 // ---------------------------------------------------------------------------
-pub async fn sandbox_status(
-    state: &AppState,
-    caller: &User,
+fn sandbox_status_from_session(
     contact_id: Uuid,
-) -> AppResult<SandboxStatusView> {
-    owner_guard(state, caller, contact_id).await?;
+    session: Option<SandboxSession>,
+    default_image: &str,
+    idle: i64,
+) -> SandboxStatusView {
     let container_name = format!("zakchat-vc-{contact_id}");
-    let idle = state.config.sandbox_idle_timeout_secs;
-    match state
-        .repos
-        .virtual_contacts
-        .latest_sandbox_session(contact_id)
-        .await?
-    {
+    match session {
         Some(session) => {
             let status = match session.status {
                 SandboxSessionStatus::Starting => "starting",
@@ -1360,7 +1355,7 @@ pub async fn sandbox_status(
                 SandboxSessionStatus::Failed => "failed",
                 SandboxSessionStatus::Removed => "removed",
             };
-            Ok(SandboxStatusView {
+            SandboxStatusView {
                 contact_id,
                 session_id: Some(session.id),
                 container_name: session.container_name,
@@ -1371,33 +1366,65 @@ pub async fn sandbox_status(
                 last_active_at: Some(session.last_active_at),
                 stopped_at: session.stopped_at,
                 idle_timeout_seconds: idle,
-            })
+            }
         }
-        None => Ok(SandboxStatusView {
+        None => SandboxStatusView {
             contact_id,
             session_id: None,
             container_name,
-            image: Some(state.config.sandbox_image.clone()),
+            image: Some(default_image.to_string()),
             status: "not_created".to_string(),
             stop_reason: None,
             started_at: None,
             last_active_at: None,
             stopped_at: None,
             idle_timeout_seconds: idle,
-        }),
+        },
     }
 }
 
-async fn sandbox_write_guard(
+pub async fn sandbox_status(
     state: &AppState,
     caller: &User,
     contact_id: Uuid,
 ) -> AppResult<SandboxStatusView> {
+    owner_guard(state, caller, contact_id).await?;
+    let session = state
+        .repos
+        .virtual_contacts
+        .latest_sandbox_session(contact_id)
+        .await?;
+    Ok(sandbox_status_from_session(
+        contact_id,
+        session,
+        &state.config.sandbox_image,
+        state.config.sandbox_idle_timeout_secs,
+    ))
+}
+
+/// Owner + tombstone check shared by sandbox mutations; returns the image to
+/// launch (latest session image, or `SANDBOX_IMAGE` default).
+async fn sandbox_write_guard(
+    state: &AppState,
+    caller: &User,
+    contact_id: Uuid,
+) -> AppResult<String> {
     let (user, _) = owner_guard(state, caller, contact_id).await?;
     ensure_not_deleted(&user)?;
-    Err(AppError::sandbox_unavailable(
-        "沙箱 Docker 编排将在 P2 接入（当前为接口占位）",
-    ))
+    let image = state
+        .repos
+        .virtual_contacts
+        .latest_sandbox_session(contact_id)
+        .await?
+        .and_then(|s| {
+            if s.status == SandboxSessionStatus::Removed {
+                None
+            } else {
+                Some(s.image)
+            }
+        })
+        .unwrap_or_else(|| state.config.sandbox_image.clone());
+    Ok(image)
 }
 
 pub async fn sandbox_start(
@@ -1405,21 +1432,35 @@ pub async fn sandbox_start(
     caller: &User,
     contact_id: Uuid,
 ) -> AppResult<SandboxStatusView> {
-    sandbox_write_guard(state, caller, contact_id).await
+    let image = sandbox_write_guard(state, caller, contact_id).await?;
+    state.sandbox_orchestrator.start(contact_id, &image).await?;
+    sandbox_status(state, caller, contact_id).await
 }
+
 pub async fn sandbox_stop(
     state: &AppState,
     caller: &User,
     contact_id: Uuid,
 ) -> AppResult<SandboxStatusView> {
-    sandbox_write_guard(state, caller, contact_id).await
+    let _image = sandbox_write_guard(state, caller, contact_id).await?;
+    state
+        .sandbox_orchestrator
+        .stop(contact_id, SandboxStopReason::Manual)
+        .await?;
+    sandbox_status(state, caller, contact_id).await
 }
+
 pub async fn sandbox_restart(
     state: &AppState,
     caller: &User,
     contact_id: Uuid,
 ) -> AppResult<SandboxStatusView> {
-    sandbox_write_guard(state, caller, contact_id).await
+    let image = sandbox_write_guard(state, caller, contact_id).await?;
+    state
+        .sandbox_orchestrator
+        .restart(contact_id, &image)
+        .await?;
+    sandbox_status(state, caller, contact_id).await
 }
 pub async fn sandbox_exec(
     state: &AppState,
@@ -1440,9 +1481,12 @@ pub async fn sandbox_exec(
             ));
         }
     }
-    Err(AppError::sandbox_unavailable(
-        "沙箱命令执行将在 P2 接入（当前为接口占位）",
-    ))
+    let timeout_ms = req.timeout_ms.unwrap_or(30_000) as u64;
+    let result = state
+        .sandbox_orchestrator
+        .exec(contact_id, &req.command, timeout_ms)
+        .await?;
+    Ok(serde_json::to_value(result)?)
 }
 
 pub async fn list_sandbox_logs(

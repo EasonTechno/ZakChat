@@ -8,11 +8,25 @@ MobileIMSDK Java 网关仅作 S2C 唤醒 sidecar；保留 `RealtimeTransport` �
 - `config`、`error`（统一 `ErrorEnvelope` + `request_id`）、`auth`（Argon2id、access JWT、refresh 轮换/重用检测、设备级 IM JWT）、`validation`、`cursor`
 - `migrations/20261226000001_init.sql`：与 `docs/data-model.md` 对齐的 **26 张表 + 20 个 ENUM**（pgvector / pg_trgm）
 - `models/`、`repos/`（`traits.rs` + `pg.rs` + `memory.rs`：生产用 PostgreSQL，测试用同构内存实现）
-- `services/`：auth/user/friend/conversation/message/group/moment/media/virtual_contact/sync/reply
+- `services/`：auth/user/friend/conversation/message/group/moment/media/virtual_contact/sync/reply/pi/sandbox（`pi.rs` = Pi agent CLI 适配器契约，`sandbox.rs` = 沙箱编排接口占位）
 - `realtime/`：`RealtimeTransport`（`HubTransport` = WS 开发通道；`SidecarTransport` = MobileIMSDK `/internal/push` 桥）
 - `workers/reply_worker.rs`：消费 `vc_triggers` → `ReplyEngine`（P1 为 `StubReplyEngine`，不产生假数据）
 - `storage/`：S3 SigV4 预签名（MinIO / S3，PUT 直传 + GET 短时签名）
 - `routes/`：OpenAPI 全部 85 个 operation 的路由 + `/healthz` `/readyz` `/metrics`
+
+## P0 owner 决策落地（2026-12-26，仅服务端）
+
+1. **实时方案 A 确认**：Android 使用 MobileIMSDK 官方 SDK，Java/Netty sidecar 仅作 S2C 唤醒；Rust REST + PostgreSQL
+   + `sync_events` 游标为唯一真相源。服务端已保留 `RealtimeTransport` 抽象（`HubTransport` WS 开发通道 +
+   `SidecarTransport` 调 sidecar `/internal/push`），业务写入只依赖 REST/Postgres，不依赖任何 IM SDK 语义。
+2. **Pi 运行时 = 现成 agent CLI（Claude Code / OpenCode 等，P2 选型）**：P1 不内置/不启动任何 CLI，只固化
+   `services/pi.rs` 的适配器契约（`PiRunRequest` → `PiRunEvent` NDJSON 事件流 → `PiRunResult`，`allow_tools=false`
+   时 `tools` 必为空；`PlaceholderPiAdapter` 返回 `NotConfigured`，经 `PiReplyEngine` 映射为 `NoReply`，不产生假数据）
+   与 `services/sandbox.rs` 的 `SandboxOrchestrator` 端口（`start/stop/restart/exec/remove`，P1 实现
+   `UnimplementedSandboxOrchestrator` 统一返回 `503 sandbox_unavailable`）。P2 只需注入真实 `PiAdapter` 与
+   `SandboxOrchestrator`，worker/触发器/策略/同步链路不变。
+3. **G1 图片编辑（mochi 壳 + 自写画布）与 G2 Coil（仅图片加载基础设施）均为客户端决策**，服务端只需继续提供
+   `POST /api/v1/media/uploads` 预签名上传、`complete` 与 DTO 内短时签名 URL，无额外改动。
 
 ## 快速开始
 
@@ -149,9 +163,11 @@ REST 写事务 ──► sync_events（权威增量流，GET /api/v1/sync/events
   - P1 `StubReplyEngine` 返回 `NoReply` → trigger `skipped`，**不写任何假回复/假 Run**；
   - 真实引擎返回 `Reply` → 创建 `vc_runs` + `vc_run_events`，写回 `source='ai', sender_id=contact,
     client_msg_id=run_id` 消息 + sync + 实时唤醒，Run/Trigger `succeeded`；异常按 `attempt` 重试至 `REPLY_MAX_ATTEMPTS` 后 `failed`，绝不写半截回复。
-  P2：Redis Stream 入队/防抖合并/全局串行锁/沙箱 Pi runtime/SSE 流式事件/记忆抽取任务。
+  P2：Redis Stream 入队/防抖合并/全局串行锁/沙箱 Pi runtime（现成 agent CLI 经 `PiAdapter`/`PiReplyEngine` 接入）/
+  SSE 流式事件/记忆抽取任务。
 - 沙箱：`sandbox_sessions`/`sandbox_logs` 表与 `GET /sandbox`、`GET /sandbox/logs` 查询已实现；`start/stop/restart/exec`
-  在 P1 返回 503 `sandbox_unavailable` 占位（Docker orchestrator 属 P2），日志/会话记录可通过仓储层或 P2 worker 写入。
+  通过 `SandboxOrchestrator` 端口调用，P1 注入 `UnimplementedSandboxOrchestrator` 统一返回 503 `sandbox_unavailable`
+  占位（P2 实现 Docker/Pi orchestrator，Pi runtime 使用现成 agent CLI）；日志/会话记录可通过仓储层或 P2 worker 写入。
 
 ## 与 `docs/openapi.yaml` 的已知差异 / P1 简化（P2 待办）
 

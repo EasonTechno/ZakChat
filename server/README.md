@@ -10,16 +10,17 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
   （`SANDBOX_RUNNER=docker|local|stub`）
 - `src/bin/zakchat_gateway.rs`：`zakchat-gateway` 二进制（宿主 `sandbox-gateway`：HTTP :8090 + 正向代理 :3128）
 - `config`、`error`（统一 `ErrorEnvelope` + `request_id`，含 `BadRequestCode` 400 稳定错误码）、`auth`（Argon2id、access JWT、refresh 轮换/重用检测、设备级 `typ=im` JWT 且校验 `sub == u<uid>d<sha256(did)[..12]>`、邮箱注册/登录）、`validation`（邮箱格式/域名白名单/avatar_url）、`cursor`
-- `migrations/20261226000001_init.sql`：与 `docs/data-model.md` 对齐的 **26 张表 + 20 个 ENUM**（pgvector / pg_trgm）
+- `migrations/20261226000001_init.sql`：与 `docs/data-model.md` 对齐的初始 **26 张表 + 20 个 ENUM**（pgvector / pg_trgm；migration 004 另增 `email_codes` + `email_code_purpose`，共 27 业务表/21 ENUM）
 - `migrations/20261226000002_p2_runtime.sql`：P2 内部增量（`vc_triggers.available_at` 重试/退避调度与索引；不改变文档表结构）
 - `migrations/20261226000003_email_auth.sql`：邮箱注册/登录与资料完成度（`email`/`avatar_url` 兼容列、`IF NOT EXISTS` 安全补列、邮箱小写回填与唯一索引、放宽 `users_shape` 允许 `username=NULL` + `email` 真人账号、`users_email_lowercase`/`users_avatar_url_len` 约束）
+- `migrations/20261226000004_email_codes.sql`：邮箱验证码表 `email_codes` + `email_code_purpose` ENUM（`register` / `reset_password`）与查询/限流索引；只存 SHA-256，无明文验证码
 - `models/`、`repos/`（`traits.rs` + `pg.rs` + `memory.rs`：生产 PostgreSQL，测试同构内存实现）
-- `services/`：auth/user/friend/conversation/message/group/moment/media/virtual_contact/sync/reply/pi/pi_cli/sandbox/sandbox_docker/sandbox_proxy/sandbox_token/vc_queue
+- `services/`：auth/user/friend/conversation/message/group/moment/media/virtual_contact/sync/reply/pi/pi_cli/sandbox/sandbox_docker/sandbox_proxy/sandbox_token/vc_queue/mail（Resend）/email_code（验证码/找回密码）
 - `gateway/`：宿主 `sandbox-gateway`（`mod.rs` HTTP 端点 + `proxy.rs` 白名单正向代理）
 - `realtime/`：`RealtimeTransport`（`HubTransport` WS 开发通道；`SidecarTransport` MobileIMSDK `/internal/push` + `/internal/kick`）
 - `workers/`：`ReplyWorker`（防抖合并/串行/幂等/策略复查/退避重试/工具记忆）、`DistillationWorker`（异步人格蒸馏）、空闲沙箱回收
 - `storage/`：S3 SigV4 预签名（MinIO / S3，PUT 直传 + GET 短时签名）
-- `routes/`：OpenAPI 全部 85 个 operation 路由 + `/healthz` `/readyz` `/metrics`
+- `routes/`：OpenAPI 全部 88 个 operation 路由 + `/healthz` `/readyz` `/metrics`
 
 ## P0 owner 决策 + P2 落地
 
@@ -69,6 +70,33 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
 - **迁移兼容**：`init` 已含 `users.email` + `users_email_key`；`20261226000003_email_auth.sql` 使用 `IF NOT EXISTS` 补列/索引并可重复应用在
   已有库，新增 `users.avatar_url`，回填小写邮箱并重建 `users_shape`（允许 email-only 真人账号），虚拟联系人约束保持 `username/email/password_hash` 全 NULL。
 
+## 邮箱验证码与找回密码（Resend）
+
+- **发信适配**：`services/mail.rs` 定义 `EmailSender` trait 与 `ResendEmailSender`（`POST {RESEND_API_URL}`，默认
+  `https://api.resend.com/emails`；Header `Authorization: Bearer <RESEND_API_KEY>`；body `{from,to,subject,html,text}`）；
+  `MAIL_FROM` 默认 `ZakChat <no-reply@send.imnzak.cn>`；`RESEND_API_KEY` 仅在进程配置内使用，不写仓库/日志；测试可注入 fake
+  `EmailSender` 或将 `RESEND_API_URL` 指向本地 mock。邮件模板为注册/重置密码两套主题（ZakChat 品牌、主色 `#3F6AE0`、
+  背景 `#F4F6FB`、白色圆角卡片、表格 + inline CSS 兼容 QQ 邮箱/Gmail/Outlook、无外链图片/SVG/JS），同时输出结构化纯文本；
+  内容含 6 位码、10 分钟有效、请勿转告他人、非本人忽略、发件域名 `send.imnzak.cn` 与 ZakChat 团队。
+- **验证码**：`email_codes` 表（migration 004）；6 位数字密码学随机（`rand::thread_rng`），只存 SHA-256；TTL 10 分钟
+  （`expires_in=600`），单次消费，最多 5 次尝试；同邮箱 60s 冷却 + 每小时 ≤10 次；带 `X-Forwarded-For`/`X-Real-IP` 时
+  每 IP 每小时 ≤30 次；超限返回 **429 `rate_limited`**，带 `Retry-After` 响应头与 `error.details.retry_after`（秒）。
+- **接口**：
+  - `POST /api/v1/auth/email-code {email, purpose}`（`register` | `reset_password`）→ `202 {sent:true, expires_in:600, resend_after:60}`。
+    `register` 校验邮箱格式 + 主流域名白名单（`email_domain_not_allowed` 400）+ 未注册（409 `email_taken`）后发信；
+    `reset_password` 对不存在/虚拟/已注销邮箱写入不可投递 decoy 行、返回相同 202（`sent:true`）且不调用发信（防枚举，
+    冷却/小时限额行为也一致）。
+  - `POST /api/v1/auth/password/forgot {email}`：等价 `email-code reset_password`，恒 202 防枚举，仅存在有效真人账号才发信。
+  - `POST /api/v1/auth/password/reset {email, code, new_password}`：校验并消费 `reset_password` 码 → 更新 `password_hash` →
+    吊销该用户全部 refresh-token 会话（`password_reset`）→ **204**；旧密码/旧 refresh token 立即失效。
+  - `POST /api/v1/auth/register`：`MAIL_ENABLED=true` 时必须提供 `code`（缺失 400 `code_required`；错误 400 `code_invalid` /
+    `code_expired` / `code_too_many_attempts`），校验消费后才创建账号；`MAIL_ENABLED=false` 时忽略 `code`（旧测试/本地兼容）。
+- **错误码**：`code_required`、`code_invalid`、`code_expired`、`code_too_many_attempts`（400）；`rate_limited`（429 + retry_after）；
+  `mail_disabled`（503，`MAIL_ENABLED=false` 调验证码接口）、`mail_not_configured`（503，缺 `RESEND_API_KEY`）、
+  `mail_send_failed`（503，Resend 网络/非 2xx）。
+- **开关**：`MAIL_ENABLED` 默认 **false**（未配置密钥的本地/测试/旧流程兼容）；生产需显式设 `true` 并提供 `RESEND_API_KEY`。
+  设置 `RESEND_API_URL` 可指向本地 mock 做端到端测试。
+
 ## 快速开始
 
 ```sh
@@ -107,8 +135,8 @@ curl -s http://localhost:8090/internal/sandbox/v1/healthz   # {"service":"sandbo
 ## 迁移
 
 - `cargo run -- --migrate` 仅执行迁移后退出；正常启动按 `DATABASE_AUTO_MIGRATE` 执行。
-- P2 空库重放已在 PostgreSQL 16 + pgvector 上验证：**27 张表**（26 业务表 + `_sqlx_migrations`），
-  `_sqlx_migrations` 含 `20261226000001 init`、`20261226000002 p2 runtime`；重复启动幂等。
+- P2 空库重放已在 PostgreSQL 16 + pgvector 上验证（含后续 migration 后共 **28 张表** = 27 业务表 + `_sqlx_migrations`）：
+  `_sqlx_migrations` 含 `20261226000001 init`、`20261226000002 p2 runtime`、`20261226000003 email auth`、`20261226000004 email codes`；重复启动幂等。
 
 ## 测试与校验
 
@@ -121,6 +149,10 @@ cargo build --bins             # zakchat-server + zakchat-gateway
 
 测试覆盖（在 P1 85 路由/鉴权/好友/会话/媒体/朋友圈/群/同步基础上新增 P2）：
 
+- `email_code_flow.rs`：验证码生成/邮件模板（品牌、两套主题、code、10 分钟、忽略、域名、无外链）、Resend mock HTTP 断言
+  （from/to/subject/html+text 含 code、Authorization Bearer 来自 `RESEND_API_KEY`、失败不泄密钥）、注册需码/缺码/错码/过期/
+  5 次尝试上限/重放、同邮箱 60s 冷却 + 每小时 10 次 + IP 30 次限流（429 Retry-After）、找回密码全流程（重置后旧密码与旧
+  refresh token 失效、新密码可登录）、未知邮箱防枚举与 decoy 限流一致、`MAIL_ENABLED=false` 兼容与 `mail_*` 错误。
 - `email_auth_flow.rs`：邮箱注册归一化（大小写/空白）、全部主流域名白名单、非白名单 400 `domain_not_allowed`、重复邮箱 409
   `email_taken`、格式 422、兼容 username、邮箱/identifier/username 登录与统一错误、refresh/me 返回 `email`/`profile_completed`、
   `/users/{id}` 不泄邮箱、`PATCH /me` 设置/清除 `avatar_url` 与 `avatar_attachment_id`、`profile_completed` 全流程、虚拟联系人不可登录。
@@ -153,6 +185,10 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
 | `DATABASE_URL` / `DATABASE_AUTO_MIGRATE` / `DATABASE_MAX_CONNECTIONS` | PostgreSQL（pgvector + pg_trgm） |
 | `JWT_SECRET`（≥32） / `ACCESS_TOKEN_TTL_SECS` / `REFRESH_TOKEN_TTL_DAYS` | access JWT；refresh 轮换 + family 重用吊销 |
 | `AUTH_EMAIL_DOMAINS` | 邮箱注册域名白名单（逗号分隔；默认 16 个主流邮箱域名） |
+| `MAIL_ENABLED` | 是否启用邮箱验证码/找回密码发信（默认 false；生产 true；false 时注册无需 code，验证码接口返回 503 `mail_disabled`） |
+| `RESEND_API_KEY` | Resend API Key（仅环境变量；不写仓库/日志；缺失时发信返回 503 `mail_not_configured`） |
+| `MAIL_FROM` | 发件人，默认 `ZakChat <no-reply@send.imnzak.cn>`（已验证域名 `send.imnzak.cn`） |
+| `RESEND_API_URL` | 可选，默认 `https://api.resend.com/emails`；测试可指向本地 mock |
 | `IM_JWT_SECRET`（≥32） / `IM_HOST` / `IM_TCP_PORT` / `IM_USE_TLS` | 设备级 `im_user_id` + `typ=im` JWT 24h |
 | `IM_SIDECAR_URL` / `INTERNAL_TOKEN` / `SIDECAR_RETRY_ATTEMPTS` / `SIDECAR_RETRY_BASE_MS` | MobileIMSDK sidecar 桥 + 重试 |
 | `REDIS_URL`（可选） / `VC_TRIGGER_STREAM` / `VC_DISTILL_STREAM` / `VC_CONTACT_LOCK_TTL_SECS` | P2 队列/锁；未设时 DB 轮询 + 进程内锁兜底 |
@@ -177,7 +213,7 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
 `attachments`、`moments`、`moments_media`、`moment_likes`、`moment_comments`、`virtual_contacts`、
 `virtual_contact_policies`、`memories`、`persona_distillations`、`vc_runs`、`vc_triggers`、`vc_run_events`、
 `vc_audit_logs`、`sandbox_sessions`、`sandbox_logs`、`sync_events`。
-（P2 迁移仅新增 `vc_triggers.available_at` 及查询索引；`20261226000003_email_auth.sql` 在 `users` 上补充 `email`/`avatar_url` 兼容列与约束、放宽 `users_shape` 允许 email-only 真人账号，均不改 26 张业务表集合。）
+（P2 迁移新增 `vc_triggers.available_at` 及索引；`20261226000003_email_auth.sql` 在 `users` 上补充 `email`/`avatar_url` 兼容列与约束；`20261226000004_email_codes.sql` 新增 `email_codes` 表与 `email_code_purpose` ENUM，当前共 27 张业务表。）
 
 ## 错误与约定
 
@@ -187,6 +223,8 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
   `invalid_internal_token`、`internal_auth_not_configured`。
 - 邮箱/资料：`email_domain_not_allowed`（400）、`email_taken`（409，忽略大小写重复）、`validation_error`（422，邮箱格式/avatar_url 等）、
   登录统一 `invalid_credentials`（401）、虚拟账号 `virtual_login_forbidden`（403）。
+- 验证码/邮件：`code_required` / `code_invalid` / `code_expired` / `code_too_many_attempts`（400）、`rate_limited`（429，
+  `Retry-After` + `details.retry_after`）、`mail_disabled` / `mail_not_configured` / `mail_send_failed`（503）。
 - `ReplyWorker` 失败错误码分类：`sandbox_unavailable` / `llm_timeout` / `llm_rate_limited` / `llm_error`。
 
 ## 实时通道与 MobileIMSDK sidecar（方案 A）

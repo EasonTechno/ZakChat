@@ -37,12 +37,14 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.data.model.ConversationKind
+import com.zakchat.android.data.model.FriendRequestStatus
 import com.zakchat.android.data.model.ME_ID
 import com.zakchat.android.data.model.MemorySource
 import com.zakchat.android.data.model.Message
 import com.zakchat.android.data.model.ReplyStyle
 import com.zakchat.android.data.model.VirtualContact
 import com.zakchat.android.data.model.VirtualLogKind
+import com.zakchat.android.data.model.VirtualRequestDirection
 import com.zakchat.android.domain.Passcode
 import com.zakchat.android.domain.VirtualContactEngine
 import com.zakchat.android.ui.glue.LocalGraph
@@ -566,8 +568,10 @@ fun VirtualControlPanelScreen(virtualId: String) {
     val toast = LocalToast.current
     val scope = rememberCoroutineScope()
     val virtuals by graph.virtualContacts.virtualContacts.collectAsState()
+    val contacts by graph.contacts.contacts.collectAsState()
     val memoriesAll by graph.virtualContacts.memories.collectAsState()
     val logsAll by graph.virtualContacts.logs.collectAsState()
+    val socialRequests by graph.virtualSocial.requests.collectAsState()
     val virtual = virtuals.firstOrNull { it.id == virtualId }
     if (virtual == null) {
         MochiLazyCompactTitleScaffold(title = "控制面板", navigationIcon = { MochiBackButton() }) {
@@ -587,6 +591,18 @@ fun VirtualControlPanelScreen(virtualId: String) {
     var logFilterName by rememberSaveable(virtual.id) { mutableStateOf<String?>(null) }
     var impersonationText by rememberSaveable(virtual.id) { mutableStateOf("") }
     var confirmClearLogs by remember { mutableStateOf(false) }
+    var friendRequestName by rememberSaveable(virtual.id) { mutableStateOf("") }
+    var friendRequestNote by rememberSaveable(virtual.id) { mutableStateOf("") }
+    var sendingFriendRequest by remember { mutableStateOf(false) }
+    val virtualFriends = remember(contacts, virtuals, virtual.id) { graph.virtualSocial.friendsOf(virtual.id) }
+    val virtualRequests = socialRequests.filter { it.virtualId == virtual.id }
+
+    LaunchedEffect(virtual.id, tab) {
+        if (tab == 1 || tab == 2) {
+            graph.virtualSocial.refreshFriends(virtual.id)
+            graph.virtualSocial.refreshRequests(virtual.id)
+        }
+    }
 
     fun togglePolicy(updated: VirtualContact, description: String) {
         scope.launch {
@@ -623,7 +639,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
     ) {
         item(key = "panel-tabs") {
             MochiTabRow(
-                tabs = persistentListOf("策略", "代发", "记忆", "日志", "沙箱"),
+                tabs = persistentListOf("策略", "代发", "好友", "记忆", "日志", "沙箱"),
                 selectedIndex = tab,
                 onSelect = { tab = it },
                 modifier = Modifier.fillMaxWidth(),
@@ -710,8 +726,24 @@ fun VirtualControlPanelScreen(virtualId: String) {
             }
 
             1 -> {
+                item(key = "impersonation-pov") {
+                    MochiListSection(
+                        header = "代发模式（虚拟联系人视角）",
+                        footer = "使用「${virtual.name}」的好友列表与聊天列表，界面与正常聊天完全一样；发出的消息以虚拟联系人身份落库并标记 impersonation，不触发 AI 回复。",
+                    ) {
+                        MochiListRow(
+                            title = "以 ${virtual.name} 的视角使用 ZakChat",
+                            subtitle = "${virtualFriends.size} 位好友 · 与正常聊天同一套会话页",
+                            leading = { MochiLucideIcon("user-round-check") },
+                        )
+                        MochiListButton(
+                            text = "进入代发模式",
+                            onClick = { nav.push(Routes.virtualActAs(virtual.id)) },
+                        )
+                    }
+                }
                 item(key = "impersonation-switch") {
-                    MochiListSection(header = "代发", footer = "开启后可在下方直接以该联系人身份发送消息，发送后气泡标记「代它说话」，并写入记忆与日志。") {
+                    MochiListSection(header = "快捷代发", footer = "开启后可在下方直接以该联系人身份向其自身会话发送消息，发送后气泡标记「代它说话」，并写入记忆与日志。") {
                         MochiListRow(
                             title = "代它说话",
                             subtitle = "允许以该联系人身份发送消息",
@@ -757,6 +789,187 @@ fun VirtualControlPanelScreen(virtualId: String) {
             }
 
             2 -> {
+                val incomingPending = virtualRequests.filter {
+                    it.direction == VirtualRequestDirection.Incoming && it.status == FriendRequestStatus.Pending
+                }
+                val outgoingRequests = virtualRequests.filter { it.direction == VirtualRequestDirection.Outgoing }
+                val handledIncoming = virtualRequests.filter {
+                    it.direction == VirtualRequestDirection.Incoming && it.status != FriendRequestStatus.Pending
+                }
+                item(key = "virtual-friends-list") {
+                    MochiListSection(
+                        header = "好友列表（${virtualFriends.size}）",
+                        footer = "请求服务端虚拟联系人视角好友列表（/virtual-contacts/{id}/friends）；离线时回落为本机联系人。",
+                    ) {
+                        if (virtualFriends.isEmpty()) {
+                            MochiListRow(
+                                title = "还没有好友",
+                                subtitle = "在下方通过申请或主动加好友后会出现在这里",
+                                leading = { MochiLucideIcon("users-round") },
+                            )
+                        } else {
+                            virtualFriends.forEach { friend ->
+                                MochiListRow(
+                                    title = friend.name,
+                                    subtitle = friend.subtitle.ifBlank { if (friend.isVirtual) "虚拟联系人" else "好友" },
+                                    leading = { MochiAvatarFor(friend.name, friend.avatarPath, 36.dp) },
+                                    trailing = if (friend.isVirtual) {
+                                        { MochiListStatusChip(text = "虚拟联系人") }
+                                    } else {
+                                        null
+                                    },
+                                    chevron = true,
+                                    onClick = {
+                                        scope.launch {
+                                            val conversation = graph.chat.ensureConversation(
+                                                kind = if (friend.isVirtual) ConversationKind.Virtual else ConversationKind.Direct,
+                                                peerId = friend.id,
+                                                title = friend.name,
+                                                avatarPath = friend.avatarPath,
+                                                impersonatorId = virtual.id,
+                                            )
+                                            nav.push(Routes.chat(conversation.id))
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+                item(key = "virtual-friend-requests") {
+                    MochiListSection(
+                        header = "好友申请",
+                        footer = if (incomingPending.isEmpty()) {
+                            "暂无待处理的好友申请；服务端按虚拟联系人身份同步后会自动出现在这里。"
+                        } else {
+                            "以「${virtual.name}」身份通过或拒绝收到的申请（服务端好友接口）。"
+                        },
+                    ) {
+                        if (incomingPending.isEmpty()) {
+                            MochiListRow(
+                                title = "暂无待处理的申请",
+                                subtitle = "收到的好友申请会显示在这里",
+                                leading = { MochiLucideIcon("inbox") },
+                            )
+                        } else {
+                            incomingPending.forEach { request ->
+                                MochiListRow(
+                                    title = request.name,
+                                    subtitle = request.note.ifBlank { "请求添加为好友" },
+                                    leading = { MochiAvatarFor(request.name, null, 36.dp) },
+                                    trailing = {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            MochiButton(
+                                                onClick = {
+                                                    scope.launch {
+                                                        val result = graph.virtualSocial.respondRequest(request.id, true)
+                                                        result.onSuccess {
+                                                            graph.contacts.ensureContact(request.name, request.note)
+                                                            toast.show("已通过「${request.name}」的好友申请")
+                                                        }.onFailure { toast.show(authErrorMessage(it)) }
+                                                    }
+                                                },
+                                                minHeight = 36.dp,
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                            ) {
+                                                Text("通过")
+                                            }
+                                            MochiButton(
+                                                onClick = {
+                                                    scope.launch {
+                                                        val result = graph.virtualSocial.respondRequest(request.id, false)
+                                                        result.onSuccess { toast.show("已拒绝「${request.name}」的申请") }
+                                                            .onFailure { toast.show(authErrorMessage(it)) }
+                                                    }
+                                                },
+                                                style = MochiButtonStyle.Tonal,
+                                                minHeight = 36.dp,
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                            ) {
+                                                Text("拒绝")
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                        outgoingRequests.forEach { request ->
+                            MochiListRow(
+                                title = request.name,
+                                subtitle = request.note.ifBlank { "我发出的好友申请" },
+                                leading = { MochiLucideIcon("send") },
+                                status = {
+                                    MochiListStatusChip(
+                                        text = request.status.label,
+                                        containerColor = if (request.status == FriendRequestStatus.Accepted) {
+                                            MochiTheme.colorScheme.primaryContainer
+                                        } else {
+                                            MochiTheme.colorScheme.secondaryContainer
+                                        },
+                                        contentColor = if (request.status == FriendRequestStatus.Accepted) {
+                                            MochiTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MochiTheme.colorScheme.onSecondaryContainer
+                                        },
+                                    )
+                                },
+                            )
+                        }
+                        handledIncoming.forEach { request ->
+                            MochiListRow(
+                                title = request.name,
+                                subtitle = request.note.ifBlank { "已处理的好友申请" },
+                                leading = { MochiAvatarFor(request.name, null, 36.dp) },
+                                status = { MochiListStatusChip(text = request.status.label) },
+                            )
+                        }
+                    }
+                }
+                item(key = "virtual-friend-add") {
+                    MochiListSection(
+                        header = "主动申请加好友",
+                        footer = "以「${virtual.name}」的身份调用服务端好友接口（/virtual-contacts/{id}/friend-requests）发送申请；离线或服务端未同步该契约时保存为待通过记录。",
+                    ) {
+                        MochiListTextFieldRow(
+                            value = friendRequestName,
+                            onValueChange = { friendRequestName = it.take(64) },
+                            label = "好友 ID",
+                            placeholder = "rain_id / 用户 ID / 昵称",
+                            enabled = !sendingFriendRequest,
+                        )
+                        MochiListTextFieldRow(
+                            value = friendRequestNote,
+                            onValueChange = { friendRequestNote = it.take(100) },
+                            label = "验证消息",
+                            placeholder = "可选",
+                            enabled = !sendingFriendRequest,
+                        )
+                    }
+                    Box(Modifier.fillMaxWidth().padding(top = 8.dp), contentAlignment = Alignment.Center) {
+                        MochiLoadingButton(
+                            onClick = {
+                                val target = friendRequestName.trim()
+                                if (target.isEmpty() || sendingFriendRequest) return@MochiLoadingButton
+                                sendingFriendRequest = true
+                                scope.launch {
+                                    val result = graph.virtualSocial.sendRequest(virtual.id, target, friendRequestNote)
+                                    sendingFriendRequest = false
+                                    result.onSuccess {
+                                        toast.show("已以 ${virtual.name} 身份发送好友申请")
+                                        friendRequestName = ""
+                                        friendRequestNote = ""
+                                    }.onFailure { toast.show(authErrorMessage(it)) }
+                                }
+                            },
+                            text = "以 ${virtual.name} 身份发送申请",
+                            loading = sendingFriendRequest,
+                            enabled = friendRequestName.isNotBlank() && !sendingFriendRequest,
+                        )
+                    }
+                }
+            }
+
+            3 -> {
                 val sourceFilter = when (memoryFilter) {
                     1 -> MemorySource.Manual
                     2 -> MemorySource.Impersonation
@@ -844,7 +1057,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                 }
             }
 
-            3 -> {
+            4 -> {
                 val allLogs = logsAll.filter { it.virtualId == virtual.id }.sortedBy { it.createdAt }
                 val selectedKind = logFilterName?.let { name -> VirtualLogKind.entries.firstOrNull { it.name == name } }
                 val kinds = allLogs.map { it.kind }.distinct()

@@ -52,7 +52,9 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
     val nav = LocalNav.current
     val toast = LocalToast.current
 
-    val conversations by graph.chat.conversations.collectAsState()
+    val allConversations by graph.chat.conversations.collectAsState()
+    // 代发视角（impersonatorId != null）的会话只在虚拟联系人视角聊天列表里显示，不混入主消息列表
+    val conversations = remember(allConversations) { allConversations.filter { it.impersonatorId == null } }
     val contacts by graph.contacts.contacts.collectAsState()
     val requests by graph.contacts.requests.collectAsState()
     val virtuals by graph.virtualContacts.virtualContacts.collectAsState()

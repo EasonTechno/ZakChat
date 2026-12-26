@@ -209,6 +209,9 @@ fun ChatScreen(conversationId: String) {
     val group = if (conversation.kind == ConversationKind.Group) groups.firstOrNull { it.id == conversation.groupId } else null
     val virtual = if (conversation.kind == ConversationKind.Virtual) virtuals.firstOrNull { it.id == conversation.peerId } else null
     val contact = if (conversation.kind == ConversationKind.Direct) contacts.firstOrNull { it.id == conversation.peerId } else null
+    val impersonator = remember(conversation.impersonatorId, virtuals) {
+        conversation.impersonatorId?.let { id -> virtuals.firstOrNull { it.id == id } }
+    }
 
     fun conversationLabel(conv: Conversation): Pair<String, String?> {
         val label = when (conv.kind) {
@@ -245,9 +248,10 @@ fun ChatScreen(conversationId: String) {
         ConversationKind.Virtual -> virtual?.avatarPath ?: conversation.avatarPath
         ConversationKind.Direct -> contact?.avatarPath ?: conversation.avatarPath
     }
-    val subtitle = when (conversation.kind) {
-        ConversationKind.Group -> if (groupDissolved) "${members.size} 人 · 已解散" else "${members.size} 人 · 群聊"
-        ConversationKind.Direct, ConversationKind.Virtual -> peerNote.ifBlank { "好友" }
+    val subtitle = when {
+        impersonator != null -> "以 ${impersonator.name} 身份 · 代发"
+        conversation.kind == ConversationKind.Group -> if (groupDissolved) "${members.size} 人 · 已解散" else "${members.size} 人 · 群聊"
+        else -> peerNote.ifBlank { "好友" }
     }
     val groupMemberNames = remember(members, group) {
         members.map { it.name }.ifEmpty { listOfNotNull(group?.name) }
@@ -348,6 +352,29 @@ fun ChatScreen(conversationId: String) {
             pending.isNotEmpty() -> MessageKind.File
             else -> MessageKind.Text
         }
+        if (impersonator != null) {
+            // 以虚拟联系人视角代发：senderId = 虚拟联系人、impersonation = true，不触发 AI 回复
+            scope.launch {
+                val sent = graph.engine.sendAsVirtualPov(
+                    virtualId = impersonator.id,
+                    conversationId = conversationId,
+                    text = text,
+                    attachments = pending,
+                    replyToId = reply?.id,
+                )
+                if (sent != null) {
+                    draft = ""
+                    replyToId = null
+                    mentionNames.clear()
+                    graph.chatDrafts.clear(conversationId)
+                    graph.chat.setDraft(conversationId, "")
+                    toast.show("已以 ${impersonator.name} 身份发送")
+                } else {
+                    toast.show("发送失败：虚拟联系人不存在")
+                }
+            }
+            return
+        }
         scope.launch {
             val sent = graph.chat.sendMessage(
                 conversationId = conversationId,
@@ -397,14 +424,27 @@ fun ChatScreen(conversationId: String) {
                     canSend = !groupDissolved && (draft.isNotBlank() || attachments.isNotEmpty()),
                     trayExpanded = trayExpanded && !groupDissolved,
                     onTrayExpandedChange = if (groupDissolved) null else { { trayExpanded = it } },
-                    replyBanner = replyTo?.let { reply ->
+                    replyBanner = if (impersonator != null || replyTo != null) {
                         {
-                            MochiComposerReplyBanner(
-                                sender = senderNameOf(reply, title),
-                                previewText = messagePreviewText(reply),
-                                onDismiss = { replyToId = null },
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                impersonator?.let { imp ->
+                                    MochiComposerReplyBanner(
+                                        sender = "正在以 ${imp.name} 身份发言",
+                                        previewText = "代发模式 · 消息以虚拟联系人身份落库，不触发 AI 回复",
+                                        onDismiss = { nav.pop() },
+                                    )
+                                }
+                                replyTo?.let { reply ->
+                                    MochiComposerReplyBanner(
+                                        sender = senderNameOf(reply, title),
+                                        previewText = messagePreviewText(reply),
+                                        onDismiss = { replyToId = null },
+                                    )
+                                }
+                            }
                         }
+                    } else {
+                        null
                     },
                     attachmentsRow = if (
                         attachments.isNotEmpty() || mentionNames.isNotEmpty() || (mentionActive && mentionSuggestions.isNotEmpty())
@@ -1235,7 +1275,11 @@ private fun MessageBubbleBlock(
     MochiMessageRow(
         outgoing = message.outgoing,
         position = position,
-        status = if (message.outgoing && isLastOutgoing) "已发送" else null,
+        status = if (message.outgoing && isLastOutgoing) {
+            if (message.impersonation) "代发 · ${message.senderName.ifBlank { "虚拟联系人" }}" else "已发送"
+        } else {
+            null
+        },
     ) {
         Column(
             horizontalAlignment = if (message.outgoing) Alignment.End else Alignment.Start,

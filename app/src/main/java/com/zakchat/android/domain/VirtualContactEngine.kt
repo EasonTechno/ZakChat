@@ -1,10 +1,12 @@
 package com.zakchat.android.domain
 
 import com.zakchat.android.AppGraph
+import com.zakchat.android.data.model.Attachment
 import com.zakchat.android.data.model.Conversation
 import com.zakchat.android.data.model.ConversationKind
 import com.zakchat.android.data.model.MemorySource
 import com.zakchat.android.data.model.Message
+import com.zakchat.android.data.model.MessageKind
 import com.zakchat.android.data.model.ReplyStyle
 import com.zakchat.android.data.model.VirtualContact
 import com.zakchat.android.data.model.VirtualLogKind
@@ -89,6 +91,46 @@ class VirtualContactEngine(private val graph: AppGraph) {
         )
         graph.virtualContacts.addMemory(virtual.id, "代它说话：$body", MemorySource.Impersonation)
         graph.virtualContacts.appendLog(virtual.id, VirtualLogKind.Impersonation, "以 ${virtual.name} 身份发送：${body.take(48)}")
+        return message
+    }
+
+    /**
+     * 以虚拟联系人视角（代发模式）在指定 POV 会话中发送消息：
+     * 消息 senderId = 虚拟联系人、impersonation = true，并以当前虚拟联系人好友身份落库；
+     * 不触发 AI 回复；同时记录记忆/日志，并尽力调用服务端 `/virtual-contacts/{id}/impersonate`。
+     */
+    suspend fun sendAsVirtualPov(
+        virtualId: String,
+        conversationId: String,
+        text: String,
+        attachments: List<Attachment> = emptyList(),
+        replyToId: String? = null,
+    ): Message? {
+        val virtual = graph.virtualContacts.virtualContacts.value.firstOrNull { it.id == virtualId } ?: return null
+        val body = text.trim()
+        if (body.isEmpty() && attachments.isEmpty()) return null
+        val kind = when {
+            attachments.any { it.isImage } -> MessageKind.Image
+            attachments.any { it.isAudio } -> MessageKind.Voice
+            attachments.isNotEmpty() -> MessageKind.File
+            else -> MessageKind.Text
+        }
+        val message = graph.chat.sendMessage(
+            conversationId = conversationId,
+            senderId = virtual.id,
+            senderName = virtual.name,
+            outgoing = true,
+            kind = kind,
+            text = body,
+            attachments = attachments,
+            replyToId = replyToId,
+            impersonation = true,
+        )
+        if (body.isNotEmpty()) {
+            graph.virtualContacts.addMemory(virtual.id, "代它说话：$body", MemorySource.Impersonation)
+            graph.virtualContacts.appendLog(virtual.id, VirtualLogKind.Impersonation, "以 ${virtual.name} 身份发送：${body.take(48)}")
+            runCatching { graph.api.impersonate(virtual.id, conversationId, body) }
+        }
         return message
     }
 

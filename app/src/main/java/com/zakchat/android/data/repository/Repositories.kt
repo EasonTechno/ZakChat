@@ -59,6 +59,7 @@ interface ChatRepository {
         groupId: String? = null,
         title: String,
         avatarPath: String? = null,
+        impersonatorId: String? = null,
     ): Conversation
 
     suspend fun sendMessage(

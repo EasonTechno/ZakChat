@@ -35,6 +35,7 @@ import com.zakchat.android.ui.screens.GroupMembersScreen
 import com.zakchat.android.ui.screens.GroupSettingsScreen
 import com.zakchat.android.ui.screens.HomeTab
 import com.zakchat.android.ui.screens.ImageEditorScreen
+import com.zakchat.android.ui.screens.ImpersonationScreen
 import com.zakchat.android.ui.screens.MeTab
 import com.zakchat.android.ui.screens.MessagesTab
 import com.zakchat.android.ui.screens.MomentComposeScreen
@@ -180,6 +181,8 @@ private fun ZakChatRoute(route: String) {
             VirtualUnlockScreen(virtualId = route.removePrefix("virtual/").removeSuffix("/unlock"))
         route.startsWith("virtual/") && route.endsWith("/panel") ->
             VirtualControlPanelScreen(virtualId = route.removePrefix("virtual/").removeSuffix("/panel"))
+        route.startsWith("virtual/") && route.endsWith("/actas") ->
+            ImpersonationScreen(virtualId = route.removePrefix("virtual/").removeSuffix("/actas"))
         route.startsWith("virtual/") && route.endsWith("/sandbox") ->
             VirtualSandboxScreen(virtualId = route.removePrefix("virtual/").removeSuffix("/sandbox"))
         route.startsWith("virtual/") -> VirtualContactProfileScreen(virtualId = route.removePrefix("virtual/"))

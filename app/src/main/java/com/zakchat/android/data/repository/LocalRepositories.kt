@@ -354,9 +354,10 @@ class LocalChatRepository(private val store: LocalStore, private val api: ZakCha
         groupId: String?,
         title: String,
         avatarPath: String?,
+        impersonatorId: String?,
     ): Conversation = locked {
         val existing = _conversations.value.firstOrNull { c ->
-            when (kind) {
+            c.impersonatorId == impersonatorId && when (kind) {
                 ConversationKind.Group -> c.kind == ConversationKind.Group && c.groupId == groupId
                 else -> c.kind == kind && c.peerId == peerId && c.groupId == null
             }
@@ -381,6 +382,7 @@ class LocalChatRepository(private val store: LocalStore, private val api: ZakCha
                 groupId = groupId,
                 title = title,
                 avatarPath = avatarPath,
+                impersonatorId = impersonatorId,
                 createdAt = timestamp,
                 lastMessageAt = timestamp,
                 updatedAt = timestamp,

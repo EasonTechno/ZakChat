@@ -70,6 +70,7 @@ object Routes {
     fun virtualProfile(id: String) = "virtual/$id"
     fun virtualUnlock(id: String) = "virtual/$id/unlock"
     fun virtualPanel(id: String) = "virtual/$id/panel"
+    fun virtualActAs(id: String) = "virtual/$id/actas"
     fun virtualSandbox(id: String) = "virtual/$id/sandbox"
 }
 

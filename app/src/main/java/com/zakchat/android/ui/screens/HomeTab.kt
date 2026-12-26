@@ -123,7 +123,8 @@ fun HomeTab(
     val toast = LocalToast.current
     val scope = rememberCoroutineScope()
 
-    val conversations by graph.chat.conversations.collectAsState()
+    val allConversations by graph.chat.conversations.collectAsState()
+    val conversations = remember(allConversations) { allConversations.filter { it.impersonatorId == null } }
     val messages by graph.chat.messages.collectAsState()
     val contacts by graph.contacts.contacts.collectAsState()
     val requests by graph.contacts.requests.collectAsState()

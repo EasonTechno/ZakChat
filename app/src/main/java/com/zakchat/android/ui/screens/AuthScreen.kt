@@ -68,7 +68,7 @@ fun AuthScreen() {
 
     var mode by rememberSaveable { mutableIntStateOf(0) }
     var identifier by rememberSaveable { mutableStateOf("") }
-    var username by rememberSaveable { mutableStateOf("") }
+    var email by rememberSaveable { mutableStateOf("") }
     var displayName by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
@@ -84,8 +84,8 @@ fun AuthScreen() {
         if (loading) return
         if (mode == 0) {
             val id = identifier.trim()
-            if (id.length < 3) {
-                fail("登录失败", "请输入至少 3 位账号（用户名或 Rain ID）")
+            if (id.isEmpty()) {
+                fail("登录失败", "请输入邮箱、用户名或 Rain ID")
                 return
             }
             if (password.length < 8) {
@@ -101,14 +101,14 @@ fun AuthScreen() {
                 }
             }
         } else {
-            val user = username.trim().lowercase()
+            val cleanEmail = email.trim().lowercase()
             val name = displayName.trim()
-            if (!Regex("^[a-z0-9_]{3,32}$").matches(user)) {
-                fail("注册失败", "用户名需为 3–32 位小写字母、数字或下划线")
+            if (!EMAIL_REGEX.matches(cleanEmail)) {
+                fail("注册失败", "请输入有效的邮箱地址")
                 return
             }
-            if (name.isEmpty() || name.length > 32) {
-                fail("注册失败", "昵称需为 1–32 字")
+            if (name.length > 32) {
+                fail("注册失败", "昵称最多 32 字")
                 return
             }
             if (password.length < 8) {
@@ -117,7 +117,7 @@ fun AuthScreen() {
             }
             loading = true
             scope.launch {
-                val result = graph.auth.register(user, name, password)
+                val result = graph.auth.register(cleanEmail, name, password)
                 loading = false
                 result.onFailure { error ->
                     fail("注册失败", (error as? ApiException)?.userMessage() ?: error.message ?: "注册失败")
@@ -140,7 +140,7 @@ fun AuthScreen() {
                     color = MochiTheme.colorScheme.onSurface,
                 )
                 Text(
-                    text = "登录后与好友、群聊和 AI 联系人保持同步",
+                    text = "使用邮箱登录，与好友、群聊和 AI 联系人保持同步",
                     style = MochiTheme.textStyles.footnote,
                     color = MochiTheme.colorScheme.onSurfaceVariant,
                 )
@@ -168,27 +168,33 @@ fun AuthScreen() {
         }
         item(key = "auth-form") {
             MochiListSection(
-                header = if (mode == 0) "账号登录" else "注册新账号",
-                footer = if (mode == 0) "输入用户名或 Rain ID 与密码登录。" else "用户名注册后同时作为你的 Rain ID；密码至少 8 位。",
+                header = if (mode == 0) "账号登录" else "邮箱注册",
+                footer = if (mode == 0) {
+                    "支持邮箱（大小写不敏感）、既有用户名或 Rain ID 登录。"
+                } else {
+                    "支持主流邮箱域名（qq.com、163.com、126.com、gmail.com、outlook.com、icloud.com 等）；昵称可稍后在资料页补充。"
+                },
             ) {
                 if (mode == 0) {
                     MochiListTextFieldRow(
                         value = identifier,
-                        onValueChange = { identifier = it.take(64) },
-                        label = "账号",
-                        placeholder = "用户名或 Rain ID",
+                        onValueChange = { identifier = it.take(254) },
+                        label = "邮箱 / 用户名 / Rain ID",
+                        placeholder = "name@qq.com 或用户名",
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                     )
                 } else {
                     MochiListTextFieldRow(
-                        value = username,
-                        onValueChange = { username = it.take(32) },
-                        label = "用户名",
-                        placeholder = "3–32 位小写字母 / 数字 / 下划线",
+                        value = email,
+                        onValueChange = { email = it.take(254) },
+                        label = "邮箱",
+                        placeholder = "name@qq.com",
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                     )
                     MochiListTextFieldRow(
                         value = displayName,
                         onValueChange = { displayName = it.take(32) },
-                        label = "昵称",
+                        label = "昵称（可选）",
                         placeholder = "好友看到的名字",
                     )
                 }
@@ -312,6 +318,8 @@ fun AuthScreen() {
         ),
     )
 }
+
+private val EMAIL_REGEX = Regex("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$")
 
 @Composable
 fun RestoringSessionScreen() {

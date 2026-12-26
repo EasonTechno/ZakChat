@@ -52,7 +52,9 @@ import com.zakchat.android.data.model.Group
 import com.zakchat.android.data.model.ME_ID
 import com.zakchat.android.data.model.Message
 import com.zakchat.android.data.model.MessageKind
+import com.zakchat.android.data.model.MessageStatus
 import com.zakchat.android.data.model.VirtualContact
+import com.zakchat.android.data.remote.ApiException
 import com.zakchat.android.ui.glue.LocalBrowser
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
@@ -137,12 +139,14 @@ private data class ChatMember(
 
 private fun resolveMembers(group: Group?, contacts: List<Contact>, virtuals: List<VirtualContact>): List<ChatMember> {
     if (group == null) return emptyList()
-    return group.memberIds.mapNotNull { id ->
+    return group.memberIds.map { id ->
         virtuals.firstOrNull { it.id == id }?.let {
             ChatMember(it.id, it.name, it.avatarPath, it.note.ifBlank { it.bio }.ifBlank { "好友" })
         } ?: contacts.firstOrNull { it.id == id }?.let {
             ChatMember(it.id, it.name, it.avatarPath, it.note.ifBlank { it.bio }.ifBlank { "好友" })
-        }
+        } ?: group.memberProfiles.firstOrNull { it.id == id }?.let {
+            ChatMember(it.id, it.name, it.avatarUrl, "好友")
+        } ?: ChatMember(id, "群成员", null, "好友")
     }
 }
 
@@ -232,6 +236,7 @@ fun ChatScreen(conversationId: String) {
     val membersSheet = rememberMochiSheetState()
     val shareSheet = rememberMochiSheetState()
     var forwardMessage by remember { mutableStateOf<Message?>(null) }
+    var aiNotice by remember(conversationId) { mutableStateOf<String?>(null) }
     var announcementDraft by remember(conversationId, group?.announcement) { mutableStateOf(group?.announcement.orEmpty()) }
     val replyTo = replyToId?.let { id -> messages.firstOrNull { it.id == id } }
     val openPeerProfile: () -> Unit = {
@@ -294,37 +299,74 @@ fun ChatScreen(conversationId: String) {
         val pending = attachments
         if (text.isEmpty() && pending.isEmpty()) return
         val reply = replyTo
-        val activeMentions = mentionNames.filter { text.contains("@$it") }
+        val activeMentions = mentionNames.filter { text.contains("@$it") }.mapNotNull { name ->
+            members.firstOrNull { it.name == name }?.id
+                ?: contacts.firstOrNull { it.name == name }?.id
+                ?: virtuals.firstOrNull { it.name == name }?.id
+        }
         val kind = when {
             pending.any { it.isImage } -> MessageKind.Image
             pending.any { it.isAudio } -> MessageKind.Voice
             pending.isNotEmpty() -> MessageKind.File
             else -> MessageKind.Text
         }
+        val targetVirtual = virtual
         scope.launch {
-            val sent = graph.chat.sendMessage(
-                conversationId = conversationId,
-                senderId = profile.id.ifBlank { ME_ID },
-                senderName = profile.nickname.ifBlank { "我" },
-                outgoing = true,
-                kind = kind,
-                text = text,
-                attachments = pending,
-                replyToId = reply?.id,
-                mentions = activeMentions,
-            )
-            draft = ""
-            replyToId = null
-            mentionNames.clear()
-            graph.chatDrafts.clear(conversationId)
-            graph.chat.setDraft(conversationId, "")
-            graph.engine.onOutgoingMessage(conversation, sent)
+            runCatching {
+                graph.chat.sendMessage(
+                    conversationId = conversationId,
+                    senderId = profile.id.ifBlank { ME_ID },
+                    senderName = profile.nickname.ifBlank { "我" },
+                    outgoing = true,
+                    kind = kind,
+                    text = text,
+                    attachments = pending,
+                    replyToId = reply?.id,
+                    mentions = activeMentions,
+                )
+            }.onSuccess { sent ->
+                draft = ""
+                replyToId = null
+                mentionNames.clear()
+                graph.chatDrafts.clear(conversationId)
+                graph.chat.setDraft(conversationId, "")
+                if (conversation.kind == ConversationKind.Virtual && text.isNotEmpty() && pending.isEmpty()) {
+                    aiNotice = null
+                    val sentAt = sent.createdAt
+                    scope.launch {
+                        delay(4500)
+                        val replied = graph.chat.messages.value.any { m ->
+                            m.conversationId == conversationId && !m.outgoing && m.kind != MessageKind.System &&
+                                (targetVirtual == null || m.senderId == targetVirtual.id) && m.createdAt >= sentAt
+                        }
+                        if (!replied) {
+                            val latest = targetVirtual?.let { v -> graph.virtualContacts.virtualContacts.value.firstOrNull { it.id == v.id } }
+                            aiNotice = if (latest != null && !latest.autoReply) {
+                                "自动回复已关闭（策略 auto_reply=false），对方未回复"
+                            } else {
+                                "服务端未返回回复：AI 运行时未配置或暂不可用（按服务端策略跳过）"
+                            }
+                        }
+                    }
+                }
+            }.onFailure { error ->
+                toast.show("发送失败：${(error as? ApiException)?.userMessage() ?: error.message ?: "未知错误"}")
+            }
         }
     }
 
+    LaunchedEffect(conversationId) {
+        runCatching { graph.chat.pullMessages(conversationId, 50) }
+    }
     LaunchedEffect(draft) { graph.chat.setDraft(conversationId, draft) }
     LaunchedEffect(conversationId, conversation.unreadCount, messages.size) {
         if (conversation.unreadCount > 0) graph.chat.markRead(conversationId)
+    }
+    LaunchedEffect(virtual?.id, messages.lastOrNull()?.id) {
+        val last = messages.lastOrNull()
+        if (last != null && !last.outgoing && last.kind != MessageKind.System && (virtual == null || last.senderId == virtual.id)) {
+            aiNotice = null
+        }
     }
     LaunchedEffect(messages.size, conversationId) {
         if (messages.isNotEmpty()) listState.animateScrollToItem(0)
@@ -479,6 +521,18 @@ fun ChatScreen(conversationId: String) {
                             modifier = Modifier.weight(1f),
                             color = MochiTheme.colorScheme.onSecondaryContainer,
                             style = MochiTheme.textStyles.footnote,
+                        )
+                    }
+                }
+                if (aiNotice != null) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        MochiListStatusChip(
+                            text = aiNotice.orEmpty(),
+                            containerColor = MochiTheme.colorScheme.secondaryContainer,
+                            contentColor = MochiTheme.colorScheme.onSecondaryContainer,
                         )
                     }
                 }
@@ -646,13 +700,18 @@ fun ChatScreen(conversationId: String) {
                         text = "保存群公告",
                         onClick = {
                             scope.launch {
-                                val updated = graph.groups.updateGroup(group.id, announcement = announcementDraft)
-                                if (updated != null) {
-                                    if (updated.announcement.isNotBlank()) {
-                                        graph.chat.appendSystemMessage(conversationId, "群公告：${updated.announcement.take(80)}")
+                                runCatching { graph.groups.updateGroup(group.id, announcement = announcementDraft) }
+                                    .onSuccess { updated ->
+                                        if (updated != null) {
+                                            if (updated.announcement.isNotBlank()) {
+                                                runCatching { graph.chat.appendSystemMessage(conversationId, "群公告：${updated.announcement.take(80)}") }
+                                            }
+                                            toast.show("群公告已更新")
+                                        }
                                     }
-                                    toast.show("群公告已更新")
-                                }
+                                    .onFailure { error ->
+                                        toast.show("保存失败：${(error as? ApiException)?.userMessage() ?: error.message ?: "未知错误"}")
+                                    }
                             }
                         },
                     )
@@ -712,16 +771,21 @@ fun ChatScreen(conversationId: String) {
                     shareSheet.hide()
                     if (msg != null) {
                         scope.launch {
-                            graph.chat.sendMessage(
-                                conversationId = target.id,
-                                senderId = profile.id.ifBlank { ME_ID },
-                                senderName = profile.nickname.ifBlank { "我" },
-                                outgoing = true,
-                                kind = msg.kind,
-                                text = msg.text,
-                                attachments = msg.attachments,
-                            )
-                            toast.show("已转发到「$targetTitle」")
+                            runCatching {
+                                graph.chat.sendMessage(
+                                    conversationId = target.id,
+                                    senderId = profile.id.ifBlank { ME_ID },
+                                    senderName = profile.nickname.ifBlank { "我" },
+                                    outgoing = true,
+                                    kind = msg.kind,
+                                    text = msg.text,
+                                    attachments = msg.attachments,
+                                )
+                            }.onSuccess {
+                                toast.show("已转发到「$targetTitle」")
+                            }.onFailure { error ->
+                                toast.show("转发失败：${(error as? ApiException)?.userMessage() ?: error.message ?: "未知错误"}")
+                            }
                         }
                     }
                 },
@@ -765,7 +829,7 @@ private fun MessageBubbleBlock(
     val firstImagePath = message.attachments.firstOrNull { it.isImage }?.path
     val linkUrl = remember(message.text) { Regex("https?://\\S+").find(message.text)?.value }
 
-    val menuItems = remember(message.id, message.outgoing, message.kind, message.text, linkUrl) {
+    val menuItems = remember(message.id, message.outgoing, message.kind, message.text, linkUrl, message.status, message.isLocalPending) {
         val list = mutableListOf<MochiItem>()
         if (linkUrl != null) {
             list += MochiItem(
@@ -792,6 +856,13 @@ private fun MessageBubbleBlock(
             icon = { tint -> MochiLucideIcon("forward", tint = tint) },
             onClick = { onForward(message) },
         )
+        if (message.outgoing && message.isLocalPending && message.status == MessageStatus.Failed) {
+            list += MochiItem(
+                label = "重新发送",
+                icon = { tint -> MochiLucideIcon("rotate-ccw", tint = tint) },
+                onClick = { scope.launch { graph.chat.retryMessage(message.id) } },
+            )
+        }
         if (message.outgoing) {
             list += MochiItem(
                 label = "撤回",
@@ -815,10 +886,17 @@ private fun MessageBubbleBlock(
         list.toImmutableList()
     }
 
+    val rowStatus = when {
+        !message.outgoing -> null
+        message.status == MessageStatus.Sending -> "发送中…"
+        message.status == MessageStatus.Failed -> "发送失败" + (message.errorMessage?.take(24)?.let { " · $it" } ?: "")
+        isLastOutgoing -> "已发送"
+        else -> null
+    }
     MochiMessageRow(
         outgoing = message.outgoing,
         position = position,
-        status = if (message.outgoing && isLastOutgoing) "已发送" else null,
+        status = rowStatus,
     ) {
         Column(
             horizontalAlignment = if (message.outgoing) Alignment.End else Alignment.Start,

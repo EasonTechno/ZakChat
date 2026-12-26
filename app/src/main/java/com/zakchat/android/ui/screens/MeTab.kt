@@ -17,11 +17,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import com.zakchat.android.data.repository.SyncStatus
 import com.zakchat.android.ui.glue.LocalBrowser
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
@@ -36,6 +38,9 @@ import ui.feice.mochi.basic.MochiBarIconButton
 import ui.feice.mochi.basic.MochiButton
 import ui.feice.mochi.basic.MochiButtonStyle
 import ui.feice.mochi.basic.MochiCardStack
+import ui.feice.mochi.basic.MochiDialog
+import ui.feice.mochi.basic.MochiDialogAction
+import ui.feice.mochi.basic.MochiDialogActionRole
 import ui.feice.mochi.basic.MochiListTextFieldRow
 import ui.feice.mochi.basic.MochiSheet
 import ui.feice.mochi.basic.MochiSheetContent
@@ -49,6 +54,7 @@ import ui.feice.mochi.chart.MochiChartPoint
 import ui.feice.mochi.effect.privacy.MochiPrivacyStyle
 import ui.feice.mochi.effect.privacy.mochiPrivacy
 import ui.feice.mochi.icons.MochiLucideIcon
+import ui.feice.mochi.list.MochiListButton
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.list.MochiListStatusChip
@@ -74,8 +80,11 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
     val toast = LocalToast.current
     val clipboard = LocalClipboardManager.current
     val browser = LocalBrowser.current
+    val scope = rememberCoroutineScope()
     val browserSheet = rememberMochiSheetState()
     var browserUrl by rememberSaveable { mutableStateOf("") }
+    var confirmLogout by remember { mutableStateOf(false) }
+    val syncStatus by graph.sync.status.collectAsState()
     val profile by graph.auth.profile.collectAsState()
     val conversations by graph.chat.conversations.collectAsState()
     val messages by graph.chat.messages.collectAsState()
@@ -117,7 +126,7 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
             MeInfoCard(
                 id = "version",
                 title = "ZakChat",
-                subtitle = "Android P1 / 0.1.0",
+                subtitle = "Android P3 / 0.2.0",
                 value = "mochi 0.7.1",
                 icon = "info",
                 route = Routes.SETTINGS_ABOUT,
@@ -165,7 +174,8 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                     color = MochiTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    text = "ZakChat ID / ${profile.id.take(8)}…",
+                    text = "Rain ID / ${profile.rainId.ifBlank { profile.id.take(8) }}" +
+                        if (profile.email.isNotBlank()) " · ${profile.email}" else "",
                     style = MochiTheme.textStyles.footnote,
                     color = MochiTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.mochiPrivacy(
@@ -184,8 +194,8 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                     }
                     MochiButton(
                         onClick = {
-                            clipboard.setText(AnnotatedString(profile.id))
-                            toast.show("已复制 ZakChat ID")
+                            clipboard.setText(AnnotatedString(profile.rainId.ifBlank { profile.id }))
+                            toast.show("已复制 Rain ID")
                         },
                         style = MochiButtonStyle.Tonal,
                     ) {
@@ -194,14 +204,24 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     MochiListStatusChip(
-                        text = "本地优先",
-                        containerColor = MochiTheme.colorScheme.secondaryContainer,
-                        contentColor = MochiTheme.colorScheme.onSecondaryContainer,
+                        text = when (val st = syncStatus) {
+                            is SyncStatus.Online -> "在线 · 已同步"
+                            is SyncStatus.Syncing -> "同步中…"
+                            is SyncStatus.Offline -> "离线 · 本地缓存"
+                            SyncStatus.Idle -> "未同步"
+                        },
+                        containerColor = if (syncStatus is SyncStatus.Online) MochiTheme.colorScheme.primaryContainer else MochiTheme.colorScheme.secondaryContainer,
+                        contentColor = if (syncStatus is SyncStatus.Online) MochiTheme.colorScheme.onPrimaryContainer else MochiTheme.colorScheme.onSecondaryContainer,
+                    )
+                    MochiListStatusChip(
+                        text = if (profile.profileCompleted) "资料完整" else "资料待完善",
+                        containerColor = if (profile.profileCompleted) MochiTheme.colorScheme.tertiaryContainer else MochiTheme.colorScheme.errorContainer,
+                        contentColor = if (profile.profileCompleted) MochiTheme.colorScheme.onTertiaryContainer else MochiTheme.colorScheme.onErrorContainer,
                     )
                     MochiListStatusChip(
                         text = settings.appearance.label,
-                        containerColor = MochiTheme.colorScheme.primaryContainer,
-                        contentColor = MochiTheme.colorScheme.onPrimaryContainer,
+                        containerColor = MochiTheme.colorScheme.secondaryContainer,
+                        contentColor = MochiTheme.colorScheme.onSecondaryContainer,
                     )
                 }
             }
@@ -294,7 +314,12 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                 )
                 MochiListRow(
                     title = "服务端",
-                    subtitle = "未来 Rust 服务 API 地址",
+                    subtitle = when (val st = syncStatus) {
+                        is SyncStatus.Online -> "在线 · ${st.realtime.ifBlank { "ws" }}"
+                        is SyncStatus.Offline -> "离线：${st.message.take(28)}"
+                        is SyncStatus.Syncing -> "同步中…"
+                        SyncStatus.Idle -> "Rust 服务 API 地址与同步"
+                    },
                     value = hostOf(settings.apiBaseUrl).ifBlank { "默认" },
                     leading = { MochiLucideIcon("server") },
                     chevron = true,
@@ -334,10 +359,37 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                 )
             }
         }
+        item(key = "me-logout") {
+            MochiListSection(
+                header = "账号",
+                footer = "退出登录会清空本账号的本地 SQLite 缓存与媒体文件，并停止同步与实时连接。",
+            ) {
+                MochiListRow(
+                    title = "当前账号",
+                    subtitle = profile.email.ifBlank { profile.rainId.ifBlank { profile.id } },
+                    leading = { MochiLucideIcon("circle-user-round") },
+                )
+                MochiListButton(text = "退出登录", destructive = true, onClick = { confirmLogout = true })
+            }
+        }
         item(key = "me-spacer") {
             Spacer(Modifier.height(24.dp))
         }
     }
+
+    MochiDialog(
+        visible = confirmLogout,
+        onDismissRequest = { confirmLogout = false },
+        title = "退出登录？",
+        message = "将清空本账号的聊天记录、联系人、朋友圈缓存与本地媒体，并停止同步。",
+        actions = persistentListOf(
+            MochiDialogAction("取消", MochiDialogActionRole.Cancel),
+            MochiDialogAction("退出登录", MochiDialogActionRole.Destructive) {
+                confirmLogout = false
+                scope.launch { graph.logout() }
+            },
+        ),
+    )
 
     MochiSheet(state = browserSheet) {
         MochiSheetHeader(

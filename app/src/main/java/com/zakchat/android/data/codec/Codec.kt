@@ -105,6 +105,8 @@ fun UserProfile.toJson(): JSONObject = JSONObject().apply {
     put("avatarPath", avatarPath ?: JSONObject.NULL)
     put("isElite", isElite)
     put("unreadTotal", unreadTotal)
+    put("email", email)
+    put("profileCompleted", profileCompleted)
 }
 
 fun JSONObject.toUserProfile(): UserProfile = UserProfile(
@@ -115,6 +117,8 @@ fun JSONObject.toUserProfile(): UserProfile = UserProfile(
     avatarPath = strOrNull("avatarPath"),
     isElite = bool("isElite"),
     unreadTotal = int("unreadTotal"),
+    email = str("email"),
+    profileCompleted = bool("profileCompleted"),
 )
 
 fun ImCredentials.toJson(): JSONObject = JSONObject().apply {

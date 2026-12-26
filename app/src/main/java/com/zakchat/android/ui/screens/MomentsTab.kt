@@ -35,6 +35,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.AppGraph
 import com.zakchat.android.data.model.Moment
+import com.zakchat.android.data.remote.ApiException
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
 import com.zakchat.android.ui.glue.LocalToast
@@ -327,7 +328,7 @@ private fun MomentCard(
     val scope = rememberCoroutineScope()
     val toast = LocalToast.current
     val clipboard = LocalClipboardManager.current
-    val own = moment.authorId == profileId
+    val own = moment.isMine || moment.authorId == profileId
     val displayName = moment.authorName.ifBlank { if (own) profileName else "好友" }
     val avatar = moment.authorAvatarPath ?: if (own) profileAvatar else null
     var menuOpen by rememberSaveable(moment.id) { mutableStateOf(false) }
@@ -386,8 +387,9 @@ private fun MomentCard(
                             toast.show("已复制")
                         } else if (own) {
                             scope.launch {
-                                graph.moments.deleteMoment(moment.id)
-                                toast.show("已删除动态")
+                                runCatching { graph.moments.deleteMoment(moment.id) }
+                                    .onSuccess { toast.show("已删除动态") }
+                                    .onFailure { e -> toast.show("删除失败：${(e as? ApiException)?.userMessage() ?: e.message ?: "未知错误"}") }
                             }
                         } else {
                             onShare(moment)
@@ -539,7 +541,12 @@ private fun MomentCard(
                 MochiChip(
                     label = if (moment.likedByMe) "已赞 ${moment.likeCount}" else "赞 ${moment.likeCount}",
                     selected = moment.likedByMe,
-                    onClick = { scope.launch { graph.moments.toggleLike(moment.id) } },
+                    onClick = {
+                        scope.launch {
+                            runCatching { graph.moments.toggleLike(moment.id) }
+                                .onFailure { e -> toast.show("操作失败：${(e as? ApiException)?.userMessage() ?: e.message ?: "未知错误"}") }
+                        }
+                    },
                     leadingIcon = {
                         MochiLucideIcon(
                             "heart",
@@ -579,7 +586,10 @@ private fun MomentCard(
                                 destructive = true,
                                 icon = { tint -> MochiLucideIcon("trash-2", tint = tint, size = 18.dp) },
                             ) {
-                                scope.launch { graph.moments.deleteComment(moment.id, comment.id) }
+                                scope.launch {
+                                    runCatching { graph.moments.deleteComment(moment.id, comment.id) }
+                                        .onFailure { e -> toast.show("删除失败：${(e as? ApiException)?.userMessage() ?: e.message ?: "未知错误"}") }
+                                }
                             },
                         )
                         Row(
@@ -628,9 +638,12 @@ private fun MomentCard(
                                 if (body.isEmpty()) return@MochiIconButton
                                 val target = replyToName
                                 scope.launch {
-                                    graph.moments.addComment(moment.id, body, target)
-                                    commentDraft = ""
-                                    replyToName = null
+                                    runCatching { graph.moments.addComment(moment.id, body, target) }
+                                        .onSuccess {
+                                            commentDraft = ""
+                                            replyToName = null
+                                        }
+                                        .onFailure { e -> toast.show("评论失败：${(e as? ApiException)?.userMessage() ?: e.message ?: "未知错误"}") }
                                 }
                             },
                             enabled = commentDraft.isNotBlank(),

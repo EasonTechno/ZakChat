@@ -13,6 +13,8 @@ data class UserProfile(
     val avatarPath: String? = null,
     val isElite: Boolean = false,
     val unreadTotal: Int = 0,
+    val email: String = "",
+    val profileCompleted: Boolean = false,
 )
 
 data class ImCredentials(
@@ -23,6 +25,12 @@ data class ImCredentials(
     val useTls: Boolean = false,
     val expiresAt: Long = 0L,
 )
+
+enum class Appearance(val label: String) {
+    System("跟随系统"),
+    Light("浅色"),
+    Dark("深色"),
+}
 
 data class AppSettings(
     val appearance: Appearance = Appearance.System,
@@ -421,6 +429,8 @@ data class RemoteUser(
     val isElite: Boolean = false,
     val relationship: String = "none",
     val createdAt: Long = 0L,
+    val email: String? = null,
+    val profileCompleted: Boolean = false,
 )
 
 data class Friendship(

@@ -47,7 +47,7 @@ import com.zakchat.android.data.model.VirtualLogEntry
 import com.zakchat.android.data.model.VirtualLogKind
 import com.zakchat.android.data.model.VirtualMemory
 import com.zakchat.android.data.model.VirtualPolicies
-import com.zakchat.android.data.model.friendItemToContact
+import com.zakchat.android.data.remote.friendItemToContact
 import com.zakchat.android.data.remote.ApiException
 import com.zakchat.android.data.remote.MediaUploader
 import com.zakchat.android.data.remote.SessionStore
@@ -139,8 +139,8 @@ class LocalAuthRepository(
         completeAuth(result)
     }
 
-    override suspend fun register(username: String, displayName: String, password: String): Result<Unit> = runCatching {
-        val result = api.register(username.trim().lowercase(), password, displayName.trim(), session.deviceId)
+    override suspend fun register(email: String, displayName: String, password: String): Result<Unit> = runCatching {
+        val result = api.register(email.trim().lowercase(), password, displayName.trim().takeIf { it.isNotEmpty() }, session.deviceId)
         completeAuth(result)
     }
 
@@ -245,6 +245,8 @@ class LocalAuthRepository(
             avatarPath = keepLocalAvatar ?: remote.avatarPath ?: local.avatarPath,
             isElite = remote.isElite,
             unreadTotal = remote.unreadTotal,
+            email = remote.email.ifBlank { local.email },
+            profileCompleted = remote.profileCompleted,
         )
     }
 }

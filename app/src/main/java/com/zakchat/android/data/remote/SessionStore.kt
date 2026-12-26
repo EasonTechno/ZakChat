@@ -133,6 +133,8 @@ class SessionStore(context: Context) {
             bio = user.summary.bio,
             avatarPath = user.summary.avatarUrl,
             isElite = user.isElite,
+            email = user.email.orEmpty(),
+            profileCompleted = user.profileCompleted,
         )
     }
 }

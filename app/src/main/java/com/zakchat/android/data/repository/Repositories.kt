@@ -56,7 +56,7 @@ interface AuthRepository {
 
     suspend fun restore(): Result<Unit>
     suspend fun login(identifier: String, password: String): Result<Unit>
-    suspend fun register(username: String, displayName: String, password: String): Result<Unit>
+    suspend fun register(email: String, displayName: String, password: String): Result<Unit>
     suspend fun logout()
     suspend fun updateProfile(transform: (UserProfile) -> UserProfile): UserProfile
     suspend fun refreshProfile(): Result<Unit>

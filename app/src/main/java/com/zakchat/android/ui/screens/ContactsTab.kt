@@ -53,7 +53,7 @@ internal fun mergeContactBook(contacts: List<Contact>, virtuals: List<VirtualCon
             name = contact.name,
             avatarPath = contact.avatarPath,
             subtitle = contact.note.ifBlank { contact.bio },
-            isVirtual = false,
+            isVirtual = contact.isVirtual,
             createdAt = contact.createdAt,
         )
     } + virtuals.map { virtual ->
@@ -173,13 +173,18 @@ fun LazyListScope.contactsListItems(
                                     icon = { tint -> MochiLucideIcon("message-circle", tint = tint, size = 18.dp) },
                                 ) {
                                     scope.launch {
-                                        val conversation = graph.chat.ensureConversation(
-                                            kind = if (person.isVirtual) ConversationKind.Virtual else ConversationKind.Direct,
-                                            peerId = person.id,
-                                            title = person.name,
-                                            avatarPath = person.avatarPath,
-                                        )
-                                        nav.push(Routes.chat(conversation.id))
+                                        runCatching {
+                                            graph.chat.ensureConversation(
+                                                kind = if (person.isVirtual) ConversationKind.Virtual else ConversationKind.Direct,
+                                                peerId = person.id,
+                                                title = person.name,
+                                                avatarPath = person.avatarPath,
+                                            )
+                                        }.onSuccess { conversation ->
+                                            nav.push(Routes.chat(conversation.id))
+                                        }.onFailure { error ->
+                                            toast.show("无法发起会话：${(error as? com.zakchat.android.data.remote.ApiException)?.userMessage() ?: error.message ?: "未知错误"}")
+                                        }
                                     }
                                 },
                                 MochiEditMenuItem(
@@ -188,12 +193,17 @@ fun LazyListScope.contactsListItems(
                                     icon = { tint -> MochiLucideIcon("trash-2", tint = tint, size = 18.dp) },
                                 ) {
                                     scope.launch {
-                                        if (person.isVirtual) {
-                                            graph.virtualContacts.delete(person.id)
-                                        } else {
-                                            graph.contacts.removeContact(person.id)
-                                        }
-                                        toast.show("已删除好友")
+                                        val ownedVirtual = graph.findVirtual(person.id) != null
+                                        runCatching {
+                                            if (ownedVirtual) {
+                                                graph.deleteVirtualContact(person.id)
+                                            } else {
+                                                graph.contacts.removeContact(person.id)
+                                            }
+                                        }.onSuccess { toast.show("已删除好友") }
+                                            .onFailure { error ->
+                                                toast.show("删除失败：${(error as? com.zakchat.android.data.remote.ApiException)?.userMessage() ?: error.message ?: "未知错误"}")
+                                            }
                                     }
                                 },
                             )
@@ -205,7 +215,8 @@ fun LazyListScope.contactsListItems(
                             chevron = true,
                             modifier = Modifier.mochiEditMenu(items = menuItems),
                             onClick = {
-                                nav.push(if (person.isVirtual) Routes.virtualProfile(person.id) else Routes.contact(person.id))
+                                val ownedVirtual = graph.findVirtual(person.id) != null
+                                nav.push(if (ownedVirtual) Routes.virtualProfile(person.id) else Routes.contact(person.id))
                             },
                         )
                     }

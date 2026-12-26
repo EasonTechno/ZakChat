@@ -131,6 +131,8 @@ fun parseRemoteUser(obj: JSONObject): RemoteUser = RemoteUser(
     isElite = obj.b("is_elite"),
     relationship = obj.s("relationship", "none"),
     createdAt = parseIsoTime(obj.so("created_at")),
+    email = obj.so("email"),
+    profileCompleted = obj.b("profile_completed"),
 )
 
 fun parseMe(obj: JSONObject): UserProfile {
@@ -143,6 +145,8 @@ fun parseMe(obj: JSONObject): UserProfile {
         avatarPath = summary.avatarUrl,
         isElite = obj.b("is_elite"),
         unreadTotal = obj.i("unread_total"),
+        email = obj.s("email"),
+        profileCompleted = obj.b("profile_completed"),
     )
 }
 

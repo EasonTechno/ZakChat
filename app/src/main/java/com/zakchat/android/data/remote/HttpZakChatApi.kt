@@ -104,7 +104,7 @@ class HttpZakChatApi(
         return ApiException(code = code, message = message, httpStatus = status, details = details, requestId = requestId)
     }
 
-    private fun execute(
+    private suspend fun execute(
         method: String,
         path: String,
         query: List<Pair<String, String>> = emptyList(),
@@ -163,7 +163,7 @@ class HttpZakChatApi(
         }
     }
 
-    private fun executeEmpty(
+    private suspend fun executeEmpty(
         method: String,
         path: String,
         query: List<Pair<String, String>> = emptyList(),
@@ -226,7 +226,7 @@ class HttpZakChatApi(
         return (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
     }
 
-    private fun fetchAllPages(path: String, query: List<Pair<String, String>> = emptyList(), limit: Int = 100): List<JSONObject> {
+    private suspend fun fetchAllPages(path: String, query: List<Pair<String, String>> = emptyList(), limit: Int = 100): List<JSONObject> {
         val out = ArrayList<JSONObject>()
         var cursor: String? = null
         var page = 0
@@ -255,11 +255,11 @@ class HttpZakChatApi(
 
     // ---------------------------------------------------------------- auth
 
-    override suspend fun register(username: String, password: String, displayName: String, deviceId: String): AuthSession = withContext(Dispatchers.IO) {
+    override suspend fun register(email: String, password: String, displayName: String?, deviceId: String): AuthSession = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
-            put("username", username)
+            put("email", email)
             put("password", password)
-            put("display_name", displayName)
+            if (!displayName.isNullOrBlank()) put("display_name", displayName.trim())
             put("device", deviceBody(deviceId))
         }
         parseTokenPair(execute("POST", "/api/v1/auth/register", body = body, auth = false), deviceId)
@@ -267,7 +267,7 @@ class HttpZakChatApi(
 
     override suspend fun login(identifier: String, password: String, deviceId: String): AuthSession = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
-            put("identifier", identifier)
+            if (identifier.contains("@")) put("email", identifier.trim().lowercase()) else put("identifier", identifier.trim())
             put("password", password)
             put("device", deviceBody(deviceId))
         }
@@ -307,6 +307,11 @@ class HttpZakChatApi(
         if (displayName != null) body.put("display_name", displayName)
         if (bio != null) body.put("bio", bio)
         if (avatarAttachmentId != null) body.put("avatar_attachment_id", avatarAttachmentId)
+        parseMe(execute("PATCH", "/api/v1/me", body = body))
+    }
+
+    override suspend fun updateMeAvatarUrl(avatarUrl: String?): UserProfile = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply { put("avatar_url", avatarUrl ?: JSONObject.NULL) }
         parseMe(execute("PATCH", "/api/v1/me", body = body))
     }
 

@@ -9,6 +9,8 @@ import com.zakchat.android.data.model.ConversationKind
 import com.zakchat.android.data.model.FriendRequest
 import com.zakchat.android.data.model.FriendRequestStatus
 import com.zakchat.android.data.model.Group
+import com.zakchat.android.data.model.GroupMemberInfo
+import com.zakchat.android.data.model.ImCredentials
 import com.zakchat.android.data.model.MemorySource
 import com.zakchat.android.data.model.Message
 import com.zakchat.android.data.model.MessageKind
@@ -24,37 +26,43 @@ import com.zakchat.android.data.model.VirtualMemory
 import org.json.JSONArray
 import org.json.JSONObject
 
-private fun JSONObject.str(key: String, def: String = ""): String =
+fun JSONObject.str(key: String, def: String = ""): String =
     if (has(key) && !isNull(key)) optString(key, def) else def
 
-private fun JSONObject.strOrNull(key: String): String? =
+fun JSONObject.strOrNull(key: String): String? =
     if (!has(key) || isNull(key)) null else optString(key, "")
 
-private fun JSONObject.bool(key: String, def: Boolean = false): Boolean =
+fun JSONObject.bool(key: String, def: Boolean = false): Boolean =
     if (has(key) && !isNull(key)) optBoolean(key, def) else def
 
-private fun JSONObject.int(key: String, def: Int = 0): Int =
+fun JSONObject.int(key: String, def: Int = 0): Int =
     if (has(key) && !isNull(key)) optInt(key, def) else def
 
-private fun JSONObject.lng(key: String, def: Long = 0L): Long =
+fun JSONObject.lng(key: String, def: Long = 0L): Long =
     if (has(key) && !isNull(key)) optLong(key, def) else def
 
-private fun JSONObject.objList(key: String): List<JSONObject> {
+fun JSONObject.dbl(key: String, def: Double = 0.0): Double =
+    if (has(key) && !isNull(key)) optDouble(key, def) else def
+
+fun JSONObject.objOrNull(key: String): JSONObject? =
+    if (!has(key) || isNull(key)) null else optJSONObject(key)
+
+fun JSONObject.objList(key: String): List<JSONObject> {
     val arr = optJSONArray(key) ?: return emptyList()
     return (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
 }
 
-private fun JSONObject.strList(key: String): List<String> {
+fun JSONObject.strList(key: String): List<String> {
     val arr = optJSONArray(key) ?: return emptyList()
     return (0 until arr.length()).map { arr.optString(it, "") }
 }
 
-private inline fun <reified T : Enum<T>> JSONObject.enumOr(key: String, def: T): T {
+inline fun <reified T : Enum<T>> JSONObject.enumOr(key: String, def: T): T {
     val raw = if (has(key) && !isNull(key)) optString(key, "") else ""
     return enumValues<T>().firstOrNull { it.name == raw } ?: def
 }
 
-private fun JSONArray.putStrings(values: List<String>): JSONArray {
+fun JSONArray.putStrings(values: List<String>): JSONArray {
     values.forEach { put(it) }
     return this
 }
@@ -70,6 +78,8 @@ fun Attachment.toJson(): JSONObject = JSONObject().apply {
     put("height", height)
     put("durationMs", durationMs)
     put("sizeBytes", sizeBytes)
+    put("remoteId", remoteId ?: JSONObject.NULL)
+    put("remoteUrl", remoteUrl ?: JSONObject.NULL)
 }
 
 fun JSONObject.toAttachment(): Attachment = Attachment(
@@ -81,22 +91,52 @@ fun JSONObject.toAttachment(): Attachment = Attachment(
     height = int("height"),
     durationMs = lng("durationMs"),
     sizeBytes = lng("sizeBytes"),
+    remoteId = strOrNull("remoteId"),
+    remoteUrl = strOrNull("remoteUrl"),
 )
 
 // ---------------------------------------------------------------- Profile
 
 fun UserProfile.toJson(): JSONObject = JSONObject().apply {
     put("id", id)
+    put("rainId", rainId)
     put("nickname", nickname)
     put("bio", bio)
     put("avatarPath", avatarPath ?: JSONObject.NULL)
+    put("isElite", isElite)
+    put("unreadTotal", unreadTotal)
+    put("email", email)
+    put("profileCompleted", profileCompleted)
 }
 
 fun JSONObject.toUserProfile(): UserProfile = UserProfile(
     id = str("id"),
+    rainId = str("rainId"),
     nickname = str("nickname"),
     bio = str("bio"),
     avatarPath = strOrNull("avatarPath"),
+    isElite = bool("isElite"),
+    unreadTotal = int("unreadTotal"),
+    email = str("email"),
+    profileCompleted = bool("profileCompleted"),
+)
+
+fun ImCredentials.toJson(): JSONObject = JSONObject().apply {
+    put("imUserId", imUserId)
+    put("token", token)
+    put("host", host)
+    put("tcpPort", tcpPort)
+    put("useTls", useTls)
+    put("expiresAt", expiresAt)
+}
+
+fun JSONObject.toImCredentials(): ImCredentials = ImCredentials(
+    imUserId = str("imUserId"),
+    token = str("token"),
+    host = str("host"),
+    tcpPort = int("tcpPort", 8901),
+    useTls = bool("useTls"),
+    expiresAt = lng("expiresAt"),
 )
 
 // ---------------------------------------------------------------- Settings
@@ -144,6 +184,10 @@ fun Conversation.toJson(): JSONObject = JSONObject().apply {
     put("lastMessageAt", lastMessageAt)
     put("createdAt", createdAt)
     put("updatedAt", updatedAt)
+    put("lastSeq", lastSeq)
+    put("clearedBeforeSeq", clearedBeforeSeq)
+    put("canSend", canSend)
+    put("peerIsVirtual", peerIsVirtual)
 }
 
 fun JSONObject.toConversation(): Conversation = Conversation(
@@ -161,6 +205,10 @@ fun JSONObject.toConversation(): Conversation = Conversation(
     lastMessageAt = lng("lastMessageAt"),
     createdAt = lng("createdAt"),
     updatedAt = lng("updatedAt"),
+    lastSeq = lng("lastSeq"),
+    clearedBeforeSeq = lng("clearedBeforeSeq"),
+    canSend = bool("canSend", true),
+    peerIsVirtual = bool("peerIsVirtual"),
 )
 
 // ---------------------------------------------------------------- Message
@@ -182,6 +230,11 @@ fun Message.toJson(): JSONObject = JSONObject().apply {
     put("autoReply", autoReply)
     put("impersonation", impersonation)
     put("mentions", JSONArray().putStrings(mentions))
+    put("seq", seq)
+    put("clientMsgId", clientMsgId ?: JSONObject.NULL)
+    put("errorMessage", errorMessage ?: JSONObject.NULL)
+    put("retryable", retryable)
+    put("source", source)
 }
 
 fun JSONObject.toMessage(): Message = Message(
@@ -201,6 +254,11 @@ fun JSONObject.toMessage(): Message = Message(
     autoReply = bool("autoReply"),
     impersonation = bool("impersonation"),
     mentions = strList("mentions"),
+    seq = lng("seq"),
+    clientMsgId = strOrNull("clientMsgId"),
+    errorMessage = strOrNull("errorMessage"),
+    retryable = bool("retryable", true),
+    source = str("source", "user"),
 )
 
 // ---------------------------------------------------------------- Contact / requests
@@ -213,6 +271,8 @@ fun Contact.toJson(): JSONObject = JSONObject().apply {
     put("avatarPath", avatarPath ?: JSONObject.NULL)
     put("createdAt", createdAt)
     put("updatedAt", updatedAt)
+    put("rainId", rainId)
+    put("isVirtual", isVirtual)
 }
 
 fun JSONObject.toContact(): Contact = Contact(
@@ -223,6 +283,8 @@ fun JSONObject.toContact(): Contact = Contact(
     avatarPath = strOrNull("avatarPath"),
     createdAt = lng("createdAt"),
     updatedAt = lng("updatedAt"),
+    rainId = str("rainId"),
+    isVirtual = bool("isVirtual"),
 )
 
 fun FriendRequest.toJson(): JSONObject = JSONObject().apply {
@@ -233,6 +295,8 @@ fun FriendRequest.toJson(): JSONObject = JSONObject().apply {
     put("autoApproved", autoApproved)
     put("contactId", contactId ?: JSONObject.NULL)
     put("createdAt", createdAt)
+    put("outgoing", outgoing)
+    put("userId", userId ?: JSONObject.NULL)
 }
 
 fun JSONObject.toFriendRequest(): FriendRequest = FriendRequest(
@@ -243,9 +307,27 @@ fun JSONObject.toFriendRequest(): FriendRequest = FriendRequest(
     autoApproved = bool("autoApproved"),
     contactId = strOrNull("contactId"),
     createdAt = lng("createdAt"),
+    outgoing = bool("outgoing"),
+    userId = strOrNull("userId"),
 )
 
 // ---------------------------------------------------------------- Group
+
+fun GroupMemberInfo.toJson(): JSONObject = JSONObject().apply {
+    put("id", id)
+    put("name", name)
+    put("avatarUrl", avatarUrl ?: JSONObject.NULL)
+    put("isVirtual", isVirtual)
+    put("role", role)
+}
+
+fun JSONObject.toGroupMemberInfo(): GroupMemberInfo = GroupMemberInfo(
+    id = str("id"),
+    name = str("name"),
+    avatarUrl = strOrNull("avatarUrl"),
+    isVirtual = bool("isVirtual"),
+    role = str("role", "member"),
+)
 
 fun Group.toJson(): JSONObject = JSONObject().apply {
     put("id", id)
@@ -255,6 +337,9 @@ fun Group.toJson(): JSONObject = JSONObject().apply {
     put("ownerId", ownerId)
     put("createdAt", createdAt)
     put("updatedAt", updatedAt)
+    put("conversationId", conversationId)
+    put("memberProfiles", JSONArray().apply { memberProfiles.forEach { put(it.toJson()) } })
+    put("myRole", myRole)
 }
 
 fun JSONObject.toGroup(): Group = Group(
@@ -265,6 +350,9 @@ fun JSONObject.toGroup(): Group = Group(
     ownerId = str("ownerId", "me"),
     createdAt = lng("createdAt"),
     updatedAt = lng("updatedAt"),
+    conversationId = str("conversationId"),
+    memberProfiles = objList("memberProfiles").map { it.toGroupMemberInfo() },
+    myRole = str("myRole", "owner"),
 )
 
 // ---------------------------------------------------------------- Moments
@@ -275,6 +363,8 @@ fun MomentComment.toJson(): JSONObject = JSONObject().apply {
     put("text", text)
     put("createdAt", createdAt)
     put("replyToName", replyToName ?: JSONObject.NULL)
+    put("authorId", authorId)
+    put("replyToId", replyToId ?: JSONObject.NULL)
 }
 
 fun JSONObject.toMomentComment(): MomentComment = MomentComment(
@@ -283,6 +373,8 @@ fun JSONObject.toMomentComment(): MomentComment = MomentComment(
     text = str("text"),
     createdAt = lng("createdAt"),
     replyToName = strOrNull("replyToName"),
+    authorId = str("authorId"),
+    replyToId = strOrNull("replyToId"),
 )
 
 fun Moment.toJson(): JSONObject = JSONObject().apply {
@@ -297,6 +389,9 @@ fun Moment.toJson(): JSONObject = JSONObject().apply {
     put("likedByMe", likedByMe)
     put("likeCount", likeCount)
     put("comments", JSONArray().apply { comments.forEach { put(it.toJson()) } })
+    put("visibility", visibility)
+    put("commentCount", commentCount)
+    put("isMine", isMine)
 }
 
 fun JSONObject.toMoment(): Moment = Moment(
@@ -311,6 +406,9 @@ fun JSONObject.toMoment(): Moment = Moment(
     likedByMe = bool("likedByMe"),
     likeCount = int("likeCount"),
     comments = objList("comments").map { it.toMomentComment() },
+    visibility = str("visibility", "friends"),
+    commentCount = int("commentCount"),
+    isMine = bool("isMine"),
 )
 
 // ---------------------------------------------------------------- Virtual contacts
@@ -331,6 +429,14 @@ fun VirtualContact.toJson(): JSONObject = JSONObject().apply {
     put("passcodeHash", passcodeHash)
     put("createdAt", createdAt)
     put("updatedAt", updatedAt)
+    put("rainId", rainId)
+    put("ownerId", ownerId ?: JSONObject.NULL)
+    put("distilledPersona", distilledPersona)
+    put("tagline", tagline)
+    put("greeting", greeting)
+    put("groupReplyMode", groupReplyMode)
+    put("distilling", distilling)
+    put("isDeleted", isDeleted)
 }
 
 fun JSONObject.toVirtualContact(): VirtualContact = VirtualContact(
@@ -349,6 +455,14 @@ fun JSONObject.toVirtualContact(): VirtualContact = VirtualContact(
     passcodeHash = str("passcodeHash"),
     createdAt = lng("createdAt"),
     updatedAt = lng("updatedAt"),
+    rainId = str("rainId"),
+    ownerId = strOrNull("ownerId"),
+    distilledPersona = str("distilledPersona"),
+    tagline = str("tagline"),
+    greeting = str("greeting"),
+    groupReplyMode = str("groupReplyMode", "mention_only"),
+    distilling = bool("distilling"),
+    isDeleted = bool("isDeleted"),
 )
 
 fun VirtualMemory.toJson(): JSONObject = JSONObject().apply {
@@ -357,6 +471,7 @@ fun VirtualMemory.toJson(): JSONObject = JSONObject().apply {
     put("content", content)
     put("source", source.name)
     put("createdAt", createdAt)
+    put("importance", importance)
 }
 
 fun JSONObject.toVirtualMemory(): VirtualMemory = VirtualMemory(
@@ -365,6 +480,7 @@ fun JSONObject.toVirtualMemory(): VirtualMemory = VirtualMemory(
     content = str("content"),
     source = enumOr("source", MemorySource.Manual),
     createdAt = lng("createdAt"),
+    importance = int("importance", 3),
 )
 
 fun VirtualLogEntry.toJson(): JSONObject = JSONObject().apply {

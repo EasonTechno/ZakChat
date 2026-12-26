@@ -1,15 +1,29 @@
 package com.zakchat.android.data.model
 
-/** ZakChat 客户端领域模型。所有数据均由用户在本机产生或未来由 Rust 服务端同步，不包含任何内置示例数据。 */
+/** ZakChat 客户端领域模型。所有数据均由用户在本机产生或由 Rust 服务端同步，不包含任何内置示例数据。 */
 
 const val ME_ID = "me"
 const val SYSTEM_ID = "system"
 
 data class UserProfile(
     val id: String = "",
+    val rainId: String = "",
     val nickname: String = "",
     val bio: String = "",
     val avatarPath: String? = null,
+    val isElite: Boolean = false,
+    val unreadTotal: Int = 0,
+    val email: String = "",
+    val profileCompleted: Boolean = false,
+)
+
+data class ImCredentials(
+    val imUserId: String = "",
+    val token: String = "",
+    val host: String = "",
+    val tcpPort: Int = 8901,
+    val useTls: Boolean = false,
+    val expiresAt: Long = 0L,
 )
 
 enum class Appearance(val label: String) {
@@ -40,9 +54,14 @@ data class Attachment(
     val height: Int = 0,
     val durationMs: Long = 0L,
     val sizeBytes: Long = 0L,
+    /** 远端媒体附件 id（上传完成后回填；重试发送时复用，避免重复上传）。 */
+    val remoteId: String? = null,
+    /** 远端短时签名访问地址。 */
+    val remoteUrl: String? = null,
 ) {
     val isImage: Boolean get() = mime.startsWith("image/")
     val isAudio: Boolean get() = mime.startsWith("audio/")
+    val isRemoteOnly: Boolean get() = remoteUrl != null && remoteId != null && path.isBlank()
 }
 
 enum class ConversationKind { Direct, Virtual, Group }
@@ -62,6 +81,10 @@ data class Conversation(
     val lastMessageAt: Long = 0L,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
+    val lastSeq: Long = 0L,
+    val clearedBeforeSeq: Long = 0L,
+    val canSend: Boolean = true,
+    val peerIsVirtual: Boolean = false,
 )
 
 enum class MessageKind { Text, Image, File, Voice, System }
@@ -85,7 +108,19 @@ data class Message(
     val autoReply: Boolean = false,
     val impersonation: Boolean = false,
     val mentions: List<String> = emptyList(),
-)
+    /** 服务端会话内单调递增序号（本地乐观消息为 0）。 */
+    val seq: Long = 0L,
+    /** 幂等键：本地乐观消息与服务端消息共享同一个 client_msg_id。 */
+    val clientMsgId: String? = null,
+    /** 发送失败原因（面向用户的中文提示）。 */
+    val errorMessage: String? = null,
+    /** 失败后是否可自动/手动重试（网络/5xx 可重试；业务 4xx 不可重试）。 */
+    val retryable: Boolean = true,
+    /** user / impersonation / ai / system。 */
+    val source: String = "user",
+) {
+    val isLocalPending: Boolean get() = id.startsWith("local-")
+}
 
 data class Contact(
     val id: String,
@@ -95,6 +130,8 @@ data class Contact(
     val avatarPath: String? = null,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
+    val rainId: String = "",
+    val isVirtual: Boolean = false,
 )
 
 enum class FriendRequestStatus(val label: String) {
@@ -111,6 +148,16 @@ data class FriendRequest(
     val autoApproved: Boolean = false,
     val contactId: String? = null,
     val createdAt: Long = 0L,
+    val outgoing: Boolean = false,
+    val userId: String? = null,
+)
+
+data class GroupMemberInfo(
+    val id: String,
+    val name: String,
+    val avatarUrl: String? = null,
+    val isVirtual: Boolean = false,
+    val role: String = "member",
 )
 
 data class Group(
@@ -121,6 +168,9 @@ data class Group(
     val ownerId: String = ME_ID,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
+    val conversationId: String = "",
+    val memberProfiles: List<GroupMemberInfo> = emptyList(),
+    val myRole: String = "owner",
 )
 
 data class MomentComment(
@@ -129,6 +179,8 @@ data class MomentComment(
     val text: String,
     val createdAt: Long = 0L,
     val replyToName: String? = null,
+    val authorId: String = "",
+    val replyToId: String? = null,
 )
 
 data class Moment(
@@ -143,6 +195,9 @@ data class Moment(
     val likedByMe: Boolean = false,
     val likeCount: Int = 0,
     val comments: List<MomentComment> = emptyList(),
+    val visibility: String = "friends",
+    val commentCount: Int = 0,
+    val isMine: Boolean = false,
 )
 
 enum class ReplyStyle(val label: String, val hint: String) {
@@ -167,12 +222,25 @@ data class VirtualContact(
     val passcodeHash: String = "",
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
+    val rainId: String = "",
+    val ownerId: String? = null,
+    val distilledPersona: String = "",
+    val tagline: String = "",
+    val greeting: String = "",
+    val groupReplyMode: String = "mention_only",
+    val distilling: Boolean = false,
+    val isDeleted: Boolean = false,
 )
 
 enum class MemorySource(val label: String, val displayName: String) {
     Manual("manual", "手动"),
     Impersonation("impersonation", "代它说话"),
-    Ai("ai", "自动"),
+    Ai("ai", "自动");
+
+    companion object {
+        fun fromLabel(label: String?): MemorySource =
+            entries.firstOrNull { it.label == label } ?: Manual
+    }
 }
 
 data class VirtualMemory(
@@ -181,6 +249,7 @@ data class VirtualMemory(
     val content: String,
     val source: MemorySource = MemorySource.Manual,
     val createdAt: Long = 0L,
+    val importance: Int = 3,
 )
 
 enum class VirtualLogKind(val label: String) {
@@ -200,4 +269,248 @@ data class VirtualLogEntry(
     val kind: VirtualLogKind,
     val message: String,
     val createdAt: Long = 0L,
+)
+
+// ---------------------------------------------------------------- 服务端策略 / 运行 / 沙箱
+
+data class PolicyValues(
+    val autoReply: Boolean = true,
+    val allowTools: Boolean = false,
+)
+
+data class FriendPolicy(
+    val friendId: String,
+    val friendName: String,
+    val friendAvatarUrl: String? = null,
+    val autoReply: Boolean? = null,
+    val allowTools: Boolean? = null,
+    val effectiveAutoReply: Boolean = true,
+    val effectiveAllowTools: Boolean = false,
+    val updatedAt: Long = 0L,
+)
+
+data class VirtualPolicies(
+    val contactId: String,
+    val default: PolicyValues = PolicyValues(),
+    val overrides: List<FriendPolicy> = emptyList(),
+)
+
+enum class DistillationStatus { Pending, Running, Succeeded, Failed }
+
+data class Distillation(
+    val id: String,
+    val contactId: String,
+    val mode: String = "preview",
+    val status: DistillationStatus = DistillationStatus.Pending,
+    val messageCount: Int = 0,
+    val resultPersona: String? = null,
+    val errorCode: String? = null,
+    val appliedAt: Long? = null,
+    val createdAt: Long = 0L,
+    val finishedAt: Long? = null,
+) {
+    val statusLabel: String
+        get() = when (status) {
+            DistillationStatus.Pending -> "排队中"
+            DistillationStatus.Running -> "运行中"
+            DistillationStatus.Succeeded -> "已完成"
+            DistillationStatus.Failed -> "失败"
+        }
+}
+
+data class VcRun(
+    val id: String,
+    val contactId: String,
+    val conversationId: String = "",
+    val status: String = "pending",
+    val allowToolsSnapshot: Boolean = false,
+    val autoReplySnapshot: Boolean = true,
+    val model: String? = null,
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val outputMessageId: String? = null,
+    val errorCode: String? = null,
+    val errorMessage: String? = null,
+    val createdAt: Long = 0L,
+    val finishedAt: Long? = null,
+    val triggerMessageIds: List<String> = emptyList(),
+)
+
+data class VcRunEvent(
+    val runId: String,
+    val seq: Int,
+    val kind: String,
+    val payloadJson: String = "{}",
+    val createdAt: Long = 0L,
+)
+
+data class SandboxStatus(
+    val contactId: String,
+    val sessionId: String? = null,
+    val containerName: String = "",
+    val image: String? = null,
+    val status: String = "not_created",
+    val stopReason: String? = null,
+    val startedAt: Long? = null,
+    val lastActiveAt: Long? = null,
+    val stoppedAt: Long? = null,
+    val idleTimeoutSeconds: Long = 900,
+) {
+    val statusLabel: String
+        get() = when (status) {
+            "not_created" -> "未创建"
+            "starting" -> "启动中"
+            "running" -> "运行中"
+            "stopped" -> "已停止"
+            "failed" -> "失败"
+            "removed" -> "已移除"
+            else -> status
+        }
+}
+
+data class SandboxLog(
+    val id: Long,
+    val contactId: String,
+    val sessionId: String? = null,
+    val runId: String? = null,
+    val stream: String = "stdout",
+    val content: String = "",
+    val exitCode: Int? = null,
+    val createdAt: Long = 0L,
+)
+
+data class SandboxExecResult(
+    val execId: String,
+    val sessionId: String,
+    val exitCode: Int,
+    val timedOut: Boolean = false,
+    val durationMs: Long = 0L,
+    val stdout: String = "",
+    val stderr: String = "",
+    val truncated: Boolean = false,
+)
+
+// ---------------------------------------------------------------- 远端传输辅助模型
+
+data class UploadHeader(val name: String, val value: String)
+
+data class UploadSlot(
+    val attachmentId: String,
+    val uploadUrl: String,
+    val method: String = "PUT",
+    val headers: List<UploadHeader> = emptyList(),
+    val expiresAt: Long = 0L,
+)
+
+data class RemoteAttachment(
+    val id: String,
+    val purpose: String = "",
+    val filename: String = "",
+    val mimeType: String = "application/octet-stream",
+    val sizeBytes: Long = 0L,
+    val width: Int? = null,
+    val height: Int? = null,
+    val status: String = "",
+    val url: String? = null,
+)
+
+data class RemoteUserSummary(
+    val id: String,
+    val rainId: String = "",
+    val displayName: String = "",
+    val avatarUrl: String? = null,
+    val bio: String = "",
+    val isVirtual: Boolean = false,
+    val deletedAt: Long? = null,
+)
+
+data class RemoteUser(
+    val summary: RemoteUserSummary,
+    val isElite: Boolean = false,
+    val relationship: String = "none",
+    val createdAt: Long = 0L,
+    val email: String? = null,
+    val profileCompleted: Boolean = false,
+)
+
+data class Friendship(
+    val id: String,
+    val status: String = "pending",
+    val autoAccepted: Boolean = false,
+    val requester: RemoteUserSummary,
+    val addressee: RemoteUserSummary,
+    val message: String? = null,
+    val createdAt: Long = 0L,
+    val respondedAt: Long? = null,
+) {
+    fun other(myId: String): RemoteUserSummary = if (requester.id == myId) addressee else requester
+    fun isOutgoing(myId: String): Boolean = requester.id == myId
+}
+
+data class FriendItem(
+    val user: RemoteUserSummary,
+    val isVirtual: Boolean = false,
+    val friendSince: Long = 0L,
+)
+
+data class AuthSession(
+    val accessToken: String,
+    val refreshToken: String,
+    val expiresIn: Long,
+    val refreshExpiresIn: Long,
+    val user: RemoteUser,
+    val im: ImCredentials,
+    val deviceId: String,
+)
+
+/** POST /api/v1/auth/email-code 响应：{sent, expires_in, resend_after}。 */
+data class EmailCodeResult(
+    val sent: Boolean = true,
+    val expiresIn: Long = 600,
+    val resendAfter: Long = 60,
+)
+
+data class MessagePage(
+    val items: List<Message>,
+    val nextBeforeSeq: Long? = null,
+    val nextAfterSeq: Long? = null,
+    val hasMore: Boolean = false,
+)
+
+data class SyncEventItem(
+    val id: Long,
+    val kind: String,
+    val entityType: String = "",
+    val entityId: String? = null,
+    val conversationId: String? = null,
+    val payloadJson: String = "{}",
+    val createdAt: Long = 0L,
+)
+
+data class SyncEventsPage(
+    val items: List<SyncEventItem>,
+    val nextCursor: Long,
+    val hasMore: Boolean = false,
+)
+
+data class BootstrapSnapshot(
+    val cursor: Long,
+    val me: UserProfile,
+    val devicesJson: String = "[]",
+    val friends: List<FriendItem>,
+    val conversations: List<Conversation>,
+    val ownedVirtualContacts: List<VirtualContact>,
+    val serverTime: Long = 0L,
+)
+
+data class MomentMediaInput(
+    val attachmentId: String,
+    val width: Int? = null,
+    val height: Int? = null,
+)
+
+data class MomentLikeResult(
+    val momentId: String,
+    val likedByMe: Boolean,
+    val likeCount: Int,
 )

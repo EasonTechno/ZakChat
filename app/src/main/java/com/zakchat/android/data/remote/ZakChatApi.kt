@@ -1,155 +1,263 @@
 package com.zakchat.android.data.remote
 
-import com.zakchat.android.data.codec.toConversation
-import com.zakchat.android.data.codec.toContact
-import com.zakchat.android.data.codec.toFriendRequest
-import com.zakchat.android.data.codec.toGroup
-import com.zakchat.android.data.codec.toJson
-import com.zakchat.android.data.codec.toMessage
-import com.zakchat.android.data.codec.toMoment
-import com.zakchat.android.data.codec.toUserProfile
-import com.zakchat.android.data.codec.toVirtualContact
-import com.zakchat.android.data.codec.toVirtualMemory
-import com.zakchat.android.data.model.Contact
+import com.zakchat.android.data.model.AuthSession
+import com.zakchat.android.data.model.BootstrapSnapshot
 import com.zakchat.android.data.model.Conversation
-import com.zakchat.android.data.model.FriendRequest
+import com.zakchat.android.data.model.Distillation
+import com.zakchat.android.data.model.EmailCodeResult
+import com.zakchat.android.data.model.FriendItem
+import com.zakchat.android.data.model.Friendship
 import com.zakchat.android.data.model.Group
+import com.zakchat.android.data.model.GroupMemberInfo
+import com.zakchat.android.data.model.ImCredentials
 import com.zakchat.android.data.model.Message
+import com.zakchat.android.data.model.MessagePage
 import com.zakchat.android.data.model.Moment
+import com.zakchat.android.data.model.MomentComment
+import com.zakchat.android.data.model.MomentLikeResult
+import com.zakchat.android.data.model.MomentMediaInput
+import com.zakchat.android.data.model.PolicyValues
+import com.zakchat.android.data.model.RemoteAttachment
+import com.zakchat.android.data.model.RemoteUser
+import com.zakchat.android.data.model.SandboxExecResult
+import com.zakchat.android.data.model.SandboxLog
+import com.zakchat.android.data.model.SandboxStatus
+import com.zakchat.android.data.model.SyncEventsPage
+import com.zakchat.android.data.model.UploadHeader
+import com.zakchat.android.data.model.UploadSlot
 import com.zakchat.android.data.model.UserProfile
+import com.zakchat.android.data.model.VcRun
+import com.zakchat.android.data.model.VcRunEvent
 import com.zakchat.android.data.model.VirtualContact
-import com.zakchat.android.data.model.VirtualLogEntry
 import com.zakchat.android.data.model.VirtualMemory
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import org.json.JSONArray
+import com.zakchat.android.data.model.VirtualPolicies
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
-
-class ApiException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
 /**
- * 面向未来 Rust 服务端的接口契约。
- * 约定：JSON camelCase，字段与 data/model 中模型一致；路径前缀 /api/v1。
+ * 统一 API 错误（对应服务端 ErrorEnvelope `{"error":{code,message,details,request_id}}`）。
+ * `httpStatus == 0` 表示网络层失败（连接失败/超时）。
  */
-interface ZakChatApi {
-    val baseUrl: String
-    suspend fun health(): Result<Unit>
-    suspend fun fetchProfile(): Result<UserProfile>
-    suspend fun fetchConversations(): Result<List<Conversation>>
-    suspend fun pushMessage(conversationId: String, message: Message): Result<Message>
-    suspend fun fetchContacts(): Result<List<Contact>>
-    suspend fun submitFriendRequest(name: String, note: String): Result<FriendRequest>
-    suspend fun fetchGroups(): Result<List<Group>>
-    suspend fun fetchMoments(): Result<List<Moment>>
-    suspend fun publishMoment(moment: Moment): Result<Moment>
-    suspend fun fetchVirtualContacts(): Result<List<VirtualContact>>
-    suspend fun fetchMemories(virtualId: String): Result<List<VirtualMemory>>
-    suspend fun pushLog(virtualId: String, entry: VirtualLogEntry): Result<Unit>
+class ApiException(
+    val code: String,
+    message: String,
+    val httpStatus: Int = 0,
+    val details: JSONObject? = null,
+    val requestId: String? = null,
+    val retryable: Boolean = httpStatus == 0 || httpStatus >= 500,
+) : Exception(message) {
+    val isNetwork: Boolean get() = httpStatus == 0
+
+    /** 按错误码映射面向用户的中文提示（不直接展示服务端 message）。 */
+    fun userMessage(): String {
+        if (isNetwork) return message.orEmpty().ifBlank { "无法连接服务端，请检查网络与服务端地址" }
+        return when (code) {
+            "invalid_credentials" -> "账号或密码错误"
+            "virtual_login_forbidden" -> "虚拟联系人账号不能登录"
+            "account_disabled" -> "账号已注销或停用"
+            "unauthorized", "token_expired" -> "登录已过期，请重新登录"
+            "refresh_token_invalid", "refresh_token_reused" -> "登录已失效，请重新登录"
+            "username_taken" -> "用户名已被占用"
+            "email_taken" -> "该邮箱已注册，请直接登录"
+            "email_domain_not_allowed" -> "仅支持主流邮箱域名（qq.com、163.com、gmail.com、outlook.com 等）"
+            "code_required" -> "请输入邮箱验证码"
+            "code_invalid" -> "验证码不正确，请重新输入"
+            "code_expired" -> "验证码已过期，请重新获取"
+            "code_too_many_attempts" -> "验证码尝试次数过多，请稍后重新获取"
+            "mail_disabled" -> "服务端未启用邮箱验证码服务（mail_disabled）"
+            "mail_not_configured" -> "服务端邮件服务未配置（mail_not_configured）"
+            "mail_send_failed" -> "验证码邮件发送失败，请稍后重试"
+            "rain_id_taken" -> "Rain ID 已被占用"
+            "not_virtual_owner" -> "只有创建者可以管理该联系人"
+            "elite_required" -> "当前账号不支持创建联系人（需要 Elite 权限）"
+            "not_found" -> "未找到对应的用户或内容"
+            "already_friends" -> "对方已经在好友列表中"
+            "friend_request_exists" -> "好友申请已发送，等待对方通过"
+            "friend_required" -> "需要先成为好友才能操作"
+            "virtual_contact_deleted" -> "该联系人已注销"
+            "group_dissolved" -> "群聊已解散"
+            "not_group_member" -> "你不在该群聊中"
+            "not_in_conversation" -> "你不在该会话中"
+            "group_full" -> "群成员数量已达上限"
+            "owner_must_transfer" -> "群主需先转让群聊"
+            "muted" -> "你已被禁言"
+            "cursor_expired" -> "同步游标已过期"
+            "payload_too_large" -> "文件过大，无法上传"
+            "too_many_attachments" -> "附件数量超过上限"
+            "rate_limited" -> {
+                val retry = details?.optLong("retry_after", 0L) ?: 0L
+                if (retry > 0) "操作过于频繁，请 $retry 秒后重试" else "操作过于频繁，请稍后再试"
+            }
+            "quota_exceeded" -> "配额已用尽，请稍后再试"
+            "sandbox_unavailable" -> "服务端沙箱运行时不可用（sandbox_unavailable）"
+            "service_unavailable", "timeout" -> "服务暂时不可用，请稍后重试"
+            "forbidden" -> "没有权限执行该操作"
+            "conflict" -> "操作冲突，请刷新后重试"
+            "validation_error" -> validationMessage()
+            "internal_error" -> "服务端内部错误，请稍后重试"
+            "bad_request" -> "请求格式无效"
+            "tool_not_allowed" -> "该工具调用未被允许"
+            "distillation_not_ready" -> "蒸馏任务尚未完成"
+            "run_not_finished" -> "运行尚未结束"
+            "file_missing" -> "本地文件不存在，无法上传"
+            else -> message.orEmpty().ifBlank { "请求失败（$code）" }
+        }
+    }
+
+    private fun validationMessage(): String {
+        val reason = details?.optString("reason", "").orEmpty()
+        if (reason == "insufficient_impersonation_samples") {
+            return "代它说话样本少于 3 条，无法进行人格蒸馏"
+        }
+        val field = details?.optString("field", "").orEmpty()
+        return when (field) {
+            "email" -> "请输入有效的邮箱地址"
+            "code" -> "请输入 6 位邮箱验证码"
+            "purpose" -> "验证码用途无效"
+            "new_password" -> "新密码长度需为 8–72 位"
+            "username" -> "用户名需为 3–32 位小写字母、数字或下划线"
+            "password" -> "密码长度需为 8–72 位"
+            "display_name" -> "昵称长度需为 1–32 字"
+            "persona" -> "人格描述需为 1–8000 字"
+            "bio" -> "简介不能超过 200 字"
+            "avatar_url" -> "头像地址无效或与附件同时提供"
+            "content" -> "内容长度或格式不符合要求"
+            "command" -> "命令不符合要求"
+            else -> "输入内容不符合要求"
+        }
+    }
 }
 
-/**
- * 仅依赖 JDK HttpURLConnection 的远端客户端占位实现。
- * baseUrl 由设置项提供（默认 http://10.0.2.2:8080，即模拟器访问宿主机）。
- * 服务端未启动或网络不可达时所有调用返回 Result.failure，本地缓存继续工作。
- */
-class HttpZakChatApi(private val baseUrlProvider: () -> String) : ZakChatApi {
-    override val baseUrl: String get() = baseUrlProvider()
+/** 面向 Rust 服务端 `docs/openapi.yaml` 的完整 REST 客户端（snake_case JSON，/api/v1 前缀）。 */
+interface ZakChatApi {
+    val baseUrl: String
 
-    private suspend fun <T> call(block: () -> T): Result<T> = runCatching { withContext(Dispatchers.IO) { block() } }
+    /** GET /healthz（服务端健康检查，非 /api/v1 前缀）。 */
+    suspend fun health(): Result<Unit>
 
-    private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
+    // ---------------------------------------------------------------- 认证
+    /** POST /api/v1/auth/email-code：发送邮箱验证码（purpose = register | reset_password）。 */
+    suspend fun requestEmailCode(email: String, purpose: String): EmailCodeResult
+    suspend fun register(email: String, password: String, displayName: String?, deviceId: String, code: String? = null): AuthSession
+    suspend fun login(identifier: String, password: String, deviceId: String): AuthSession
+    suspend fun refresh(refreshToken: String, deviceId: String): AuthSession
+    suspend fun logout(refreshToken: String?)
+    /** POST /api/v1/auth/password/forgot：发送找回密码验证码（不回显账号是否存在）。 */
+    suspend fun forgotPassword(email: String)
+    /** POST /api/v1/auth/password/reset：使用验证码重设密码。 */
+    suspend fun resetPassword(email: String, code: String, newPassword: String)
+    suspend fun imToken(): ImCredentials
 
-    private fun request(method: String, path: String, body: JSONObject? = null): JSONObject {
-        val base = baseUrl.trim().trimEnd('/')
-        if (base.isEmpty()) throw ApiException("未配置服务端地址")
-        val conn = (URL(base + path).openConnection() as HttpURLConnection).apply {
-            requestMethod = method
-            connectTimeout = 5000
-            readTimeout = 8000
-            setRequestProperty("Accept", "application/json")
-            if (body != null) {
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            }
-        }
-        try {
-            if (body != null) {
-                conn.outputStream.use { out -> out.write(body.toString().toByteArray(Charsets.UTF_8)) }
-            }
-            val code = conn.responseCode
-            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader()
-                ?.use { it.readText() }
-                .orEmpty()
-            if (code !in 200..299) throw ApiException("HTTP $code ${text.take(120)}")
-            return if (text.isBlank()) JSONObject() else JSONObject(text)
-        } finally {
-            conn.disconnect()
-        }
-    }
+    // ---------------------------------------------------------------- 当前用户 / 用户查询
+    suspend fun fetchMe(): UserProfile
+    suspend fun updateMe(displayName: String?, bio: String?, avatarAttachmentId: String?): UserProfile
+    suspend fun updateMeAvatarUrl(avatarUrl: String?): UserProfile
+    suspend fun searchUsers(q: String): List<RemoteUser>
+    suspend fun fetchUserByRainId(rainId: String): RemoteUser
+    suspend fun fetchUser(userId: String): RemoteUser
 
-    private fun JSONObject.items(): List<JSONObject> {
-        val arr: JSONArray = optJSONArray("items") ?: JSONArray()
-        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
-    }
+    // ---------------------------------------------------------------- 好友
+    suspend fun createFriendRequest(userId: String?, rainId: String?, message: String?): Friendship
+    suspend fun fetchFriendRequests(direction: String, status: String): List<Friendship>
+    suspend fun acceptFriendRequest(requestId: String): Friendship
+    suspend fun rejectFriendRequest(requestId: String): Friendship
+    suspend fun fetchFriends(): List<FriendItem>
+    suspend fun deleteFriend(userId: String)
 
-    override suspend fun health(): Result<Unit> = call {
-        request("GET", "/api/v1/health")
-        Unit
-    }
+    // ---------------------------------------------------------------- 会话与消息
+    suspend fun fetchConversations(): List<Conversation>
+    suspend fun createDirectConversation(peerUserId: String): Conversation
+    suspend fun getConversation(conversationId: String): Conversation
+    suspend fun updateConversation(conversationId: String, isPinned: Boolean?, isMuted: Boolean?): Conversation
+    suspend fun markRead(conversationId: String, seq: Long)
+    suspend fun clearConversation(conversationId: String): Conversation
+    suspend fun fetchMessages(conversationId: String, beforeSeq: Long? = null, afterSeq: Long? = null, limit: Int = 50): MessagePage
+    suspend fun sendMessage(
+        conversationId: String,
+        clientMsgId: String,
+        contentType: String,
+        content: String?,
+        attachmentIds: List<String>,
+        replyToMessageId: String?,
+        mentions: List<String>,
+    ): Message
+    suspend fun recallMessage(conversationId: String, messageId: String): Message
 
-    override suspend fun fetchProfile(): Result<UserProfile> = call {
-        val json = request("GET", "/api/v1/me")
-        (json.optJSONObject("user") ?: json).toUserProfile()
-    }
+    // ---------------------------------------------------------------- 同步
+    suspend fun bootstrap(): BootstrapSnapshot
+    suspend fun syncEvents(cursor: Long, limit: Int = 200): SyncEventsPage
 
-    override suspend fun fetchConversations(): Result<List<Conversation>> = call {
-        request("GET", "/api/v1/conversations").items().map { it.toConversation() }
-    }
+    // ---------------------------------------------------------------- 群
+    suspend fun createGroup(name: String, memberIds: List<String>, avatarAttachmentId: String? = null): Group
+    suspend fun fetchGroups(): List<Group>
+    suspend fun fetchGroup(groupId: String): Group
+    suspend fun updateGroup(groupId: String, name: String? = null, announcement: String? = null): Group
+    suspend fun deleteGroup(groupId: String)
+    suspend fun fetchGroupMembers(groupId: String): List<GroupMemberInfo>
+    suspend fun addGroupMembers(groupId: String, userIds: List<String>)
+    suspend fun removeGroupMember(groupId: String, userId: String)
+    suspend fun leaveGroup(groupId: String)
 
-    override suspend fun pushMessage(conversationId: String, message: Message): Result<Message> = call {
-        val json = request("POST", "/api/v1/conversations/${enc(conversationId)}/messages", message.toJson())
-        (json.optJSONObject("message") ?: json).toMessage()
-    }
+    // ---------------------------------------------------------------- 朋友圈
+    suspend fun createMoment(content: String?, media: List<MomentMediaInput>, visibility: String): Moment
+    suspend fun fetchMomentsFeed(): List<Moment>
+    suspend fun fetchMoment(momentId: String): Moment
+    suspend fun deleteMoment(momentId: String)
+    suspend fun likeMoment(momentId: String, like: Boolean): MomentLikeResult
+    suspend fun fetchMomentComments(momentId: String): List<MomentComment>
+    suspend fun createMomentComment(momentId: String, content: String, replyToCommentId: String?): MomentComment
+    suspend fun deleteMomentComment(momentId: String, commentId: String)
 
-    override suspend fun fetchContacts(): Result<List<Contact>> = call {
-        request("GET", "/api/v1/contacts").items().map { it.toContact() }
-    }
+    // ---------------------------------------------------------------- 媒体
+    suspend fun createUpload(purpose: String, filename: String, mime: String, sizeBytes: Long): UploadSlot
+    suspend fun completeUpload(attachmentId: String, width: Int?, height: Int?): RemoteAttachment
+    suspend fun uploadBytes(url: String, method: String, headers: List<UploadHeader>, bytes: ByteArray, contentType: String)
 
-    override suspend fun submitFriendRequest(name: String, note: String): Result<FriendRequest> = call {
-        val body = JSONObject().apply {
-            put("name", name)
-            put("note", note)
-        }
-        request("POST", "/api/v1/friend-requests", body).toFriendRequest()
-    }
-
-    override suspend fun fetchGroups(): Result<List<Group>> = call {
-        request("GET", "/api/v1/groups").items().map { it.toGroup() }
-    }
-
-    override suspend fun fetchMoments(): Result<List<Moment>> = call {
-        request("GET", "/api/v1/moments").items().map { it.toMoment() }
-    }
-
-    override suspend fun publishMoment(moment: Moment): Result<Moment> = call {
-        val json = request("POST", "/api/v1/moments", moment.toJson())
-        (json.optJSONObject("moment") ?: json).toMoment()
-    }
-
-    override suspend fun fetchVirtualContacts(): Result<List<VirtualContact>> = call {
-        request("GET", "/api/v1/virtual-contacts").items().map { it.toVirtualContact() }
-    }
-
-    override suspend fun fetchMemories(virtualId: String): Result<List<VirtualMemory>> = call {
-        request("GET", "/api/v1/virtual-contacts/${enc(virtualId)}/memories").items().map { it.toVirtualMemory() }
-    }
-
-    override suspend fun pushLog(virtualId: String, entry: VirtualLogEntry): Result<Unit> = call {
-        request("POST", "/api/v1/virtual-contacts/${enc(virtualId)}/logs", entry.toJson())
-        Unit
-    }
+    // ---------------------------------------------------------------- 虚拟联系人控制面
+    suspend fun createVirtualContact(
+        displayName: String,
+        persona: String,
+        bio: String,
+        avatarAttachmentId: String?,
+        policy: PolicyValues?,
+    ): VirtualContact
+    suspend fun fetchMyVirtualContacts(includeDeleted: Boolean = false): List<VirtualContact>
+    suspend fun fetchVirtualContact(contactId: String): VirtualContact
+    suspend fun updateVirtualContact(
+        contactId: String,
+        displayName: String? = null,
+        bio: String? = null,
+        persona: String? = null,
+        avatarAttachmentId: String? = null,
+        clearAvatar: Boolean = false,
+    ): VirtualContact
+    suspend fun deleteVirtualContact(contactId: String)
+    suspend fun fetchPolicies(contactId: String): VirtualPolicies
+    suspend fun putDefaultPolicy(contactId: String, autoReply: Boolean, allowTools: Boolean): VirtualPolicies
+    suspend fun putFriendPolicy(contactId: String, friendUserId: String, autoReply: Boolean?, allowTools: Boolean?): VirtualPolicies
+    suspend fun deleteFriendPolicy(contactId: String, friendUserId: String): VirtualPolicies
+    suspend fun impersonate(
+        contactId: String,
+        clientMsgId: String,
+        conversationId: String,
+        contentType: String,
+        content: String?,
+        attachmentIds: List<String>,
+        replyToMessageId: String?,
+    ): Message
+    suspend fun fetchMemories(contactId: String, source: String? = null): List<VirtualMemory>
+    suspend fun createMemory(contactId: String, content: String, importance: Int = 3): VirtualMemory
+    suspend fun deleteMemory(contactId: String, memoryId: String)
+    suspend fun clearMemories(contactId: String, source: String? = null): Int
+    suspend fun createDistillation(contactId: String, mode: String): Distillation
+    suspend fun fetchDistillations(contactId: String): List<Distillation>
+    suspend fun getDistillation(contactId: String, distillationId: String): Distillation
+    suspend fun applyDistillation(contactId: String, distillationId: String): VirtualContact
+    suspend fun fetchRuns(contactId: String): List<VcRun>
+    suspend fun fetchRunEvents(contactId: String, runId: String): List<VcRunEvent>
+    suspend fun fetchSandbox(contactId: String): SandboxStatus
+    suspend fun startSandbox(contactId: String): SandboxStatus
+    suspend fun stopSandbox(contactId: String): SandboxStatus
+    suspend fun restartSandbox(contactId: String): SandboxStatus
+    suspend fun fetchSandboxLogs(contactId: String, afterId: Long? = null): List<SandboxLog>
+    suspend fun execSandbox(contactId: String, command: String, timeoutMs: Int? = null): SandboxExecResult
 }

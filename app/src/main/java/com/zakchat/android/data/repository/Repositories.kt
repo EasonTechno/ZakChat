@@ -8,30 +8,68 @@ import com.zakchat.android.data.model.Attachment
 import com.zakchat.android.data.model.Contact
 import com.zakchat.android.data.model.Conversation
 import com.zakchat.android.data.model.ConversationKind
+import com.zakchat.android.data.model.Distillation
+import com.zakchat.android.data.model.EmailCodeResult
+import com.zakchat.android.data.model.FriendItem
 import com.zakchat.android.data.model.FriendRequest
 import com.zakchat.android.data.model.Group
+import com.zakchat.android.data.model.ImCredentials
 import com.zakchat.android.data.model.MemorySource
 import com.zakchat.android.data.model.Message
 import com.zakchat.android.data.model.MessageKind
 import com.zakchat.android.data.model.Moment
 import com.zakchat.android.data.model.MomentComment
 import com.zakchat.android.data.model.ReplyStyle
+import com.zakchat.android.data.model.SandboxExecResult
+import com.zakchat.android.data.model.SandboxLog
+import com.zakchat.android.data.model.SandboxStatus
 import com.zakchat.android.data.model.UserProfile
+import com.zakchat.android.data.model.VcRun
+import com.zakchat.android.data.model.VcRunEvent
 import com.zakchat.android.data.model.VirtualContact
 import com.zakchat.android.data.model.VirtualLogEntry
 import com.zakchat.android.data.model.VirtualLogKind
 import com.zakchat.android.data.model.VirtualMemory
+import com.zakchat.android.data.model.VirtualPolicies
 import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 
-/** 认证 / 本机资料。远端登录占位，本地资料为用户自己填写。 */
-interface AuthRepository {
-    val profile: StateFlow<UserProfile>
-    suspend fun updateProfile(transform: (UserProfile) -> UserProfile): UserProfile
-    suspend fun refreshProfile(): Result<Unit>
+/** 认证状态：启动恢复中 / 未登录（显示登录注册页）/ 已登录。 */
+sealed interface AuthState {
+    data object Restoring : AuthState
+    data object LoggedOut : AuthState
+    data class LoggedIn(val userId: String) : AuthState
 }
 
-/** 会话与消息。本地优先，远端同步接口占位。 */
+/** 同步状态（界面显示在线/离线与最近同步时间）。 */
+sealed interface SyncStatus {
+    data object Idle : SyncStatus
+    data object Syncing : SyncStatus
+    data class Online(val lastSyncedAt: Long, val realtime: String = "ws-connecting") : SyncStatus
+    data class Offline(val message: String, val lastSyncedAt: Long? = null) : SyncStatus
+}
+
+/** 认证 / 本机资料：真实登录注册、refresh 轮换、资料同步、登出清空本账号数据。 */
+interface AuthRepository {
+    val state: StateFlow<AuthState>
+    val profile: StateFlow<UserProfile>
+    val imCredentials: StateFlow<ImCredentials?>
+
+    suspend fun restore(): Result<Unit>
+    suspend fun login(identifier: String, password: String): Result<Unit>
+    suspend fun register(email: String, displayName: String, password: String, code: String = ""): Result<Unit>
+    suspend fun requestEmailCode(email: String, purpose: String): Result<EmailCodeResult>
+    suspend fun forgotPassword(email: String): Result<Unit>
+    suspend fun resetPassword(email: String, code: String, newPassword: String): Result<Unit>
+    suspend fun logout()
+    suspend fun updateProfile(transform: (UserProfile) -> UserProfile): UserProfile
+    suspend fun refreshProfile(): Result<Unit>
+    suspend fun refreshImToken(): Result<ImCredentials>
+    suspend fun applyRemoteProfile(profile: UserProfile)
+    fun reload()
+}
+
+/** 会话与消息：远端 REST + 本地 SQLite 缓存、离线待发队列、失败重试、游标同步。 */
 interface ChatRepository {
     val conversations: StateFlow<List<Conversation>>
     val messages: StateFlow<List<Message>>
@@ -68,14 +106,23 @@ interface ChatRepository {
     suspend fun setDraft(conversationId: String, draft: String)
     suspend fun updateConversationMeta(conversationId: String, title: String? = null, avatarPath: String? = null)
     suspend fun refresh(): Result<Unit>
+    suspend fun pullConversations(): Result<Unit>
+    suspend fun pullMessages(conversationId: String, limit: Int = 50): Result<Unit>
+    suspend fun processOutbox()
+    suspend fun retryMessage(messageId: String)
+    suspend fun applyBootstrapConversations(list: List<Conversation>, friendIds: Set<String>)
+    suspend fun upsertRemoteMessage(message: Message)
+    fun reload()
 }
 
-/** 好友与好友申请（本地自动通过策略）。 */
+/** 好友与好友申请（真实好友关系 + 虚拟联系人自动通过）。 */
 interface ContactRepository {
     val contacts: StateFlow<List<Contact>>
     val requests: StateFlow<List<FriendRequest>>
 
     suspend fun sendFriendRequest(name: String, note: String = ""): Pair<FriendRequest, Contact?>
+    suspend fun acceptRequest(requestId: String)
+    suspend fun rejectRequest(requestId: String)
     suspend fun removeContact(contactId: String)
     suspend fun updateContact(
         contactId: String,
@@ -85,6 +132,9 @@ interface ContactRepository {
         avatarPath: String? = null,
     ): Contact?
     suspend fun refresh(): Result<Unit>
+    suspend fun refreshRequests(): Result<Unit>
+    suspend fun applyBootstrapFriends(friends: List<FriendItem>)
+    fun reload()
 }
 
 /** 群聊。 */
@@ -95,24 +145,28 @@ interface GroupRepository {
     suspend fun addMembers(groupId: String, memberIds: List<String>)
     suspend fun removeMember(groupId: String, memberId: String)
     suspend fun refresh(): Result<Unit>
+    fun reload()
 }
 
 /** 朋友圈。 */
 interface MomentRepository {
     val moments: StateFlow<List<Moment>>
-    suspend fun publish(text: String, images: List<Attachment>, location: String?): Moment
+    suspend fun publish(text: String, images: List<Attachment>, location: String? = null, visibility: String = "friends"): Moment
     suspend fun toggleLike(momentId: String)
     suspend fun addComment(momentId: String, text: String, replyToName: String? = null): MomentComment?
     suspend fun deleteComment(momentId: String, commentId: String)
     suspend fun deleteMoment(momentId: String)
     suspend fun refresh(): Result<Unit>
+    fun reload()
 }
 
-/** 虚拟联系人、记忆与日志。 */
+/** 虚拟联系人控制面：真实策略 / 记忆 / 代发 / 蒸馏 / 日志 / 沙箱。 */
 interface VirtualContactRepository {
     val virtualContacts: StateFlow<List<VirtualContact>>
     val memories: StateFlow<List<VirtualMemory>>
     val logs: StateFlow<List<VirtualLogEntry>>
+    val policies: StateFlow<Map<String, VirtualPolicies>>
+    val distillations: StateFlow<Map<String, List<Distillation>>>
 
     suspend fun create(
         name: String,
@@ -132,11 +186,31 @@ interface VirtualContactRepository {
     suspend fun delete(virtualId: String)
     suspend fun addMemory(virtualId: String, content: String, source: MemorySource = MemorySource.Manual): VirtualMemory
     suspend fun deleteMemory(memoryId: String)
+    suspend fun clearMemories(virtualId: String, source: MemorySource? = null): Int
     suspend fun appendLog(virtualId: String, kind: VirtualLogKind, message: String)
     suspend fun clearLogs(virtualId: String)
     fun memoriesFor(virtualId: String, source: MemorySource? = null): List<VirtualMemory>
     fun logsFor(virtualId: String): List<VirtualLogEntry>
     suspend fun refresh(): Result<Unit>
+    suspend fun refreshOne(virtualId: String): Result<Unit>
+    suspend fun refreshPolicies(virtualId: String): Result<VirtualPolicies>
+    suspend fun refreshMemories(virtualId: String): Result<Unit>
+    suspend fun impersonate(virtualId: String, conversationId: String, text: String): Result<Message>
+    suspend fun startDistillation(virtualId: String, mode: String = "preview"): Result<Distillation>
+    suspend fun fetchDistillations(virtualId: String): Result<List<Distillation>>
+    suspend fun getDistillation(virtualId: String, distillationId: String): Result<Distillation>
+    suspend fun applyDistillation(virtualId: String, distillationId: String): Result<VirtualContact>
+    suspend fun refreshLogs(virtualId: String): Result<Unit>
+    suspend fun fetchRuns(virtualId: String): Result<List<VcRun>>
+    suspend fun fetchRunEvents(virtualId: String, runId: String): Result<List<VcRunEvent>>
+    suspend fun fetchSandbox(virtualId: String): Result<SandboxStatus>
+    suspend fun startSandbox(virtualId: String): Result<SandboxStatus>
+    suspend fun stopSandbox(virtualId: String): Result<SandboxStatus>
+    suspend fun restartSandbox(virtualId: String): Result<SandboxStatus>
+    suspend fun fetchSandboxLogs(virtualId: String): Result<List<SandboxLog>>
+    suspend fun execSandbox(virtualId: String, command: String): Result<SandboxExecResult>
+    suspend fun applyBootstrap(list: List<VirtualContact>)
+    fun reload()
 }
 
 /** 本机媒体文件：导入、编辑导出、缓存统计与清理。 */
@@ -152,6 +226,7 @@ interface MediaRepository {
     suspend fun mediaDirSizeBytes(): Long
     suspend fun cacheSizeBytes(): Long
     suspend fun clearCaches()
+    suspend fun clearMedia()
     suspend fun deleteFile(path: String)
     fun attachmentFromExistingFile(file: File, mime: String = "image/jpeg"): Attachment?
 }

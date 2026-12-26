@@ -3,7 +3,6 @@ package com.zakchat.android.data.repository
 import android.content.Context
 import android.content.SharedPreferences
 import com.zakchat.android.BuildConfig
-import com.zakchat.android.data.codec.toAppSettings
 import com.zakchat.android.data.codec.toContact
 import com.zakchat.android.data.codec.toConversation
 import com.zakchat.android.data.codec.toFriendRequest
@@ -11,8 +10,6 @@ import com.zakchat.android.data.codec.toGroup
 import com.zakchat.android.data.codec.toJson
 import com.zakchat.android.data.codec.toMessage
 import com.zakchat.android.data.codec.toMoment
-import com.zakchat.android.data.codec.toMomentComment
-import com.zakchat.android.data.codec.toUserProfile
 import com.zakchat.android.data.codec.toVirtualContact
 import com.zakchat.android.data.codec.toVirtualLogEntry
 import com.zakchat.android.data.codec.toVirtualMemory
@@ -24,33 +21,49 @@ import com.zakchat.android.data.model.Attachment
 import com.zakchat.android.data.model.Contact
 import com.zakchat.android.data.model.Conversation
 import com.zakchat.android.data.model.ConversationKind
+import com.zakchat.android.data.model.Distillation
+import com.zakchat.android.data.model.FriendItem
 import com.zakchat.android.data.model.FriendRequest
 import com.zakchat.android.data.model.FriendRequestStatus
 import com.zakchat.android.data.model.Group
-import com.zakchat.android.data.model.ME_ID
+import com.zakchat.android.data.model.ImCredentials
 import com.zakchat.android.data.model.MemorySource
 import com.zakchat.android.data.model.Message
 import com.zakchat.android.data.model.MessageKind
 import com.zakchat.android.data.model.MessageStatus
 import com.zakchat.android.data.model.Moment
 import com.zakchat.android.data.model.MomentComment
+import com.zakchat.android.data.model.MomentMediaInput
+import com.zakchat.android.data.model.PolicyValues
 import com.zakchat.android.data.model.ReplyStyle
-import com.zakchat.android.data.model.SYSTEM_ID
+import com.zakchat.android.data.model.SandboxExecResult
+import com.zakchat.android.data.model.SandboxLog
+import com.zakchat.android.data.model.SandboxStatus
 import com.zakchat.android.data.model.UserProfile
+import com.zakchat.android.data.model.VcRun
+import com.zakchat.android.data.model.VcRunEvent
 import com.zakchat.android.data.model.VirtualContact
 import com.zakchat.android.data.model.VirtualLogEntry
 import com.zakchat.android.data.model.VirtualLogKind
 import com.zakchat.android.data.model.VirtualMemory
+import com.zakchat.android.data.model.VirtualPolicies
+import com.zakchat.android.data.remote.friendItemToContact
+import com.zakchat.android.data.remote.ApiException
+import com.zakchat.android.data.remote.MediaUploader
+import com.zakchat.android.data.remote.SessionStore
 import com.zakchat.android.data.remote.ZakChatApi
+import com.zakchat.android.data.remote.friendshipToRequest
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
 
 private fun newId(): String = UUID.randomUUID().toString()
@@ -69,66 +82,212 @@ private val conversationOrder: Comparator<Conversation> =
         .thenByDescending { it.lastMessageAt }
         .thenByDescending { it.createdAt }
 
+private val messageOrder: Comparator<Message> =
+    compareBy<Message> { it.createdAt }.thenBy { it.seq }
+
+private fun JSONObject.strAny(key: String, def: String = ""): String =
+    if (has(key) && !isNull(key)) optString(key, def) else def
+
 // ------------------------------------------------------------------ Auth
 
-class LocalAuthRepository(private val store: LocalStore, private val api: ZakChatApi) : AuthRepository {
-    private val mutex = Mutex()
-    private val _profile = MutableStateFlow(loadOrCreate())
-    override val profile: StateFlow<UserProfile> = _profile.asStateFlow()
+class LocalAuthRepository(
+    private val store: LocalStore,
+    private val api: ZakChatApi,
+    private val session: SessionStore,
+    private val uploader: MediaUploader,
+) : AuthRepository {
 
-    private fun loadOrCreate(): UserProfile {
-        val raw = store.kvGet(KEY_PROFILE)
-        if (raw != null) {
-            runCatching { JSONObject(raw).toUserProfile() }.getOrNull()?.let { return it }
+    private val mutex = Mutex()
+    private val refreshMutex = Mutex()
+    private val _state = MutableStateFlow<AuthState>(AuthState.Restoring)
+    override val state: StateFlow<AuthState> = _state.asStateFlow()
+    override val profile: StateFlow<UserProfile> = session.profile
+    override val imCredentials: StateFlow<ImCredentials?> = session.im
+
+    /** 登录/恢复成功后的全局回调（由 AppGraph 注入：启动同步与实时通道）。 */
+    var onLoggedIn: suspend () -> Unit = {}
+    /** 登出或会话失效后的全局回调（由 AppGraph 注入：停同步、清空本账号数据）。 */
+    var onLoggedOut: suspend () -> Unit = {}
+
+    override suspend fun restore(): Result<Unit> = runCatching {
+        if (!session.hasSession()) {
+            _state.value = AuthState.LoggedOut
+            return@runCatching
         }
-        val created = UserProfile(id = newId())
-        store.kvPut(KEY_PROFILE, created.toJson().toString())
-        return created
+        val cached = session.profile.value
+        try {
+            val remote = api.fetchMe()
+            session.updateProfile(mergeProfile(cached, remote))
+        } catch (e: ApiException) {
+            if (e.isNetwork || e.httpStatus >= 500) {
+                // 离线启动：保留本地缓存继续进入应用；同步层显示离线并自动重试
+                if (cached.id.isBlank()) {
+                    _state.value = AuthState.LoggedOut
+                    return@runCatching
+                }
+            } else {
+                session.clear()
+                _state.value = AuthState.LoggedOut
+                return@runCatching
+            }
+        }
+        _state.value = AuthState.LoggedIn(profile.value.id)
+        onLoggedIn()
     }
 
-    private fun persist(profile: UserProfile) {
-        store.kvPut(KEY_PROFILE, profile.toJson().toString())
-        _profile.value = profile
+    override suspend fun login(identifier: String, password: String): Result<Unit> = runCatching {
+        val result = api.login(identifier.trim(), password, session.deviceId)
+        completeAuth(result)
+    }
+
+    override suspend fun register(email: String, displayName: String, password: String, code: String): Result<Unit> = runCatching {
+        val result = api.register(
+            email = email.trim().lowercase(),
+            password = password,
+            displayName = displayName.trim().takeIf { it.isNotEmpty() },
+            deviceId = session.deviceId,
+            code = code.trim().takeIf { it.isNotEmpty() },
+        )
+        completeAuth(result)
+    }
+
+    override suspend fun requestEmailCode(email: String, purpose: String): Result<com.zakchat.android.data.model.EmailCodeResult> = runCatching {
+        api.requestEmailCode(email.trim().lowercase(), purpose)
+    }
+
+    override suspend fun forgotPassword(email: String): Result<Unit> = runCatching {
+        api.forgotPassword(email.trim().lowercase())
+    }
+
+    override suspend fun resetPassword(email: String, code: String, newPassword: String): Result<Unit> = runCatching {
+        api.resetPassword(email.trim().lowercase(), code.trim(), newPassword)
+    }
+
+    private suspend fun completeAuth(auth: com.zakchat.android.data.model.AuthSession) {
+        val previousId = session.currentUserId()
+        val newId = auth.user.summary.id
+        if (previousId != null && previousId != newId) {
+            onLoggedOut()
+        }
+        session.saveSession(auth)
+        _state.value = AuthState.LoggedIn(newId)
+        onLoggedIn()
+    }
+
+    override suspend fun logout() {
+        val refresh = session.refreshToken()
+        runCatching { if (refresh != null) api.logout(refresh) }
+        onLoggedOut()
+        session.clear()
+        _state.value = AuthState.LoggedOut
     }
 
     override suspend fun updateProfile(transform: (UserProfile) -> UserProfile): UserProfile = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val next = transform(_profile.value)
-            persist(next)
-            next
-        }
-    }
-
-    override suspend fun refreshProfile(): Result<Unit> {
-        val result = api.fetchProfile()
-        return result.mapCatching { remote ->
-            withContext(Dispatchers.IO) {
-                mutex.withLock {
-                    val current = _profile.value
-                    persist(
-                        current.copy(
-                            nickname = remote.nickname.ifBlank { current.nickname },
-                            bio = remote.bio.ifBlank { current.bio },
-                        ),
-                    )
-                }
+            val current = profile.value
+            val next = transform(current)
+            val avatarChanged = next.avatarPath != current.avatarPath
+            var attachmentId: String? = null
+            if (avatarChanged && !next.avatarPath.isNullOrBlank() && !next.avatarPath.startsWith("http")) {
+                attachmentId = uploader.uploadAvatar(next.avatarPath)
             }
+            val updated = if (next.id.isBlank()) {
+                next
+            } else {
+                val remote = api.updateMe(
+                    displayName = next.nickname.trim().takeIf { it.isNotEmpty() && it != current.nickname },
+                    bio = next.bio.trim().takeIf { it != current.bio },
+                    avatarAttachmentId = attachmentId,
+                )
+                mergeProfile(next, remote)
+            }
+            val finalProfile = updated.copy(
+                avatarPath = if (avatarChanged && next.avatarPath != null && !next.avatarPath.startsWith("http")) next.avatarPath
+                else updated.avatarPath ?: next.avatarPath,
+            )
+            session.updateProfile(finalProfile)
+            finalProfile
         }
     }
 
-    companion object {
-        private const val KEY_PROFILE = "profile"
+    override suspend fun refreshProfile(): Result<Unit> = runCatching {
+        val remote = api.fetchMe()
+        session.updateProfile(mergeProfile(profile.value, remote))
+    }
+
+    override suspend fun refreshImToken(): Result<ImCredentials> = runCatching {
+        val im = api.imToken()
+        session.updateIm(im)
+        im
+    }
+
+    override suspend fun applyRemoteProfile(profile: UserProfile) {
+        session.updateProfile(mergeProfile(this.profile.value, profile))
+    }
+
+    override fun reload() {
+        _state.value = if (session.hasSession()) AuthState.LoggedIn(session.profile.value.id) else AuthState.LoggedOut
+    }
+
+    /** 单飞刷新 access token（由 HTTP 层 401 回调调用；独立锁避免与资料更新互相等待）。 */
+    suspend fun refreshAccessToken(): Boolean = withContext(Dispatchers.IO) {
+        refreshMutex.withLock {
+            val refresh = session.refreshToken() ?: return@withLock false
+            runCatching { api.refresh(refresh, session.deviceId) }.fold(
+                onSuccess = { auth ->
+                    session.updateTokens(auth.accessToken, auth.refreshToken, auth.expiresIn, auth.refreshExpiresIn)
+                    if (auth.user.summary.id.isNotBlank()) {
+                        session.updateProfile(mergeProfile(session.profile.value, SessionStore.profileFromRemote(auth.user)))
+                    }
+                    if (auth.im.token.isNotBlank()) session.updateIm(auth.im)
+                    true
+                },
+                onFailure = { false },
+            )
+        }
+    }
+
+    /** 会话失效（refresh 失败）→ 清空会话并回到登录页。 */
+    suspend fun expireSession() {
+        onLoggedOut()
+        session.clear()
+        _state.value = AuthState.LoggedOut
+    }
+
+    private fun mergeProfile(local: UserProfile, remote: UserProfile): UserProfile {
+        val keepLocalAvatar = local.avatarPath?.takeIf { it.startsWith("/") && File(it).exists() }
+        return remote.copy(
+            id = remote.id.ifBlank { local.id },
+            rainId = remote.rainId.ifBlank { local.rainId },
+            nickname = remote.nickname.ifBlank { local.nickname },
+            bio = remote.bio,
+            avatarPath = keepLocalAvatar ?: remote.avatarPath ?: local.avatarPath,
+            isElite = remote.isElite,
+            unreadTotal = remote.unreadTotal,
+            email = remote.email.ifBlank { local.email },
+            profileCompleted = remote.profileCompleted,
+        )
     }
 }
 
 // ------------------------------------------------------------------ Chat
 
-class LocalChatRepository(private val store: LocalStore, private val api: ZakChatApi) : ChatRepository {
+class LocalChatRepository(
+    private val store: LocalStore,
+    private val api: ZakChatApi,
+    private val session: SessionStore,
+    private val uploader: MediaUploader,
+    private val scope: CoroutineScope,
+) : ChatRepository {
+
     private val mutex = Mutex()
+    private val outboxMutex = Mutex()
     private val _conversations = MutableStateFlow(loadConversations())
     private val _messages = MutableStateFlow(loadMessages())
     override val conversations: StateFlow<List<Conversation>> = _conversations.asStateFlow()
     override val messages: StateFlow<List<Message>> = _messages.asStateFlow()
+
+    private fun myId(): String = session.currentUserId().orEmpty()
 
     private fun loadConversations(): List<Conversation> =
         store.loadAll(ZakDatabase.CONVERSATIONS)
@@ -138,7 +297,7 @@ class LocalChatRepository(private val store: LocalStore, private val api: ZakCha
     private fun loadMessages(): List<Message> =
         store.loadAll(ZakDatabase.MESSAGES)
             .mapNotNull { (_, payload) -> runCatching { JSONObject(payload).toMessage() }.getOrNull() }
-            .sortedBy { it.createdAt }
+            .sortedWith(messageOrder)
 
     private suspend fun <T> locked(block: () -> T): T = withContext(Dispatchers.IO) { mutex.withLock { block() } }
 
@@ -150,19 +309,79 @@ class LocalChatRepository(private val store: LocalStore, private val api: ZakCha
     }
 
     private fun replaceMessages(messages: List<Message>) {
-        _messages.value = messages.sortedBy { it.createdAt }
+        _messages.value = messages.sortedWith(messageOrder)
     }
 
-    private fun refreshConversationPreviewLocked(conversationId: String) {
+    private fun lockedPersistMessage(message: Message) {
+        persist(message)
+        val exists = _messages.value.any { it.id == message.id }
+        replaceMessages(if (exists) _messages.value.map { if (it.id == message.id) message else it } else _messages.value + message)
+    }
+
+    private fun updateConversationPreviewLocked(conversationId: String, last: Message?) {
         val conversation = _conversations.value.firstOrNull { it.id == conversationId } ?: return
-        val last = _messages.value.lastOrNull { it.conversationId == conversationId }
+        val preview = last?.let { messagePreview(it) } ?: conversation.lastMessagePreview
+        val lastAt = last?.createdAt?.takeIf { it > 0 } ?: conversation.lastMessageAt
         val updated = conversation.copy(
-            lastMessagePreview = last?.let { messagePreview(it) },
-            lastMessageAt = last?.createdAt ?: conversation.createdAt,
+            lastMessagePreview = preview,
+            lastMessageAt = maxOf(conversation.lastMessageAt, lastAt),
             updatedAt = now(),
         )
         persist(updated)
         replaceConversation(updated)
+    }
+
+    private fun hiddenMap(): MutableMap<String, Long> {
+        val raw = store.kvGet(KEY_HIDDEN_CONVERSATIONS) ?: return mutableMapOf()
+        val out = mutableMapOf<String, Long>()
+        runCatching {
+            val obj = JSONObject(raw)
+            obj.keys().forEach { k -> out[k] = obj.optLong(k, 0L) }
+        }
+        return out
+    }
+
+    private fun saveHidden(map: Map<String, Long>) {
+        val obj = JSONObject()
+        map.forEach { (k, v) -> obj.put(k, v) }
+        store.kvPut(KEY_HIDDEN_CONVERSATIONS, obj.toString())
+    }
+
+    private fun applyRemoteConversationsLocked(remote: List<Conversation>) {
+        val existing = _conversations.value.associateBy { it.id }
+        val hidden = hiddenMap()
+        val accepted = ArrayList<Conversation>()
+        remote.forEach { r ->
+            val hiddenAt = hidden[r.id]
+            if (hiddenAt != null) {
+                if (r.lastMessageAt > hiddenAt) hidden.remove(r.id) else return@forEach
+            }
+            val local = existing[r.id]
+            val merged = r.copy(
+                draft = local?.draft.orEmpty(),
+                title = r.title.ifBlank { local?.title.orEmpty() },
+                avatarPath = local?.avatarPath?.takeIf { it.startsWith("/") } ?: r.avatarPath ?: local?.avatarPath,
+            )
+            persist(merged)
+            accepted += merged
+        }
+        saveHidden(hidden)
+        val acceptedIds = accepted.map { it.id }.toSet()
+        existing.keys.filter { it !in acceptedIds }.forEach { id ->
+            store.delete(ZakDatabase.CONVERSATIONS, id)
+        }
+        _conversations.value = accepted.sortedWith(conversationOrder)
+    }
+
+    private fun findLocalConversation(kind: ConversationKind, peerId: String?, groupId: String?): Conversation? {
+        return when (kind) {
+            ConversationKind.Group -> _conversations.value.firstOrNull {
+                it.kind == ConversationKind.Group && (it.groupId == groupId || (groupId == null && it.id == peerId))
+            }
+            else -> _conversations.value.firstOrNull {
+                it.kind != ConversationKind.Group && peerId != null && it.peerId == peerId
+            }
+        }
     }
 
     override suspend fun ensureConversation(
@@ -171,41 +390,33 @@ class LocalChatRepository(private val store: LocalStore, private val api: ZakCha
         groupId: String?,
         title: String,
         avatarPath: String?,
-    ): Conversation = locked {
-        val existing = _conversations.value.firstOrNull { c ->
-            when (kind) {
-                ConversationKind.Group -> c.kind == ConversationKind.Group && c.groupId == groupId
-                else -> c.kind == kind && c.peerId == peerId && c.groupId == null
-            }
-        }
-        if (existing != null) {
-            val updated = existing.copy(
-                title = title.ifBlank { existing.title },
-                avatarPath = avatarPath ?: existing.avatarPath,
-                updatedAt = now(),
+    ): Conversation {
+        val local = findLocalConversation(kind, peerId, groupId)
+        if (local != null) {
+            val updated = local.copy(
+                title = title.ifBlank { local.title },
+                avatarPath = local.avatarPath ?: avatarPath,
             )
-            if (updated != existing) {
-                persist(updated)
-                replaceConversation(updated)
-            }
-            updated
-        } else {
-            val timestamp = now()
-            val created = Conversation(
-                id = newId(),
-                kind = kind,
-                peerId = peerId,
-                groupId = groupId,
-                title = title,
-                avatarPath = avatarPath,
-                createdAt = timestamp,
-                lastMessageAt = timestamp,
-                updatedAt = timestamp,
-            )
-            persist(created)
-            _conversations.value = (_conversations.value + created).sortedWith(conversationOrder)
-            created
+            if (updated != local) locked { persist(updated); replaceConversation(updated) }
+            return updated
         }
+        if (kind == ConversationKind.Group) {
+            pullConversations().getOrThrow()
+            return findLocalConversation(kind, peerId, groupId)
+                ?: throw ApiException("not_found", "群会话不存在，请刷新后重试")
+        }
+        val target = peerId ?: throw ApiException("bad_request", "缺少对方用户 ID")
+        val remote = api.createDirectConversation(target)
+        val merged = remote.copy(
+            draft = "",
+            title = remote.title.ifBlank { title },
+            avatarPath = remote.avatarPath ?: avatarPath,
+        )
+        locked {
+            persist(merged)
+            _conversations.value = (_conversations.value.filterNot { it.id == merged.id } + merged).sortedWith(conversationOrder)
+        }
+        return merged
     }
 
     override suspend fun sendMessage(
@@ -220,17 +431,22 @@ class LocalChatRepository(private val store: LocalStore, private val api: ZakCha
         autoReply: Boolean,
         impersonation: Boolean,
         mentions: List<String>,
-    ): Message = locked {
+    ): Message {
+        if (kind == MessageKind.System) return appendSystemMessage(conversationId, text)
         val conversation = _conversations.value.firstOrNull { it.id == conversationId }
-            ?: error("会话不存在: $conversationId")
+            ?: throw ApiException("not_found", "会话不存在: $conversationId")
         val replyTo = replyToId?.let { id -> _messages.value.firstOrNull { it.id == id } }
-        val timestamp = now()
+        val clientMsgId = newId()
+        val localId = "local-$clientMsgId"
+        val latestAt = _messages.value.filter { it.conversationId == conversationId }.maxOfOrNull { it.createdAt } ?: 0L
+        val timestamp = maxOf(now(), latestAt + 1)
+        val profile = session.profile.value
         val message = Message(
-            id = newId(),
+            id = localId,
             conversationId = conversationId,
-            senderId = senderId,
-            senderName = senderName,
-            outgoing = outgoing,
+            senderId = myId().ifBlank { senderId },
+            senderName = profile.nickname.ifBlank { senderName.ifBlank { "我" } },
+            outgoing = true,
             kind = kind,
             text = text.trim(),
             attachments = attachments,
@@ -238,126 +454,389 @@ class LocalChatRepository(private val store: LocalStore, private val api: ZakCha
             replySender = replyTo?.let { if (it.outgoing) "我" else it.senderName.ifBlank { "对方" } },
             replyPreview = replyTo?.let { messagePreview(it) },
             createdAt = timestamp,
-            status = MessageStatus.Sent,
-            autoReply = autoReply,
-            impersonation = impersonation,
-            mentions = mentions,
-        )
-        persist(message)
-        replaceMessages(_messages.value + message)
-        val updatedConversation = conversation.copy(
-            lastMessagePreview = messagePreview(message),
-            lastMessageAt = timestamp,
-            updatedAt = timestamp,
-            unreadCount = if (outgoing) conversation.unreadCount else conversation.unreadCount + 1,
-        )
-        persist(updatedConversation)
-        replaceConversation(updatedConversation)
-        message
-    }
-
-    override suspend fun appendSystemMessage(conversationId: String, text: String): Message =
-        sendMessage(conversationId = conversationId, senderId = SYSTEM_ID, outgoing = false, kind = MessageKind.System, text = text)
-
-    override suspend fun recallMessage(messageId: String) = locked {
-        val message = _messages.value.firstOrNull { it.id == messageId } ?: return@locked
-        if (!message.outgoing) return@locked
-        val recalled = message.copy(
-            kind = MessageKind.System,
-            text = "你撤回了一条消息",
-            attachments = emptyList(),
-            replyToId = null,
-            replySender = null,
-            replyPreview = null,
+            status = MessageStatus.Sending,
             autoReply = false,
             impersonation = false,
-            mentions = emptyList(),
+            mentions = mentions,
+            seq = 0L,
+            clientMsgId = clientMsgId,
+            errorMessage = null,
+            retryable = true,
+            source = "user",
         )
-        persist(recalled)
-        replaceMessages(_messages.value.map { if (it.id == recalled.id) recalled else it })
-        refreshConversationPreviewLocked(recalled.conversationId)
+        locked {
+            persist(message)
+            replaceMessages(_messages.value + message)
+            val updatedConversation = conversation.copy(
+                lastMessagePreview = messagePreview(message),
+                lastMessageAt = timestamp,
+                updatedAt = timestamp,
+            )
+            persist(updatedConversation)
+            replaceConversation(updatedConversation)
+        }
+        scope.launch { deliverMessage(localId) }
+        return message
     }
 
-    override suspend fun deleteMessage(messageId: String) = locked {
-        val message = _messages.value.firstOrNull { it.id == messageId } ?: return@locked
-        store.delete(ZakDatabase.MESSAGES, messageId)
-        replaceMessages(_messages.value.filterNot { it.id == messageId })
-        refreshConversationPreviewLocked(message.conversationId)
+    private suspend fun deliverMessage(localId: String) {
+        outboxMutex.withLock {
+            val initial = _messages.value.firstOrNull { it.id == localId } ?: return@withLock
+            if (!initial.isLocalPending && initial.status == MessageStatus.Sent) return@withLock
+            var updated = initial.copy(status = MessageStatus.Sending, errorMessage = null, retryable = true)
+            locked { lockedPersistMessage(updated) }
+            try {
+                if (updated.kind == MessageKind.Image || updated.kind == MessageKind.File || updated.kind == MessageKind.Voice) {
+                    val isImage = updated.kind == MessageKind.Image || updated.attachments.any { it.isImage }
+                    val purpose = if (isImage) "chat_image" else "chat_file"
+                    val uploaded = updated.attachments.map { uploader.uploadAttachment(it, purpose) }
+                    if (uploaded != updated.attachments) {
+                        updated = updated.copy(attachments = uploaded)
+                        locked { lockedPersistMessage(updated) }
+                    }
+                }
+                val contentType = when (updated.kind) {
+                    MessageKind.Image -> "image"
+                    MessageKind.File, MessageKind.Voice -> "file"
+                    else -> "text"
+                }
+                val attachmentIds = updated.attachments.mapNotNull { it.remoteId }
+                val replyServerId = updated.replyToId?.takeIf { id ->
+                    !id.startsWith("local-") && _messages.value.any { it.id == id && !it.isLocalPending }
+                }
+                val content = when {
+                    updated.kind == MessageKind.Text -> updated.text
+                    updated.text.isNotBlank() -> updated.text
+                    else -> null
+                }
+                val remote = api.sendMessage(
+                    conversationId = updated.conversationId,
+                    clientMsgId = updated.clientMsgId ?: newId(),
+                    contentType = contentType,
+                    content = content,
+                    attachmentIds = attachmentIds,
+                    replyToMessageId = replyServerId,
+                    mentions = updated.mentions,
+                )
+                val localById = updated.attachments.mapNotNull { a -> a.remoteId?.let { it to a } }.toMap()
+                val mergedRemote = remote.copy(
+                    attachments = remote.attachments.map { ra ->
+                        val la = localById[ra.remoteId]
+                        if (la != null) ra.copy(id = la.id, path = la.path, name = la.name.ifBlank { ra.name }) else ra
+                    },
+                    replyToId = updated.replyToId,
+                    replySender = updated.replySender,
+                    replyPreview = updated.replyPreview,
+                    mentions = if (remote.mentions.isEmpty()) updated.mentions else remote.mentions,
+                    status = MessageStatus.Sent,
+                )
+                locked {
+                    store.delete(ZakDatabase.MESSAGES, localId)
+                    val duplicates = _messages.value.filter {
+                        it.clientMsgId != null && it.clientMsgId == updated.clientMsgId && it.id != mergedRemote.id
+                    }
+                    duplicates.forEach { store.delete(ZakDatabase.MESSAGES, it.id) }
+                    persist(mergedRemote)
+                    val next = _messages.value.filterNot {
+                        it.id == localId || it.id == mergedRemote.id || (it.clientMsgId != null && it.clientMsgId == updated.clientMsgId)
+                    } + mergedRemote
+                    replaceMessages(next)
+                    updateConversationPreviewLocked(updated.conversationId, _messages.value.lastOrNull { it.conversationId == updated.conversationId })
+                }
+            } catch (e: ApiException) {
+                locked {
+                    lockedPersistMessage(
+                        updated.copy(
+                            id = localId,
+                            status = MessageStatus.Failed,
+                            errorMessage = e.userMessage(),
+                            retryable = e.retryable,
+                        ),
+                    )
+                }
+            } catch (e: Throwable) {
+                locked {
+                    lockedPersistMessage(
+                        updated.copy(
+                            id = localId,
+                            status = MessageStatus.Failed,
+                            errorMessage = e.message?.ifBlank { "发送失败" } ?: "发送失败",
+                            retryable = true,
+                        ),
+                    )
+                }
+            }
+        }
     }
 
-    override suspend fun deleteConversation(conversationId: String) = locked {
-        store.delete(ZakDatabase.CONVERSATIONS, conversationId)
-        val removed = _messages.value.filter { it.conversationId == conversationId }
-        removed.forEach { store.delete(ZakDatabase.MESSAGES, it.id) }
-        _conversations.value = _conversations.value.filterNot { it.id == conversationId }
-        replaceMessages(_messages.value.filterNot { it.conversationId == conversationId })
+    override suspend fun retryMessage(messageId: String) {
+        val msg = _messages.value.firstOrNull { it.id == messageId } ?: return
+        if (!msg.isLocalPending || !msg.outgoing) return
+        locked { lockedPersistMessage(msg.copy(status = MessageStatus.Sending, errorMessage = null, retryable = true)) }
+        scope.launch { deliverMessage(messageId) }
     }
 
-    override suspend fun setPinned(conversationId: String, pinned: Boolean) = locked {
-        val conversation = _conversations.value.firstOrNull { it.id == conversationId } ?: return@locked
-        val updated = conversation.copy(pinned = pinned, updatedAt = now())
-        persist(updated)
-        replaceConversation(updated)
+    override suspend fun processOutbox() {
+        val pending = _messages.value.filter {
+            it.outgoing && it.isLocalPending && (it.status == MessageStatus.Sending || (it.status == MessageStatus.Failed && it.retryable))
+        }.sortedWith(messageOrder)
+        for (msg in pending) {
+            deliverMessage(msg.id)
+        }
     }
 
-    override suspend fun setMuted(conversationId: String, muted: Boolean) = locked {
-        val conversation = _conversations.value.firstOrNull { it.id == conversationId } ?: return@locked
-        val updated = conversation.copy(muted = muted, updatedAt = now())
-        persist(updated)
-        replaceConversation(updated)
-    }
-
-    override suspend fun markRead(conversationId: String) = locked {
-        val conversation = _conversations.value.firstOrNull { it.id == conversationId } ?: return@locked
-        if (conversation.unreadCount == 0) return@locked
-        val updated = conversation.copy(unreadCount = 0)
-        persist(updated)
-        replaceConversation(updated)
-    }
-
-    override suspend fun setDraft(conversationId: String, draft: String) = locked {
-        val conversation = _conversations.value.firstOrNull { it.id == conversationId } ?: return@locked
-        if (conversation.draft == draft) return@locked
-        val updated = conversation.copy(draft = draft.take(2000))
-        persist(updated)
-        replaceConversation(updated)
-    }
-
-    override suspend fun updateConversationMeta(conversationId: String, title: String?, avatarPath: String?) = locked {
-        val conversation = _conversations.value.firstOrNull { it.id == conversationId } ?: return@locked
-        val updated = conversation.copy(
-            title = title?.takeIf { it.isNotBlank() } ?: conversation.title,
-            avatarPath = avatarPath ?: conversation.avatarPath,
-            updatedAt = now(),
+    override suspend fun appendSystemMessage(conversationId: String, text: String): Message {
+        val conversation = _conversations.value.firstOrNull { it.id == conversationId }
+            ?: throw ApiException("not_found", "会话不存在: $conversationId")
+        val timestamp = maxOf(now(), (_messages.value.filter { it.conversationId == conversationId }.maxOfOrNull { it.createdAt } ?: 0L) + 1)
+        val message = Message(
+            id = "local-sys-${newId()}",
+            conversationId = conversationId,
+            senderId = "system",
+            outgoing = false,
+            kind = MessageKind.System,
+            text = text,
+            createdAt = timestamp,
+            status = MessageStatus.Sent,
+            source = "system",
         )
-        if (updated != conversation) {
+        locked {
+            persist(message)
+            replaceMessages(_messages.value + message)
+            val updated = conversation.copy(
+                lastMessagePreview = messagePreview(message),
+                lastMessageAt = timestamp,
+                updatedAt = timestamp,
+            )
+            persist(updated)
+            replaceConversation(updated)
+        }
+        return message
+    }
+
+    override suspend fun recallMessage(messageId: String) {
+        val message = _messages.value.firstOrNull { it.id == messageId } ?: return
+        if (!message.outgoing) return
+        if (message.isLocalPending) {
+            locked {
+                store.delete(ZakDatabase.MESSAGES, messageId)
+                replaceMessages(_messages.value.filterNot { it.id == messageId })
+                updateConversationPreviewLocked(message.conversationId, _messages.value.lastOrNull { it.conversationId == message.conversationId })
+            }
+            return
+        }
+        runCatching {
+            val remote = api.recallMessage(message.conversationId, message.id)
+            locked {
+                persist(remote)
+                _messages.value = _messages.value.map { if (it.id == remote.id) remote else it }.sortedWith(messageOrder)
+                updateConversationPreviewLocked(message.conversationId, _messages.value.lastOrNull { it.conversationId == message.conversationId })
+            }
+        }
+    }
+
+    override suspend fun deleteMessage(messageId: String) {
+        val message = _messages.value.firstOrNull { it.id == messageId } ?: return
+        locked {
+            store.delete(ZakDatabase.MESSAGES, messageId)
+            replaceMessages(_messages.value.filterNot { it.id == messageId })
+            updateConversationPreviewLocked(message.conversationId, _messages.value.lastOrNull { it.conversationId == message.conversationId })
+        }
+    }
+
+    override suspend fun deleteConversation(conversationId: String) {
+        runCatching { api.clearConversation(conversationId) }
+        locked {
+            val hidden = hiddenMap()
+            hidden[conversationId] = now()
+            saveHidden(hidden)
+            store.delete(ZakDatabase.CONVERSATIONS, conversationId)
+            val removed = _messages.value.filter { it.conversationId == conversationId }
+            removed.forEach { store.delete(ZakDatabase.MESSAGES, it.id) }
+            _conversations.value = _conversations.value.filterNot { it.id == conversationId }
+            replaceMessages(_messages.value.filterNot { it.conversationId == conversationId })
+        }
+    }
+
+    override suspend fun setPinned(conversationId: String, pinned: Boolean) {
+        val conversation = _conversations.value.firstOrNull { it.id == conversationId } ?: return
+        val optimistic = conversation.copy(pinned = pinned, updatedAt = now())
+        locked { persist(optimistic); replaceConversation(optimistic) }
+        runCatching {
+            val remote = api.updateConversation(conversationId, isPinned = pinned, isMuted = null)
+            locked {
+                val merged = remote.copy(draft = optimistic.draft, title = remote.title.ifBlank { optimistic.title })
+                persist(merged)
+                replaceConversation(merged)
+            }
+        }.onFailure {
+            locked { persist(conversation); replaceConversation(conversation) }
+        }
+    }
+
+    override suspend fun setMuted(conversationId: String, muted: Boolean) {
+        val conversation = _conversations.value.firstOrNull { it.id == conversationId } ?: return
+        val optimistic = conversation.copy(muted = muted, updatedAt = now())
+        locked { persist(optimistic); replaceConversation(optimistic) }
+        runCatching {
+            val remote = api.updateConversation(conversationId, isPinned = null, isMuted = muted)
+            locked {
+                val merged = remote.copy(draft = optimistic.draft, title = remote.title.ifBlank { optimistic.title })
+                persist(merged)
+                replaceConversation(merged)
+            }
+        }.onFailure {
+            locked { persist(conversation); replaceConversation(conversation) }
+        }
+    }
+
+    override suspend fun markRead(conversationId: String) {
+        val conversation = _conversations.value.firstOrNull { it.id == conversationId } ?: return
+        val maxSeq = _messages.value.filter { it.conversationId == conversationId }.maxOfOrNull { it.seq } ?: 0L
+        if (conversation.unreadCount > 0) {
+            locked {
+                val updated = conversation.copy(unreadCount = 0)
+                persist(updated)
+                replaceConversation(updated)
+            }
+        }
+        if (maxSeq > 0) runCatching { api.markRead(conversationId, maxSeq) }
+    }
+
+    override suspend fun setDraft(conversationId: String, draft: String) {
+        locked {
+            val conversation = _conversations.value.firstOrNull { it.id == conversationId } ?: return@locked
+            if (conversation.draft == draft) return@locked
+            val updated = conversation.copy(draft = draft.take(2000))
             persist(updated)
             replaceConversation(updated)
         }
     }
 
-    override suspend fun refresh(): Result<Unit> {
-        val result = api.fetchConversations()
-        return result.mapCatching { remote ->
-            if (remote.isNotEmpty()) {
-                locked {
-                    remote.forEach { persist(it) }
-                    val ids = remote.map { it.id }.toSet()
-                    _conversations.value = (_conversations.value.filterNot { it.id in ids } + remote).sortedWith(conversationOrder)
-                }
+    override suspend fun updateConversationMeta(conversationId: String, title: String?, avatarPath: String?) {
+        locked {
+            val conversation = _conversations.value.firstOrNull { it.id == conversationId } ?: return@locked
+            val updated = conversation.copy(
+                title = title?.takeIf { it.isNotBlank() } ?: conversation.title,
+                avatarPath = avatarPath ?: conversation.avatarPath,
+                updatedAt = now(),
+            )
+            if (updated != conversation) {
+                persist(updated)
+                replaceConversation(updated)
             }
         }
+    }
+
+    override suspend fun pullConversations(): Result<Unit> = runCatching {
+        val remote = api.fetchConversations()
+        locked { applyRemoteConversationsLocked(remote) }
+    }
+
+    override suspend fun applyBootstrapConversations(list: List<Conversation>, friendIds: Set<String>) {
+        locked { applyRemoteConversationsLocked(list) }
+    }
+
+    override suspend fun pullMessages(conversationId: String, limit: Int): Result<Unit> = runCatching {
+        val page = api.fetchMessages(conversationId, limit = limit)
+        upsertRemoteMessages(conversationId, page.items)
+    }
+
+    private suspend fun upsertRemoteMessages(conversationId: String, remoteMessages: List<Message>) {
+        if (remoteMessages.isEmpty()) return
+        locked {
+            val current = _messages.value
+            val localPaths = HashMap<String, String>()
+            current.forEach { m ->
+                m.attachments.forEach { a ->
+                    val rid = a.remoteId
+                    if (rid != null && a.path.isNotBlank() && !a.path.startsWith("http")) localPaths[rid] = a.path
+                }
+            }
+            val localByClient = current.filter { it.conversationId == conversationId && it.isLocalPending && it.clientMsgId != null }
+                .associateBy { it.clientMsgId }
+            val byId = current.associateBy { it.id }.toMutableMap()
+            val removedIds = HashSet<String>()
+            val newMessages = ArrayList<Message>()
+            val sortedRemote = remoteMessages
+                .filter { it.conversationId == conversationId || it.conversationId.isBlank() }
+                .sortedWith(compareBy<Message> { it.seq }.thenBy { it.createdAt })
+            sortedRemote.forEach { raw ->
+                val localOptimistic = raw.clientMsgId?.let { localByClient[it] }
+                localOptimistic?.let { opt ->
+                    opt.attachments.forEach { a ->
+                        val rid = a.remoteId
+                        if (rid != null && a.path.isNotBlank() && !a.path.startsWith("http")) localPaths[rid] = a.path
+                    }
+                    removedIds += opt.id
+                }
+                val mergedAttachments = raw.attachments.map { a ->
+                    val rid = a.remoteId
+                    val localPath = rid?.let { localPaths[it] }
+                    if (localPath != null) a.copy(path = localPath) else a
+                }
+                var msg = raw.copy(
+                    conversationId = conversationId,
+                    attachments = mergedAttachments,
+                    outgoing = raw.outgoing || (raw.senderId == myId() && raw.source == "user"),
+                )
+                if (msg.replyToId != null) {
+                    val target = byId[msg.replyToId] ?: newMessages.firstOrNull { it.id == msg.replyToId }
+                    if (target != null) {
+                        msg = msg.copy(
+                            replySender = if (target.outgoing) "我" else target.senderName.ifBlank { "对方" },
+                            replyPreview = messagePreview(target),
+                        )
+                    }
+                }
+                byId[msg.id] = msg
+                newMessages += msg
+            }
+            val newIds = newMessages.map { it.id }.toSet()
+            val merged = current.filterNot { it.id in removedIds || it.id in newIds } + newMessages
+            removedIds.forEach { store.delete(ZakDatabase.MESSAGES, it) }
+            newMessages.forEach { persist(it) }
+            replaceMessages(merged)
+            val last = newMessages.maxWithOrNull(messageOrder) ?: _messages.value.lastOrNull { it.conversationId == conversationId }
+            if (last != null) updateConversationPreviewLocked(conversationId, last)
+        }
+    }
+
+    override suspend fun upsertRemoteMessage(message: Message) {
+        upsertRemoteMessages(message.conversationId, listOf(message))
+    }
+
+    override suspend fun refresh(): Result<Unit> = runCatching {
+        pullConversations().getOrThrow()
+        val ids = _conversations.value.map { it.id }
+        ids.forEach { id -> runCatching { pullMessages(id, 50) } }
+    }
+
+    override fun reload() {
+        _conversations.value = loadConversations()
+        _messages.value = loadMessages()
+    }
+
+    companion object {
+        private const val KEY_HIDDEN_CONVERSATIONS = "hidden_conversations"
     }
 }
 
 // ------------------------------------------------------------------ Contacts
 
-class LocalContactRepository(private val store: LocalStore, private val api: ZakChatApi) : ContactRepository {
+class LocalContactRepository(
+    private val store: LocalStore,
+    private val api: ZakChatApi,
+    private val session: SessionStore,
+    private val ownedVirtualIdsProvider: () -> Set<String>,
+) : ContactRepository {
     private val mutex = Mutex()
     private val _contacts = MutableStateFlow(loadContacts())
     private val _requests = MutableStateFlow(loadRequests())
     override val contacts: StateFlow<List<Contact>> = _contacts.asStateFlow()
     override val requests: StateFlow<List<FriendRequest>> = _requests.asStateFlow()
+
+    private fun myId(): String = session.currentUserId().orEmpty()
 
     private fun loadContacts(): List<Contact> =
         store.loadAll(ZakDatabase.CONTACTS)
@@ -371,39 +850,149 @@ class LocalContactRepository(private val store: LocalStore, private val api: Zak
 
     private suspend fun <T> locked(block: () -> T): T = withContext(Dispatchers.IO) { mutex.withLock { block() } }
 
-    override suspend fun sendFriendRequest(name: String, note: String): Pair<FriendRequest, Contact?> = locked {
-        val cleanName = name.trim()
-        val timestamp = now()
-        val existing = _contacts.value.firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
-        val contact = existing ?: Contact(
-            id = newId(),
-            name = cleanName,
-            note = note.trim(),
-            createdAt = timestamp,
-            updatedAt = timestamp,
-        )
-        if (existing == null) {
-            store.put(ZakDatabase.CONTACTS, contact.id, contact.toJson().toString())
-            _contacts.value = (_contacts.value + contact).sortedBy { it.name.lowercase() }
+    private fun persist(contact: Contact) = store.put(ZakDatabase.CONTACTS, contact.id, contact.toJson().toString())
+    private fun persist(request: FriendRequest) = store.put(ZakDatabase.FRIEND_REQUESTS, request.id, request.toJson().toString())
+
+    private fun applyFriendsLocked(friends: List<FriendItem>) {
+        val owned = ownedVirtualIdsProvider()
+        val existing = _contacts.value.associateBy { it.id }
+        val next = ArrayList<Contact>()
+        friends.forEach { item ->
+            if (item.isVirtual && item.user.id in owned) return@forEach
+            val remote = friendItemToContact(item)
+            val local = existing[remote.id]
+            val merged = remote.copy(
+                note = local?.note.orEmpty(),
+                avatarPath = local?.avatarPath?.takeIf { it.startsWith("/") } ?: remote.avatarPath ?: local?.avatarPath,
+                createdAt = remote.createdAt.takeIf { it > 0 } ?: (local?.createdAt ?: 0L),
+            )
+            persist(merged)
+            next += merged
         }
-        // 本地好友策略：申请自动通过
-        val request = FriendRequest(
-            id = newId(),
-            name = cleanName,
-            note = note.trim(),
-            status = FriendRequestStatus.Accepted,
-            autoApproved = true,
-            contactId = contact.id,
-            createdAt = timestamp,
-        )
-        store.put(ZakDatabase.FRIEND_REQUESTS, request.id, request.toJson().toString())
-        _requests.value = (_requests.value + request).sortedByDescending { it.createdAt }
-        request to contact.takeIf { existing == null }
+        val nextIds = next.map { it.id }.toSet()
+        existing.keys.filter { it !in nextIds }.forEach { id ->
+            store.delete(ZakDatabase.CONTACTS, id)
+        }
+        _contacts.value = next.sortedBy { it.name.lowercase() }
     }
 
-    override suspend fun removeContact(contactId: String) = locked {
-        store.delete(ZakDatabase.CONTACTS, contactId)
-        _contacts.value = _contacts.value.filterNot { it.id == contactId }
+    override suspend fun applyBootstrapFriends(friends: List<FriendItem>) {
+        locked { applyFriendsLocked(friends) }
+    }
+
+    override suspend fun refresh(): Result<Unit> = runCatching {
+        val friends = api.fetchFriends()
+        locked { applyFriendsLocked(friends) }
+        runCatching { refreshRequests() }
+    }
+
+    override suspend fun refreshRequests(): Result<Unit> = runCatching {
+        val incoming = api.fetchFriendRequests("incoming", "pending")
+        val outgoing = api.fetchFriendRequests("outgoing", "pending")
+        val mapped = (incoming + outgoing).map { friendshipToRequest(it, myId()) }
+        locked {
+            val current = _requests.value
+            val keepHistory = current.filter { it.status != FriendRequestStatus.Pending && it.autoApproved && it.id.startsWith("existing-") }
+            val next = (mapped + keepHistory).distinctBy { it.id }.sortedByDescending { it.createdAt }
+            val nextIds = next.map { it.id }.toSet()
+            current.filter { it.id !in nextIds }.forEach { store.delete(ZakDatabase.FRIEND_REQUESTS, it.id) }
+            next.forEach { persist(it) }
+            _requests.value = next
+        }
+    }
+
+    private suspend fun resolveTargetUserId(input: String): Pair<String?, String?> {
+        if (UUID_PATTERN.matches(input)) return input to null
+        if (RAIN_ID_PATTERN.matches(input.lowercase())) {
+            val byRain = runCatching { api.fetchUserByRainId(input.lowercase()) }.getOrNull()
+            if (byRain != null) return null to byRain.summary.id
+        }
+        val found = runCatching { api.searchUsers(input) }.getOrNull().orEmpty()
+        val exact = found.firstOrNull {
+            it.summary.rainId.equals(input, ignoreCase = true) ||
+                it.summary.displayName.equals(input, ignoreCase = true) ||
+                it.summary.id == input
+        } ?: found.firstOrNull()
+        if (exact != null) return null to exact.summary.id
+        throw ApiException("not_found", "未找到用户：$input")
+    }
+
+    override suspend fun sendFriendRequest(name: String, note: String): Pair<FriendRequest, Contact?> {
+        val clean = name.trim()
+        val (userId, rainId) = resolveTargetUserId(clean)
+        try {
+            val friendship = api.createFriendRequest(userId = userId, rainId = rainId, message = note.trim().takeIf { it.isNotEmpty() })
+            val request = friendshipToRequest(friendship, myId())
+            val other = friendship.other(myId())
+            var newContact: Contact? = null
+            locked {
+                persist(request)
+                _requests.value = (_requests.value.filterNot { it.id == request.id } + request).sortedByDescending { it.createdAt }
+            }
+            if (friendship.status == "accepted" || friendship.autoAccepted) {
+                runCatching { refresh() }
+                newContact = _contacts.value.firstOrNull { it.id == other.id }
+                if (newContact == null && !other.isVirtual) {
+                    val created = Contact(
+                        id = other.id,
+                        name = other.displayName.ifBlank { other.rainId },
+                        bio = other.bio,
+                        avatarPath = other.avatarUrl,
+                        createdAt = now(),
+                        updatedAt = now(),
+                        rainId = other.rainId,
+                        isVirtual = other.isVirtual,
+                    )
+                    locked {
+                        persist(created)
+                        _contacts.value = (_contacts.value + created).sortedBy { it.name.lowercase() }
+                    }
+                    newContact = created
+                }
+            }
+            return request to newContact
+        } catch (e: ApiException) {
+            if (e.code == "already_friends") {
+                runCatching { refresh() }
+                val existing = _contacts.value.firstOrNull {
+                    it.id == clean || it.rainId.equals(clean, ignoreCase = true) || it.name.equals(clean, ignoreCase = true)
+                }
+                if (existing != null) {
+                    val req = FriendRequest(
+                        id = "existing-${existing.id}",
+                        name = existing.name,
+                        note = note,
+                        status = FriendRequestStatus.Accepted,
+                        autoApproved = true,
+                        contactId = existing.id,
+                        createdAt = now(),
+                        outgoing = true,
+                        userId = existing.id,
+                    )
+                    return req to existing
+                }
+            }
+            throw e
+        }
+    }
+
+    override suspend fun acceptRequest(requestId: String) {
+        api.acceptFriendRequest(requestId)
+        runCatching { refresh() }
+        runCatching { refreshRequests() }
+    }
+
+    override suspend fun rejectRequest(requestId: String) {
+        api.rejectFriendRequest(requestId)
+        runCatching { refreshRequests() }
+    }
+
+    override suspend fun removeContact(contactId: String) {
+        api.deleteFriend(contactId)
+        locked {
+            store.delete(ZakDatabase.CONTACTS, contactId)
+            _contacts.value = _contacts.value.filterNot { it.id == contactId }
+        }
     }
 
     override suspend fun updateContact(
@@ -421,31 +1010,34 @@ class LocalContactRepository(private val store: LocalStore, private val api: Zak
             avatarPath = avatarPath ?: contact.avatarPath,
             updatedAt = now(),
         )
-        store.put(ZakDatabase.CONTACTS, updated.id, updated.toJson().toString())
+        persist(updated)
         _contacts.value = _contacts.value.map { if (it.id == updated.id) updated else it }.sortedBy { it.name.lowercase() }
         updated
     }
 
-    override suspend fun refresh(): Result<Unit> {
-        val result = api.fetchContacts()
-        return result.mapCatching { remote ->
-            if (remote.isNotEmpty()) {
-                locked {
-                    remote.forEach { store.put(ZakDatabase.CONTACTS, it.id, it.toJson().toString()) }
-                    val ids = remote.map { it.id }.toSet()
-                    _contacts.value = (_contacts.value.filterNot { it.id in ids } + remote).sortedBy { it.name.lowercase() }
-                }
-            }
-        }
+    override fun reload() {
+        _contacts.value = loadContacts()
+        _requests.value = loadRequests()
+    }
+
+    companion object {
+        private val UUID_PATTERN = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+        private val RAIN_ID_PATTERN = Regex("^[a-z0-9_]{4,24}$")
     }
 }
 
 // ------------------------------------------------------------------ Groups
 
-class LocalGroupRepository(private val store: LocalStore, private val api: ZakChatApi) : GroupRepository {
+class LocalGroupRepository(
+    private val store: LocalStore,
+    private val api: ZakChatApi,
+    private val session: SessionStore,
+) : GroupRepository {
     private val mutex = Mutex()
     private val _groups = MutableStateFlow(loadGroups())
     override val groups: StateFlow<List<Group>> = _groups.asStateFlow()
+
+    private fun myId(): String = session.currentUserId().orEmpty()
 
     private fun loadGroups(): List<Group> =
         store.loadAll(ZakDatabase.GROUPS)
@@ -456,59 +1048,84 @@ class LocalGroupRepository(private val store: LocalStore, private val api: ZakCh
 
     private fun persist(group: Group) = store.put(ZakDatabase.GROUPS, group.id, group.toJson().toString())
 
-    override suspend fun createGroup(name: String, announcement: String, memberIds: List<String>): Group = locked {
-        val timestamp = now()
-        val group = Group(
-            id = newId(),
-            name = name.trim(),
-            announcement = announcement.trim(),
-            memberIds = memberIds.distinct(),
-            ownerId = ME_ID,
-            createdAt = timestamp,
-            updatedAt = timestamp,
+    private suspend fun withMembers(group: Group, fallback: Group? = null): Group {
+        val members = runCatching { api.fetchGroupMembers(group.id) }.getOrNull()
+        val others = members?.filter { it.id != myId() }
+        return group.copy(
+            memberIds = others?.map { it.id } ?: fallback?.memberIds ?: emptyList(),
+            memberProfiles = others ?: fallback?.memberProfiles ?: emptyList(),
         )
-        persist(group)
-        _groups.value = (_groups.value + group).sortedByDescending { it.createdAt }
-        group
     }
 
-    override suspend fun updateGroup(groupId: String, name: String?, announcement: String?): Group? = locked {
-        val group = _groups.value.firstOrNull { it.id == groupId } ?: return@locked null
-        val updated = group.copy(
-            name = name?.trim()?.takeIf { it.isNotEmpty() } ?: group.name,
-            announcement = announcement?.trim() ?: group.announcement,
-            updatedAt = now(),
-        )
-        persist(updated)
-        _groups.value = _groups.value.map { if (it.id == updated.id) updated else it }
-        updated
-    }
-
-    override suspend fun addMembers(groupId: String, memberIds: List<String>) = locked {
-        val group = _groups.value.firstOrNull { it.id == groupId } ?: return@locked
-        val updated = group.copy(memberIds = (group.memberIds + memberIds).distinct(), updatedAt = now())
-        persist(updated)
-        _groups.value = _groups.value.map { if (it.id == updated.id) updated else it }
-    }
-
-    override suspend fun removeMember(groupId: String, memberId: String) = locked {
-        val group = _groups.value.firstOrNull { it.id == groupId } ?: return@locked
-        val updated = group.copy(memberIds = group.memberIds.filterNot { it == memberId }, updatedAt = now())
-        persist(updated)
-        _groups.value = _groups.value.map { if (it.id == updated.id) updated else it }
-    }
-
-    override suspend fun refresh(): Result<Unit> {
-        val result = api.fetchGroups()
-        return result.mapCatching { remote ->
-            if (remote.isNotEmpty()) {
-                locked {
-                    remote.forEach { persist(it) }
-                    val ids = remote.map { it.id }.toSet()
-                    _groups.value = (_groups.value.filterNot { it.id in ids } + remote).sortedByDescending { it.createdAt }
-                }
-            }
+    override suspend fun createGroup(name: String, announcement: String, memberIds: List<String>): Group {
+        var group = api.createGroup(name.trim(), memberIds.distinct())
+        if (announcement.isNotBlank()) {
+            group = runCatching { api.updateGroup(group.id, announcement = announcement.trim()) }.getOrDefault(group)
         }
+        val filled = withMembers(group)
+        locked {
+            persist(filled)
+            _groups.value = (_groups.value.filterNot { it.id == filled.id } + filled).sortedByDescending { it.createdAt }
+        }
+        return filled
+    }
+
+    override suspend fun updateGroup(groupId: String, name: String?, announcement: String?): Group? {
+        val current = _groups.value.firstOrNull { it.id == groupId } ?: return null
+        val remote = api.updateGroup(
+            groupId,
+            name = name?.trim()?.takeIf { it.isNotEmpty() },
+            announcement = announcement?.trim(),
+        )
+        val updated = remote.copy(
+            memberIds = current.memberIds,
+            memberProfiles = current.memberProfiles,
+            conversationId = remote.conversationId.ifBlank { current.conversationId },
+        )
+        locked {
+            persist(updated)
+            _groups.value = _groups.value.map { if (it.id == updated.id) updated else it }
+        }
+        return updated
+    }
+
+    override suspend fun addMembers(groupId: String, memberIds: List<String>) {
+        api.addGroupMembers(groupId, memberIds.distinct())
+        val current = _groups.value.firstOrNull { it.id == groupId } ?: return
+        val updated = withMembers(current, current)
+        locked {
+            persist(updated)
+            _groups.value = _groups.value.map { if (it.id == updated.id) updated else it }
+        }
+    }
+
+    override suspend fun removeMember(groupId: String, memberId: String) {
+        api.removeGroupMember(groupId, memberId)
+        val current = _groups.value.firstOrNull { it.id == groupId } ?: return
+        val updated = current.copy(
+            memberIds = current.memberIds.filterNot { it == memberId },
+            memberProfiles = current.memberProfiles.filterNot { it.id == memberId },
+        )
+        locked {
+            persist(updated)
+            _groups.value = _groups.value.map { if (it.id == updated.id) updated else it }
+        }
+    }
+
+    override suspend fun refresh(): Result<Unit> = runCatching {
+        val remote = api.fetchGroups()
+        val existing = _groups.value.associateBy { it.id }
+        val next = remote.map { g -> withMembers(g, existing[g.id]) }
+        locked {
+            next.forEach { persist(it) }
+            val ids = next.map { it.id }.toSet()
+            existing.keys.filter { it !in ids }.forEach { store.delete(ZakDatabase.GROUPS, it) }
+            _groups.value = next.sortedByDescending { it.createdAt }
+        }
+    }
+
+    override fun reload() {
+        _groups.value = loadGroups()
     }
 }
 
@@ -517,7 +1134,7 @@ class LocalGroupRepository(private val store: LocalStore, private val api: ZakCh
 class LocalMomentRepository(
     private val store: LocalStore,
     private val api: ZakChatApi,
-    private val profileProvider: () -> UserProfile,
+    private val uploader: MediaUploader,
 ) : MomentRepository {
     private val mutex = Mutex()
     private val _moments = MutableStateFlow(loadMoments())
@@ -532,91 +1149,168 @@ class LocalMomentRepository(
 
     private fun persist(moment: Moment) = store.put(ZakDatabase.MOMENTS, moment.id, moment.toJson().toString())
 
-    override suspend fun publish(text: String, images: List<Attachment>, location: String?): Moment = locked {
-        val author = profileProvider()
-        val moment = Moment(
-            id = newId(),
-            authorId = author.id,
-            authorName = author.nickname,
-            authorAvatarPath = author.avatarPath,
-            text = text.trim(),
-            images = images,
-            location = location?.trim()?.takeIf { it.isNotEmpty() },
-            createdAt = now(),
-        )
-        persist(moment)
-        _moments.value = (listOf(moment) + _moments.value).sortedByDescending { it.createdAt }
-        moment
-    }
-
-    override suspend fun toggleLike(momentId: String) = locked {
-        val moment = _moments.value.firstOrNull { it.id == momentId } ?: return@locked
-        val liked = !moment.likedByMe
-        val updated = moment.copy(
-            likedByMe = liked,
-            likeCount = (moment.likeCount + if (liked) 1 else -1).coerceAtLeast(0),
-        )
-        persist(updated)
-        _moments.value = _moments.value.map { if (it.id == updated.id) updated else it }
-    }
-
-    override suspend fun addComment(momentId: String, text: String, replyToName: String?): MomentComment? = locked {
-        val moment = _moments.value.firstOrNull { it.id == momentId } ?: return@locked null
-        val commentary = text.trim()
-        if (commentary.isEmpty()) return@locked null
-        val comment = MomentComment(
-            id = newId(),
-            authorName = profileProvider().nickname.ifBlank { "我" },
-            text = commentary,
-            createdAt = now(),
-            replyToName = replyToName?.takeIf { it.isNotBlank() },
-        )
-        val updated = moment.copy(comments = moment.comments + comment)
-        persist(updated)
-        _moments.value = _moments.value.map { if (it.id == updated.id) updated else it }
-        comment
-    }
-
-    override suspend fun deleteComment(momentId: String, commentId: String) = locked {
-        val moment = _moments.value.firstOrNull { it.id == momentId } ?: return@locked
-        val updated = moment.copy(comments = moment.comments.filterNot { it.id == commentId })
-        persist(updated)
-        _moments.value = _moments.value.map { if (it.id == updated.id) updated else it }
-    }
-
-    override suspend fun deleteMoment(momentId: String) = locked {
-        store.delete(ZakDatabase.MOMENTS, momentId)
-        _moments.value = _moments.value.filterNot { it.id == momentId }
-    }
-
-    override suspend fun refresh(): Result<Unit> {
-        val result = api.fetchMoments()
-        return result.mapCatching { remote ->
-            if (remote.isNotEmpty()) {
-                locked {
-                    remote.forEach { persist(it) }
-                    val ids = remote.map { it.id }.toSet()
-                    _moments.value = (_moments.value.filterNot { it.id in ids } + remote).sortedByDescending { it.createdAt }
-                }
-            }
+    override suspend fun publish(text: String, images: List<Attachment>, location: String?, visibility: String): Moment {
+        val uploaded = images.map { uploader.uploadAttachment(it, purpose = "moment_image", maxDimension = 1600) }
+        val media = uploaded.mapNotNull { att ->
+            val remoteId = att.remoteId ?: return@mapNotNull null
+            MomentMediaInput(remoteId, att.width.takeIf { it > 0 }, att.height.takeIf { it > 0 })
         }
+        val content = text.trim().takeIf { it.isNotEmpty() }
+        if (content == null && media.isEmpty()) {
+            throw ApiException("validation_error", "请输入文字或选择图片")
+        }
+        val remote = api.createMoment(content = content, media = media, visibility = visibility)
+        val localByRemote = uploaded.mapNotNull { a -> a.remoteId?.let { it to a } }.toMap()
+        val merged = remote.copy(
+            images = remote.images.map { img ->
+                val local = localByRemote[img.remoteId]
+                if (local != null) img.copy(id = local.id, path = local.path, name = local.name, width = local.width, height = local.height) else img
+            },
+        )
+        locked {
+            persist(merged)
+            _moments.value = (listOf(merged) + _moments.value.filterNot { it.id == merged.id }).sortedByDescending { it.createdAt }
+        }
+        return merged
+    }
+
+    override suspend fun refresh(): Result<Unit> = runCatching {
+        val feed = api.fetchMomentsFeed()
+        val existing = _moments.value.associateBy { it.id }
+        val next = ArrayList<Moment>()
+        feed.forEach { raw ->
+            val comments = runCatching { api.fetchMomentComments(raw.id) }.getOrDefault(existing[raw.id]?.comments.orEmpty())
+            val local = existing[raw.id]
+            val localImgs = local?.images?.filter { it.remoteId != null && it.path.isNotBlank() && !it.path.startsWith("http") }
+                ?.associateBy { it.remoteId } ?: emptyMap()
+            val merged = raw.copy(
+                comments = comments,
+                images = raw.images.map { img -> localImgs[img.remoteId]?.let { loc -> img.copy(id = loc.id, path = loc.path, name = loc.name) } ?: img },
+                commentCount = maxOf(raw.commentCount, comments.size),
+            )
+            next += merged
+        }
+        locked {
+            next.forEach { persist(it) }
+            val ids = next.map { it.id }.toSet()
+            existing.keys.filter { it !in ids }.forEach { store.delete(ZakDatabase.MOMENTS, it) }
+            _moments.value = next.sortedByDescending { it.createdAt }
+        }
+    }
+
+    override suspend fun toggleLike(momentId: String) {
+        val moment = _moments.value.firstOrNull { it.id == momentId } ?: return
+        val result = api.likeMoment(momentId, !moment.likedByMe)
+        val updated = moment.copy(likedByMe = result.likedByMe, likeCount = result.likeCount)
+        locked {
+            persist(updated)
+            _moments.value = _moments.value.map { if (it.id == updated.id) updated else it }
+        }
+    }
+
+    override suspend fun addComment(momentId: String, text: String, replyToName: String?): MomentComment? {
+        val body = text.trim()
+        if (body.isEmpty()) return null
+        val moment = _moments.value.firstOrNull { it.id == momentId } ?: return null
+        val replyToComment = replyToName?.let { name -> moment.comments.lastOrNull { it.authorName == name } }
+        val remote = api.createMomentComment(momentId, body, replyToComment?.id)
+        val comment = remote.copy(replyToName = replyToName)
+        val updated = moment.copy(
+            comments = moment.comments + comment,
+            commentCount = maxOf(moment.commentCount + 1, moment.comments.size + 1),
+        )
+        locked {
+            persist(updated)
+            _moments.value = _moments.value.map { if (it.id == updated.id) updated else it }
+        }
+        return comment
+    }
+
+    override suspend fun deleteComment(momentId: String, commentId: String) {
+        val moment = _moments.value.firstOrNull { it.id == momentId } ?: return
+        api.deleteMomentComment(momentId, commentId)
+        val updated = moment.copy(
+            comments = moment.comments.filterNot { it.id == commentId },
+            commentCount = (moment.commentCount - 1).coerceAtLeast(0),
+        )
+        locked {
+            persist(updated)
+            _moments.value = _moments.value.map { if (it.id == updated.id) updated else it }
+        }
+    }
+
+    override suspend fun deleteMoment(momentId: String) {
+        api.deleteMoment(momentId)
+        locked {
+            store.delete(ZakDatabase.MOMENTS, momentId)
+            _moments.value = _moments.value.filterNot { it.id == momentId }
+        }
+    }
+
+    override fun reload() {
+        _moments.value = loadMoments()
     }
 }
 
 // ------------------------------------------------------------------ Virtual contacts
 
-class LocalVirtualContactRepository(private val store: LocalStore, private val api: ZakChatApi) : VirtualContactRepository {
+class LocalVirtualContactRepository(
+    private val store: LocalStore,
+    private val api: ZakChatApi,
+    private val session: SessionStore,
+    private val uploader: MediaUploader,
+    private val scope: CoroutineScope,
+) : VirtualContactRepository {
     private val mutex = Mutex()
     private val _virtualContacts = MutableStateFlow(loadContacts())
     private val _memories = MutableStateFlow(loadMemories())
     private val _logs = MutableStateFlow(loadLogs())
+    private val _policies = MutableStateFlow<Map<String, VirtualPolicies>>(emptyMap())
+    private val _distillations = MutableStateFlow<Map<String, List<Distillation>>>(emptyMap())
     override val virtualContacts: StateFlow<List<VirtualContact>> = _virtualContacts.asStateFlow()
     override val memories: StateFlow<List<VirtualMemory>> = _memories.asStateFlow()
     override val logs: StateFlow<List<VirtualLogEntry>> = _logs.asStateFlow()
+    override val policies: StateFlow<Map<String, VirtualPolicies>> = _policies.asStateFlow()
+    override val distillations: StateFlow<Map<String, List<Distillation>>> = _distillations.asStateFlow()
+
+    /** 代发成功后把远端消息写入会话缓存（由 AppGraph 注入）。 */
+    var onRemoteMessage: suspend (Message) -> Unit = {}
+    /** 创建虚拟联系人后刷新好友/联系人列表（由 AppGraph 注入）。 */
+    var onOwnedCreated: suspend (String) -> Unit = {}
+    /** 更新/删除虚拟联系人后刷新好友列表（由 AppGraph 注入）。 */
+    var onOwnedChanged: suspend () -> Unit = {}
+
+    private fun prefsKey(id: String): String = "vc_local_$id"
+
+    private fun loadPrefs(contact: VirtualContact): VirtualContact {
+        val raw = store.kvGet(prefsKey(contact.id)) ?: return contact
+        return runCatching {
+            val o = JSONObject(raw)
+            contact.copy(
+                note = o.strAny("note", contact.note),
+                replyStyle = runCatching { ReplyStyle.valueOf(o.strAny("replyStyle", contact.replyStyle.name)) }.getOrDefault(contact.replyStyle),
+                impersonationEnabled = o.optBoolean("impersonationEnabled", contact.impersonationEnabled),
+                passcodeSalt = o.strAny("passcodeSalt", contact.passcodeSalt),
+                passcodeHash = o.strAny("passcodeHash", contact.passcodeHash),
+            )
+        }.getOrDefault(contact)
+    }
+
+    private fun savePrefs(contact: VirtualContact) {
+        val o = JSONObject().apply {
+            put("note", contact.note)
+            put("replyStyle", contact.replyStyle.name)
+            put("impersonationEnabled", contact.impersonationEnabled)
+            put("passcodeSalt", contact.passcodeSalt)
+            put("passcodeHash", contact.passcodeHash)
+        }
+        store.kvPut(prefsKey(contact.id), o.toString())
+    }
 
     private fun loadContacts(): List<VirtualContact> =
         store.loadAll(ZakDatabase.VIRTUAL_CONTACTS)
             .mapNotNull { (_, payload) -> runCatching { JSONObject(payload).toVirtualContact() }.getOrNull() }
+            .map { loadPrefs(it) }
             .sortedByDescending { it.updatedAt }
 
     private fun loadMemories(): List<VirtualMemory> =
@@ -631,6 +1325,76 @@ class LocalVirtualContactRepository(private val store: LocalStore, private val a
 
     private suspend fun <T> locked(block: () -> T): T = withContext(Dispatchers.IO) { mutex.withLock { block() } }
 
+    private fun persist(contact: VirtualContact) =
+        store.put(ZakDatabase.VIRTUAL_CONTACTS, contact.id, contact.toJson().toString())
+
+    private fun mergeRemote(remote: VirtualContact): VirtualContact {
+        val local = _virtualContacts.value.firstOrNull { it.id == remote.id }
+        val merged = remote.copy(
+            avatarPath = remote.avatarPath ?: local?.avatarPath,
+            note = local?.note.orEmpty(),
+            persona = remote.persona.ifBlank { local?.persona.orEmpty() },
+            replyStyle = local?.replyStyle ?: ReplyStyle.Balanced,
+            impersonationEnabled = local?.impersonationEnabled ?: false,
+            passcodeSalt = local?.passcodeSalt.orEmpty(),
+            passcodeHash = local?.passcodeHash.orEmpty(),
+            distilledPersona = remote.distilledPersona.ifBlank { local?.distilledPersona.orEmpty() },
+            isCreator = remote.isCreator || local?.isCreator == true,
+        )
+        return loadPrefs(merged)
+    }
+
+    private fun applyRemoteLocked(remoteList: List<VirtualContact>, prune: Boolean) {
+        val existing = _virtualContacts.value.associateBy { it.id }
+        val merged = remoteList.map { r ->
+            val local = existing[r.id]
+            loadPrefs(
+                r.copy(
+                    avatarPath = r.avatarPath ?: local?.avatarPath,
+                    note = local?.note.orEmpty(),
+                    persona = r.persona.ifBlank { local?.persona.orEmpty() },
+                    replyStyle = local?.replyStyle ?: ReplyStyle.Balanced,
+                    impersonationEnabled = local?.impersonationEnabled ?: false,
+                    passcodeSalt = local?.passcodeSalt.orEmpty(),
+                    passcodeHash = local?.passcodeHash.orEmpty(),
+                    distilledPersona = r.distilledPersona.ifBlank { local?.distilledPersona.orEmpty() },
+                    isCreator = r.isCreator || local?.isCreator == true,
+                ),
+            )
+        }
+        merged.forEach { persist(it) }
+        if (prune) {
+            val ids = merged.map { it.id }.toSet()
+            existing.keys.filter { it !in ids }.forEach {
+                store.delete(ZakDatabase.VIRTUAL_CONTACTS, it)
+                store.kvDelete(prefsKey(it))
+            }
+        }
+        _virtualContacts.value = (if (prune) merged else (_virtualContacts.value.filterNot { v -> merged.any { it.id == v.id } } + merged))
+            .sortedByDescending { it.updatedAt }
+    }
+
+    override suspend fun refresh(): Result<Unit> = runCatching {
+        val remote = api.fetchMyVirtualContacts()
+        locked { applyRemoteLocked(remote, prune = true) }
+    }
+
+    override suspend fun refreshOne(virtualId: String): Result<Unit> = runCatching {
+        val remote = api.fetchVirtualContact(virtualId)
+        locked {
+            val merged = mergeRemote(remote)
+            if (merged.isCreator) {
+                persist(merged)
+                savePrefs(merged)
+                _virtualContacts.value = (_virtualContacts.value.filterNot { it.id == merged.id } + merged).sortedByDescending { it.updatedAt }
+            }
+        }
+    }
+
+    override suspend fun applyBootstrap(list: List<VirtualContact>) {
+        locked { applyRemoteLocked(list, prune = true) }
+    }
+
     override suspend fun create(
         name: String,
         avatarPath: String?,
@@ -643,49 +1407,235 @@ class LocalVirtualContactRepository(private val store: LocalStore, private val a
         note: String,
         passcodeSalt: String,
         passcodeHash: String,
-    ): VirtualContact = locked {
-        val timestamp = now()
-        val contact = VirtualContact(
-            id = newId(),
-            name = name.trim(),
-            avatarPath = avatarPath,
+    ): VirtualContact {
+        val avatarAttachmentId = avatarPath?.takeIf { !it.startsWith("http") && File(it).exists() }?.let { uploader.uploadAvatar(it) }
+        val cleanName = name.trim()
+        val cleanBio = bio.trim()
+        val cleanPersona = persona.trim().ifBlank { cleanBio.ifBlank { "我是$cleanName。" } }
+        val remote = api.createVirtualContact(
+            displayName = cleanName,
+            persona = cleanPersona,
+            bio = cleanBio,
+            avatarAttachmentId = avatarAttachmentId,
+            policy = PolicyValues(autoReply = autoReply, allowTools = allowTools),
+        )
+        val contact = remote.copy(
+            avatarPath = avatarPath ?: remote.avatarPath,
             note = note.trim(),
-            bio = bio.trim(),
-            persona = persona.trim(),
-            autoReply = autoReply,
-            allowTools = allowTools,
+            bio = cleanBio.ifBlank { remote.bio },
             replyStyle = replyStyle,
             impersonationEnabled = impersonationEnabled,
-            isCreator = true,
             passcodeSalt = passcodeSalt,
             passcodeHash = passcodeHash,
-            createdAt = timestamp,
-            updatedAt = timestamp,
+            isCreator = true,
         )
-        store.put(ZakDatabase.VIRTUAL_CONTACTS, contact.id, contact.toJson().toString())
-        _virtualContacts.value = (_virtualContacts.value + contact).sortedByDescending { it.updatedAt }
-        appendLogLocked(contact.id, VirtualLogKind.Info, "创建联系人「${contact.name}」")
-        contact
+        locked {
+            persist(contact)
+            savePrefs(contact)
+            _virtualContacts.value = (_virtualContacts.value.filterNot { it.id == contact.id } + contact).sortedByDescending { it.updatedAt }
+            _policies.value = _policies.value + (contact.id to VirtualPolicies(contact.id, PolicyValues(contact.autoReply, contact.allowTools)))
+            appendLogLocked(contact.id, VirtualLogKind.Info, "创建联系人「${contact.name}」")
+        }
+        runCatching { onOwnedCreated(contact.id) }
+        return contact
     }
 
-    override suspend fun update(contact: VirtualContact): VirtualContact? = locked {
-        val current = _virtualContacts.value.firstOrNull { it.id == contact.id } ?: return@locked null
-        val updated = contact.copy(updatedAt = now())
-        store.put(ZakDatabase.VIRTUAL_CONTACTS, updated.id, updated.toJson().toString())
-        _virtualContacts.value = _virtualContacts.value.map { if (it.id == updated.id) updated else it }.sortedByDescending { it.updatedAt }
-        updated
+    override suspend fun update(contact: VirtualContact): VirtualContact? {
+        val current = _virtualContacts.value.firstOrNull { it.id == contact.id } ?: return null
+        var latest = current
+        val avatarChanged = contact.avatarPath != current.avatarPath && !contact.avatarPath.isNullOrBlank() &&
+            !contact.avatarPath.startsWith("http") && File(contact.avatarPath).exists()
+        val avatarAttachmentId = if (avatarChanged) uploader.uploadAvatar(contact.avatarPath!!) else null
+        val profileChanged = contact.name != current.name || contact.bio != current.bio ||
+            contact.persona != current.persona || avatarAttachmentId != null
+        if (profileChanged) {
+            val remote = api.updateVirtualContact(
+                contactId = contact.id,
+                displayName = contact.name.trim().takeIf { it.isNotEmpty() && it != current.name },
+                bio = contact.bio.trim().takeIf { it != current.bio },
+                persona = contact.persona.trim().takeIf { it.isNotEmpty() && it != current.persona },
+                avatarAttachmentId = avatarAttachmentId,
+            )
+            latest = latest.copy(
+                name = remote.name.ifBlank { latest.name },
+                bio = remote.bio,
+                persona = remote.persona.ifBlank { contact.persona.ifBlank { latest.persona } },
+                avatarPath = contact.avatarPath ?: remote.avatarPath ?: latest.avatarPath,
+                distilledPersona = remote.distilledPersona.ifBlank { latest.distilledPersona },
+                updatedAt = remote.updatedAt.takeIf { it > 0 } ?: now(),
+            )
+        }
+        val policyChanged = contact.autoReply != current.autoReply || contact.allowTools != current.allowTools
+        if (policyChanged) {
+            val result = api.putDefaultPolicy(contact.id, contact.autoReply, contact.allowTools)
+            _policies.value = _policies.value + (contact.id to result)
+            latest = latest.copy(
+                autoReply = result.default.autoReply,
+                allowTools = result.default.allowTools,
+                updatedAt = now(),
+            )
+        }
+        latest = latest.copy(
+            note = contact.note,
+            replyStyle = contact.replyStyle,
+            impersonationEnabled = contact.impersonationEnabled,
+            passcodeSalt = contact.passcodeSalt,
+            passcodeHash = contact.passcodeHash,
+            updatedAt = if (profileChanged || policyChanged) latest.updatedAt else now(),
+        )
+        val finalContact = latest
+        locked {
+            persist(finalContact)
+            savePrefs(finalContact)
+            _virtualContacts.value = _virtualContacts.value.map { if (it.id == finalContact.id) finalContact else it }
+                .sortedByDescending { it.updatedAt }
+            if (policyChanged) {
+                val desc = "策略更新：自动回复=${if (finalContact.autoReply) "开启" else "关闭"} / 允许工具调用=${if (finalContact.allowTools) "开启" else "关闭"}"
+                appendLogLocked(finalContact.id, VirtualLogKind.Policy, desc)
+            }
+        }
+        if (profileChanged || policyChanged) {
+            scope.launch { runCatching { onOwnedChanged() } }
+        }
+        return finalContact
     }
 
-    override suspend fun delete(virtualId: String) = locked {
-        store.delete(ZakDatabase.VIRTUAL_CONTACTS, virtualId)
-        val memIds = _memories.value.filter { it.virtualId == virtualId }.map { it.id }
-        memIds.forEach { store.delete(ZakDatabase.VIRTUAL_MEMORIES, it) }
-        val logIds = _logs.value.filter { it.virtualId == virtualId }.map { it.id }
-        logIds.forEach { store.delete(ZakDatabase.VIRTUAL_LOGS, it) }
-        _virtualContacts.value = _virtualContacts.value.filterNot { it.id == virtualId }
-        _memories.value = _memories.value.filterNot { it.virtualId == virtualId }
-        _logs.value = _logs.value.filterNot { it.virtualId == virtualId }
+    override suspend fun delete(virtualId: String) {
+        api.deleteVirtualContact(virtualId)
+        locked {
+            store.delete(ZakDatabase.VIRTUAL_CONTACTS, virtualId)
+            val memIds = _memories.value.filter { it.virtualId == virtualId }.map { it.id }
+            memIds.forEach { store.delete(ZakDatabase.VIRTUAL_MEMORIES, it) }
+            val logIds = _logs.value.filter { it.virtualId == virtualId }.map { it.id }
+            logIds.forEach { store.delete(ZakDatabase.VIRTUAL_LOGS, it) }
+            store.kvDelete(prefsKey(virtualId))
+            store.kvDelete("vc_logs_cleared_$virtualId")
+            _virtualContacts.value = _virtualContacts.value.filterNot { it.id == virtualId }
+            _memories.value = _memories.value.filterNot { it.virtualId == virtualId }
+            _logs.value = _logs.value.filterNot { it.virtualId == virtualId }
+            _policies.value = _policies.value - virtualId
+            _distillations.value = _distillations.value - virtualId
+        }
+        scope.launch { runCatching { onOwnedChanged() } }
     }
+
+    // ---------------------------------------------------------------- memories
+
+    override suspend fun refreshMemories(virtualId: String): Result<Unit> = runCatching {
+        val remote = api.fetchMemories(virtualId)
+        locked {
+            val oldIds = _memories.value.filter { it.virtualId == virtualId }.map { it.id }
+            oldIds.forEach { store.delete(ZakDatabase.VIRTUAL_MEMORIES, it) }
+            remote.forEach { store.put(ZakDatabase.VIRTUAL_MEMORIES, it.id, it.toJson().toString()) }
+            _memories.value = (_memories.value.filterNot { it.virtualId == virtualId } + remote).sortedByDescending { it.createdAt }
+        }
+    }
+
+    override suspend fun addMemory(virtualId: String, content: String, source: MemorySource): VirtualMemory {
+        val clean = content.trim()
+        if (clean.isEmpty()) throw ApiException("validation_error", "记忆内容不能为空")
+        val created = api.createMemory(virtualId, clean)
+        locked {
+            store.put(ZakDatabase.VIRTUAL_MEMORIES, created.id, created.toJson().toString())
+            _memories.value = (listOf(created) + _memories.value.filterNot { it.id == created.id }).sortedByDescending { it.createdAt }
+            appendLogLocked(virtualId, VirtualLogKind.Memory, "新增记忆（${created.source.displayName}）：${clean.take(48)}")
+        }
+        return created
+    }
+
+    override suspend fun deleteMemory(memoryId: String) {
+        val memory = _memories.value.firstOrNull { it.id == memoryId } ?: return
+        api.deleteMemory(memory.virtualId, memoryId)
+        locked {
+            store.delete(ZakDatabase.VIRTUAL_MEMORIES, memoryId)
+            _memories.value = _memories.value.filterNot { it.id == memoryId }
+            appendLogLocked(memory.virtualId, VirtualLogKind.Memory, "删除记忆：${memory.content.take(48)}")
+        }
+    }
+
+    override suspend fun clearMemories(virtualId: String, source: MemorySource?): Int {
+        val count = api.clearMemories(virtualId, source?.label)
+        locked {
+            val removed = _memories.value.filter { it.virtualId == virtualId && (source == null || it.source == source) }
+            removed.forEach { store.delete(ZakDatabase.VIRTUAL_MEMORIES, it.id) }
+            _memories.value = _memories.value.filterNot { m -> removed.any { it.id == m.id } }
+        }
+        return count
+    }
+
+    // ---------------------------------------------------------------- policies
+
+    override suspend fun refreshPolicies(virtualId: String): Result<VirtualPolicies> = runCatching {
+        val result = api.fetchPolicies(virtualId)
+        locked {
+            _policies.value = _policies.value + (virtualId to result)
+            val current = _virtualContacts.value.firstOrNull { it.id == virtualId }
+            if (current != null && (current.autoReply != result.default.autoReply || current.allowTools != result.default.allowTools)) {
+                val updated = current.copy(autoReply = result.default.autoReply, allowTools = result.default.allowTools)
+                persist(updated)
+                _virtualContacts.value = _virtualContacts.value.map { if (it.id == updated.id) updated else it }.sortedByDescending { it.updatedAt }
+            }
+        }
+        result
+    }
+
+    // ---------------------------------------------------------------- impersonation / distillation
+
+    override suspend fun impersonate(virtualId: String, conversationId: String, text: String): Result<Message> = runCatching {
+        val body = text.trim()
+        if (body.isEmpty()) throw ApiException("validation_error", "内容不能为空")
+        val message = api.impersonate(
+            contactId = virtualId,
+            clientMsgId = newId(),
+            conversationId = conversationId,
+            contentType = "text",
+            content = body,
+            attachmentIds = emptyList(),
+            replyToMessageId = null,
+        )
+        runCatching { onRemoteMessage(message) }
+        locked { appendLogLocked(virtualId, VirtualLogKind.Impersonation, "以代发身份发送：${body.take(48)}") }
+        message
+    }
+
+    override suspend fun startDistillation(virtualId: String, mode: String): Result<Distillation> = runCatching {
+        val created = api.createDistillation(virtualId, mode)
+        updateDistillationList(virtualId, listOf(created))
+        created
+    }
+
+    override suspend fun fetchDistillations(virtualId: String): Result<List<Distillation>> = runCatching {
+        val list = api.fetchDistillations(virtualId)
+        _distillations.value = _distillations.value + (virtualId to list)
+        list
+    }
+
+    override suspend fun getDistillation(virtualId: String, distillationId: String): Result<Distillation> = runCatching {
+        val item = api.getDistillation(virtualId, distillationId)
+        updateDistillationList(virtualId, listOf(item))
+        item
+    }
+
+    private fun updateDistillationList(virtualId: String, items: List<Distillation>) {
+        val current = _distillations.value[virtualId].orEmpty()
+        val map = current.associateBy { it.id }.toMutableMap()
+        items.forEach { map[it.id] = it }
+        _distillations.value = _distillations.value + (virtualId to map.values.sortedByDescending { it.createdAt })
+    }
+
+    override suspend fun applyDistillation(virtualId: String, distillationId: String): Result<VirtualContact> = runCatching {
+        val remote = api.applyDistillation(virtualId, distillationId)
+        val merged = mergeRemote(remote)
+        locked {
+            persist(merged)
+            _virtualContacts.value = _virtualContacts.value.map { if (it.id == merged.id) merged else it }.sortedByDescending { it.updatedAt }
+            appendLogLocked(virtualId, VirtualLogKind.Policy, "应用人格蒸馏结果（${merged.distilledPersona.take(40)}）")
+        }
+        runCatching { onOwnedChanged() }
+        merged
+    }
+
+    // ---------------------------------------------------------------- logs
 
     private fun appendLogLocked(virtualId: String, kind: VirtualLogKind, message: String) {
         val entry = VirtualLogEntry(id = newId(), virtualId = virtualId, kind = kind, message = message.take(240), createdAt = now())
@@ -693,30 +1643,115 @@ class LocalVirtualContactRepository(private val store: LocalStore, private val a
         _logs.value = (_logs.value + entry).sortedBy { it.createdAt }
     }
 
-    override suspend fun addMemory(virtualId: String, content: String, source: MemorySource): VirtualMemory = locked {
-        val memory = VirtualMemory(id = newId(), virtualId = virtualId, content = content.trim(), source = source, createdAt = now())
-        store.put(ZakDatabase.VIRTUAL_MEMORIES, memory.id, memory.toJson().toString())
-        _memories.value = (listOf(memory) + _memories.value).sortedByDescending { it.createdAt }
-        appendLogLocked(virtualId, VirtualLogKind.Memory, "新增记忆（${source.displayName}）：${memory.content.take(48)}")
-        memory
+    override suspend fun appendLog(virtualId: String, kind: VirtualLogKind, message: String) {
+        locked { appendLogLocked(virtualId, kind, message) }
     }
 
-    override suspend fun deleteMemory(memoryId: String) = locked {
-        val memory = _memories.value.firstOrNull { it.id == memoryId } ?: return@locked
-        store.delete(ZakDatabase.VIRTUAL_MEMORIES, memoryId)
-        _memories.value = _memories.value.filterNot { it.id == memoryId }
-        appendLogLocked(memory.virtualId, VirtualLogKind.Memory, "删除记忆：${memory.content.take(48)}")
+    override suspend fun clearLogs(virtualId: String) {
+        locked {
+            val ids = _logs.value.filter { it.virtualId == virtualId }.map { it.id }
+            ids.forEach { store.delete(ZakDatabase.VIRTUAL_LOGS, it) }
+            _logs.value = _logs.value.filterNot { it.virtualId == virtualId }
+            store.kvPut("vc_logs_cleared_$virtualId", now().toString())
+        }
     }
 
-    override suspend fun appendLog(virtualId: String, kind: VirtualLogKind, message: String) = locked {
-        appendLogLocked(virtualId, kind, message)
+    override suspend fun fetchRuns(virtualId: String): Result<List<VcRun>> = runCatching { api.fetchRuns(virtualId) }
+
+    override suspend fun fetchRunEvents(virtualId: String, runId: String): Result<List<VcRunEvent>> =
+        runCatching { api.fetchRunEvents(virtualId, runId) }
+
+    private fun clearedAt(virtualId: String): Long =
+        store.kvGet("vc_logs_cleared_$virtualId")?.toLongOrNull() ?: 0L
+
+    private fun runStatusText(status: String): String = when (status) {
+        "pending" -> "排队中"
+        "running" -> "运行中"
+        "succeeded" -> "已完成"
+        "failed" -> "失败"
+        "cancelled" -> "已取消"
+        else -> status
     }
 
-    override suspend fun clearLogs(virtualId: String) = locked {
-        val ids = _logs.value.filter { it.virtualId == virtualId }.map { it.id }
-        ids.forEach { store.delete(ZakDatabase.VIRTUAL_LOGS, it) }
-        _logs.value = _logs.value.filterNot { it.virtualId == virtualId }
+    private fun eventToLog(event: VcRunEvent): Pair<VirtualLogKind, String> {
+        val payload = runCatching { JSONObject(event.payloadJson) }.getOrDefault(JSONObject())
+        return when (event.kind) {
+            "thought" -> VirtualLogKind.Info to "思考：${payload.optString("text").take(160)}"
+            "llm_request" -> VirtualLogKind.Info to "模型请求：model=${payload.optString("model")} messages=${payload.optInt("message_count")} tools=${payload.optJSONArray("tools")?.length() ?: 0}"
+            "llm_response" -> VirtualLogKind.Info to "模型响应：finish=${payload.optString("finish_reason")} tokens=${payload.optJSONObject("usage")?.let { "${it.optInt("prompt_tokens")}+${it.optInt("completion_tokens")}" }.orEmpty()}"
+            "tool_call" -> VirtualLogKind.Sandbox to "工具调用：${payload.optString("tool")} ${payload.optString("args").take(80)}"
+            "tool_result" -> VirtualLogKind.Sandbox to "工具结果：${payload.optString("tool")} ok=${payload.optBoolean("ok")} ${payload.optString("output").take(120)}"
+            "error" -> VirtualLogKind.Error to "错误：${payload.optString("code")} ${payload.optString("message").take(120)}"
+            "final" -> VirtualLogKind.AutoReply to "最终回复：${payload.optString("text").take(200)}"
+            "status" -> VirtualLogKind.Info to "状态：${payload.optString("status")}"
+            else -> VirtualLogKind.Info to "${event.kind}: ${payload.toString().take(120)}"
+        }
     }
+
+    override suspend fun refreshLogs(virtualId: String): Result<Unit> = runCatching {
+        val runs = api.fetchRuns(virtualId)
+        val clearedAt = clearedAt(virtualId)
+        val derived = ArrayList<VirtualLogEntry>()
+        runs.forEach { run ->
+            val statusText = runStatusText(run.status)
+            val kind = when (run.status) {
+                "succeeded" -> VirtualLogKind.AutoReply
+                "failed" -> VirtualLogKind.Error
+                else -> VirtualLogKind.Info
+            }
+            val message = buildString {
+                append("AI 运行 $statusText")
+                if (!run.errorCode.isNullOrBlank()) append(" · ${run.errorCode}")
+                if (!run.errorMessage.isNullOrBlank()) append(" · ${run.errorMessage.take(80)}")
+            }
+            derived += VirtualLogEntry("run:${run.id}", virtualId, kind, message, run.createdAt)
+            if (run.status == "succeeded" || run.status == "failed" || run.status == "cancelled" || run.status == "running") {
+                runCatching { api.fetchRunEvents(virtualId, run.id) }.getOrDefault(emptyList()).forEach { ev ->
+                    val (evKind, evMsg) = eventToLog(ev)
+                    derived += VirtualLogEntry("evt:${run.id}:${ev.seq}", virtualId, evKind, evMsg, ev.createdAt.takeIf { it > 0 } ?: run.createdAt)
+                }
+            }
+        }
+        runCatching { api.fetchSandboxLogs(virtualId) }.getOrDefault(emptyList()).forEach { log ->
+            val kind = when (log.stream) {
+                "stderr" -> VirtualLogKind.Error
+                "pi" -> VirtualLogKind.AutoReply
+                else -> VirtualLogKind.Sandbox
+            }
+            val exit = log.exitCode?.let { " (exit=$it)" }.orEmpty()
+            derived += VirtualLogEntry(
+                "sbx:${log.id}",
+                virtualId,
+                kind,
+                "[${log.stream}] ${log.content.replace('\n', ' ').take(220)}$exit",
+                log.createdAt,
+            )
+        }
+        val filtered = derived.filter { it.createdAt > clearedAt }.sortedBy { it.createdAt }
+        locked {
+            val oldDerived = _logs.value.filter {
+                it.virtualId == virtualId && (it.id.startsWith("run:") || it.id.startsWith("evt:") || it.id.startsWith("sbx:"))
+            }
+            oldDerived.forEach { store.delete(ZakDatabase.VIRTUAL_LOGS, it.id) }
+            filtered.forEach { store.put(ZakDatabase.VIRTUAL_LOGS, it.id, it.toJson().toString()) }
+            val localOnly = _logs.value.filterNot { entry ->
+                entry.virtualId == virtualId && (entry.id.startsWith("run:") || entry.id.startsWith("evt:") || entry.id.startsWith("sbx:"))
+            }
+            _logs.value = (localOnly + filtered).sortedBy { it.createdAt }
+        }
+    }
+
+    // ---------------------------------------------------------------- sandbox
+
+    override suspend fun fetchSandbox(virtualId: String): Result<SandboxStatus> = runCatching { api.fetchSandbox(virtualId) }
+    override suspend fun startSandbox(virtualId: String): Result<SandboxStatus> = runCatching { api.startSandbox(virtualId) }
+    override suspend fun stopSandbox(virtualId: String): Result<SandboxStatus> = runCatching { api.stopSandbox(virtualId) }
+    override suspend fun restartSandbox(virtualId: String): Result<SandboxStatus> = runCatching { api.restartSandbox(virtualId) }
+    override suspend fun fetchSandboxLogs(virtualId: String): Result<List<SandboxLog>> = runCatching { api.fetchSandboxLogs(virtualId) }
+    override suspend fun execSandbox(virtualId: String, command: String): Result<SandboxExecResult> =
+        runCatching { api.execSandbox(virtualId, command.trim()) }
+
+    // ---------------------------------------------------------------- misc
 
     override fun memoriesFor(virtualId: String, source: MemorySource?): List<VirtualMemory> =
         _memories.value.filter { it.virtualId == virtualId && (source == null || it.source == source) }.sortedByDescending { it.createdAt }
@@ -724,17 +1759,12 @@ class LocalVirtualContactRepository(private val store: LocalStore, private val a
     override fun logsFor(virtualId: String): List<VirtualLogEntry> =
         _logs.value.filter { it.virtualId == virtualId }.sortedBy { it.createdAt }
 
-    override suspend fun refresh(): Result<Unit> {
-        val result = api.fetchVirtualContacts()
-        return result.mapCatching { remote ->
-            if (remote.isNotEmpty()) {
-                locked {
-                    remote.forEach { store.put(ZakDatabase.VIRTUAL_CONTACTS, it.id, it.toJson().toString()) }
-                    val ids = remote.map { it.id }.toSet()
-                    _virtualContacts.value = (_virtualContacts.value.filterNot { it.id in ids } + remote).sortedByDescending { it.updatedAt }
-                }
-            }
-        }
+    override fun reload() {
+        _virtualContacts.value = loadContacts()
+        _memories.value = loadMemories()
+        _logs.value = loadLogs()
+        _policies.value = emptyMap()
+        _distillations.value = emptyMap()
     }
 }
 

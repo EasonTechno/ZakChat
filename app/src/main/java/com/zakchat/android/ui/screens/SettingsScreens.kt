@@ -27,6 +27,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.data.model.Appearance
+import com.zakchat.android.data.remote.ApiException
+import com.zakchat.android.data.repository.SyncStatus
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
 import com.zakchat.android.ui.glue.LocalToast
@@ -357,18 +359,20 @@ private const val ABOUT_MARKDOWN = """## ZakChat
 ### 设计原则
 
 - UI 组件 100% 来自 mochi-compose 及同项目模块
-- 云端数据同步与本地 SQLite 缓存分层，断网可离线使用
+- 云端（Rust + PostgreSQL）为真相源 + 本地 SQLite 缓存分层，断网可离线使用
 - 本地优先，所有联系人统一展示与交互
 
-### 本地优先
+### 真实服务端联调（P3）
 
-未连接服务端时所有数据只保存在本机；在「服务端」页面配置未来 Rust 服务的地址后即可同步。
+邮箱注册/登录（`/api/v1/auth/register|login`，主流邮箱域名白名单）、refresh 轮换、`/sync/bootstrap` 与 `sync_events` 增量游标、
+WebSocket 开发通道 `/api/v1/realtime/ws`（保留 MobileIMSDK sidecar 适配接口）、媒体预签名直传 MinIO/S3（图片先压缩）、
+虚拟联系人策略 / 记忆 / 代发 / 人格蒸馏 / 运行日志 / 沙箱控制面。
 
 | 模块 | 说明 |
 | --- | --- |
-| 聊天 | 单聊、群聊、多图、文件、撤回、转发 |
-| 联系人 | 好友、自动通过申请、群聊 |
-| 朋友圈 | 文字、最多 9 图、点赞与评论 |
+| 聊天 | 单聊、群聊、多图、文件、撤回、转发、离线待发队列与失败重试 |
+| 联系人 | 真实好友申请、接受/拒绝、虚拟联系人自动通过 |
+| 朋友圈 | 文字、最多 9 图、点赞与评论、图片预签名上传 |
 """
 
 @Composable
@@ -394,7 +398,7 @@ fun AboutScreen() {
                     color = MochiTheme.colorScheme.onSurface,
                 )
                 Text(
-                    text = "版本 0.1.0 (1) / Android",
+                    text = "版本 0.2.0 (P3) / Android",
                     style = MochiTheme.textStyles.footnote,
                     color = MochiTheme.colorScheme.onSurfaceVariant,
                 )
@@ -405,7 +409,7 @@ fun AboutScreen() {
                         contentColor = MochiTheme.colorScheme.onPrimaryContainer,
                     )
                     MochiListStatusChip(
-                        text = "P1",
+                        text = "P3",
                         containerColor = MochiTheme.colorScheme.secondaryContainer,
                         contentColor = MochiTheme.colorScheme.onSecondaryContainer,
                     )
@@ -414,7 +418,7 @@ fun AboutScreen() {
         }
         item(key = "about-rows") {
             MochiListSection(header = "应用") {
-                MochiListRow(title = "版本", value = "0.1.0 (1)", leading = { MochiLucideIcon("info") })
+                MochiListRow(title = "版本", value = "0.2.0 (P3)", leading = { MochiLucideIcon("info") })
                 MochiListRow(title = "UI 组件库", value = "mochi-compose 0.7.1", leading = { MochiLucideIcon("palette") })
                 MochiListRow(title = "图标", value = "mochi-icons / Lucide", leading = { MochiLucideIcon("sparkles") })
                 MochiListRow(title = "本地缓存", value = "SQLite + 媒体目录", leading = { MochiLucideIcon("database") })
@@ -452,6 +456,9 @@ fun ServerConfigScreen() {
     val toast = LocalToast.current
     val scope = rememberCoroutineScope()
     val settings by graph.settings.settings.collectAsState()
+    val profile by graph.auth.profile.collectAsState()
+    val syncStatus by graph.sync.status.collectAsState()
+    val realtimeState by graph.sync.realtimeState.collectAsState()
     var url by rememberSaveable(settings.apiBaseUrl) { mutableStateOf(settings.apiBaseUrl) }
     var status by remember { mutableStateOf<String?>(null) }
     var testing by remember { mutableStateOf(false) }
@@ -476,7 +483,7 @@ fun ServerConfigScreen() {
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Text(
-                    text = "默认指向模拟器宿主机（10.0.2.2:8080）；接口契约路径前缀 /api/v1，字段为 camelCase JSON。",
+                    text = "默认指向模拟器宿主机（http://10.0.2.2:8080）；真实 Rust 服务端接口前缀 /api/v1（snake_case JSON，见 docs/openapi.yaml）。",
                     style = MochiTheme.textStyles.footnote,
                     color = MochiTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 4.dp),
@@ -513,7 +520,8 @@ fun ServerConfigScreen() {
                                 status = "连接成功"
                                 toast.show("连接成功")
                             } else {
-                                val message = result.exceptionOrNull()?.message ?: "未知错误"
+                                val err = result.exceptionOrNull()
+                                val message = (err as? ApiException)?.userMessage() ?: err?.message ?: "未知错误"
                                 status = "连接失败：$message"
                                 toast.show("连接失败：$message")
                             }
@@ -526,7 +534,7 @@ fun ServerConfigScreen() {
             }
         }
         item(key = "server-status") {
-            MochiListSection(header = "连接状态", footer = "服务端未启动时仅返回失败提示，本地缓存不受影响。") {
+            MochiListSection(header = "连接状态", footer = "断网时本地缓存仍可用；恢复网络后每 6 秒自动重试同步并投递离线待发消息。") {
                 MochiListRow(
                     title = "当前状态",
                     value = status ?: "未测试",
@@ -537,14 +545,60 @@ fun ServerConfigScreen() {
                     value = hostOf(settings.apiBaseUrl).ifBlank { "未配置" },
                     leading = { MochiLucideIcon("link") },
                 )
+                MochiListRow(
+                    title = "同步状态",
+                    value = when (val st = syncStatus) {
+                        is SyncStatus.Online -> "在线 · 已同步"
+                        is SyncStatus.Offline -> "离线：${st.message.take(32)}"
+                        is SyncStatus.Syncing -> "同步中…"
+                        SyncStatus.Idle -> "未启动"
+                    },
+                    leading = { MochiLucideIcon("refresh-cw") },
+                )
+                MochiListRow(
+                    title = "实时通道",
+                    value = when (realtimeState) {
+                        "ws-connected" -> "WS 开发通道已连接"
+                        "ws-connecting" -> "WS 连接中…"
+                        "im-sidecar-unavailable" -> "MobileIMSDK sidecar 未启动（WS 通道工作）"
+                        "im-credentials-failed" -> "IM 凭证获取失败"
+                        else -> realtimeState
+                    },
+                    leading = { MochiLucideIcon("radio") },
+                )
+                MochiListRow(
+                    title = "当前账号",
+                    value = profile.email.ifBlank { profile.rainId.ifBlank { profile.id.take(8) } },
+                    leading = { MochiLucideIcon("circle-user-round") },
+                )
+                MochiListRow(
+                    title = "设备 ID",
+                    value = graph.session.deviceId.take(8) + "…",
+                    leading = { MochiLucideIcon("smartphone") },
+                )
+            }
+        }
+        item(key = "server-sync") {
+            Box(Modifier.fillMaxWidth().padding(top = 4.dp), contentAlignment = Alignment.Center) {
+                MochiButton(
+                    onClick = {
+                        graph.requestSync()
+                        toast.show("已触发同步")
+                    },
+                    style = MochiButtonStyle.Tonal,
+                ) {
+                    Text("立即同步")
+                }
             }
         }
         item(key = "server-contract") {
-            MochiListSection(header = "接口占位") {
-                MochiListRow(title = "健康检查", value = "GET /api/v1/health", leading = { MochiLucideIcon("circle-check") })
-                MochiListRow(title = "会话", value = "GET /api/v1/conversations", leading = { MochiLucideIcon("message-circle") })
-                MochiListRow(title = "联系人", value = "GET /api/v1/contacts", leading = { MochiLucideIcon("users-round") })
-                MochiListRow(title = "朋友圈", value = "GET /api/v1/moments", leading = { MochiLucideIcon("images") })
+            MochiListSection(header = "接口契约（真实服务端）") {
+                MochiListRow(title = "健康检查", value = "GET /healthz · /readyz", leading = { MochiLucideIcon("circle-check") })
+                MochiListRow(title = "认证", value = "POST /api/v1/auth/register · login · refresh", leading = { MochiLucideIcon("key-round") })
+                MochiListRow(title = "同步", value = "GET /api/v1/sync/bootstrap · events?cursor=", leading = { MochiLucideIcon("refresh-cw") })
+                MochiListRow(title = "会话与消息", value = "/api/v1/conversations · messages", leading = { MochiLucideIcon("message-circle") })
+                MochiListRow(title = "实时", value = "WS /api/v1/realtime/ws（+ IM sidecar 适配接口）", leading = { MochiLucideIcon("radio") })
+                MochiListRow(title = "虚拟联系人", value = "/api/v1/virtual-contacts/…（策略/记忆/蒸馏/沙箱）", leading = { MochiLucideIcon("sparkles") })
             }
         }
         item(key = "server-space") {

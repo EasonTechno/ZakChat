@@ -118,6 +118,7 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
                 )
             },
             onRefresh = {
+                graph.requestSync()
                 val r1 = graph.chat.refresh()
                 val r2 = graph.contacts.refresh()
                 val r3 = graph.groups.refresh()

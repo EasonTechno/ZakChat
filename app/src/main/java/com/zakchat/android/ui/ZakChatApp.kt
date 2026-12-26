@@ -9,6 +9,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -18,6 +19,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.AppGraph
 import com.zakchat.android.data.model.Appearance
+import com.zakchat.android.data.repository.AuthState
 import com.zakchat.android.ui.glue.LocalBrowser
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
@@ -25,6 +27,7 @@ import com.zakchat.android.ui.glue.LocalToast
 import com.zakchat.android.ui.glue.Routes
 import com.zakchat.android.ui.screens.AboutScreen
 import com.zakchat.android.ui.screens.AppearanceScreen
+import com.zakchat.android.ui.screens.AuthScreen
 import com.zakchat.android.ui.screens.ChatScreen
 import com.zakchat.android.ui.screens.ContactProfileScreen
 import com.zakchat.android.ui.screens.FriendRequestsScreen
@@ -37,6 +40,7 @@ import com.zakchat.android.ui.screens.MomentComposeScreen
 import com.zakchat.android.ui.screens.MomentsTab
 import com.zakchat.android.ui.screens.NotificationsScreen
 import com.zakchat.android.ui.screens.ProfileEditScreen
+import com.zakchat.android.ui.screens.RestoringSessionScreen
 import com.zakchat.android.ui.screens.ServerConfigScreen
 import com.zakchat.android.ui.screens.ShowcaseScreen
 import com.zakchat.android.ui.screens.StorageScreen
@@ -74,12 +78,14 @@ import ui.feice.mochi.theme.ThemeController
 import ui.feice.mochi.theme.mochiGlassMaterials
 
 /**
- * ZakChat 应用根：MochiTheme（含 AGSL 液态玻璃材质）、越界回弹、Mochi 文本选择工具栏、
+ * ZakChat 应用根：按登录状态门控（恢复会话 / 登录注册 / 主界面），
+ * 主界面内使用 MochiTheme（AGSL 液态玻璃材质）、越界回弹、Mochi 文本选择工具栏、
  * 字符串路由导航栈与全局 Toast。所有页面与浮层都来自 mochi-compose。
  */
 @Composable
 fun ZakChatApp(graph: AppGraph) {
     val settings by graph.settings.settings.collectAsState()
+    val authState by graph.auth.state.collectAsState()
     val controller = remember { ThemeController(colorSchemeMode = ColorSchemeMode.MonetSystem) }
     LaunchedEffect(settings.appearance) {
         controller.colorSchemeMode = when (settings.appearance) {
@@ -91,11 +97,12 @@ fun ZakChatApp(graph: AppGraph) {
     LaunchedEffect(settings.seedColorArgb) {
         controller.keyColor = Color(settings.seedColorArgb)
     }
+    LaunchedEffect(Unit) {
+        graph.boot()
+    }
     // 液态玻璃材质：按官方 demo 用法默认启用 mochiGlassMaterials()（MochiGlassDefaults.Regular + MochiScrollEdge.Default）。
     // 仅当运行在模拟器 / 软件 GPU（SwiftShader 下 AGSL 会在 HWUI RenderThread 触发 SIGSEGV）时运行时自动回退为实色材质；
     // 真机硬件 GPU 始终按用户设置（默认开启）使用液态玻璃。
-    // 软件 GPU / 模拟器（SwiftShader）上同步关闭着色器与模糊，避免 AGSL 在 HWUI RenderThread 触发 SIGSEGV；
-    // 必须在首次组合前生效（不能等 LaunchedEffect），否则聊天页等首帧仍可能触发 AGSL 崩溃。
     val softwareGpu = remember {
         isSoftwareGpu().also { software ->
             if (software) {
@@ -110,30 +117,40 @@ fun ZakChatApp(graph: AppGraph) {
     }
 
     MochiTheme(controller = controller, materials = materials) {
-        val nav = rememberMochiNavigator(Routes.MAIN)
-        val toast = rememberMochiToastState()
-        val browser = rememberMochiBrowserState()
-        CompositionLocalProvider(
-            LocalGraph provides graph,
-            LocalNav provides nav,
-            LocalToast provides toast,
-            LocalBrowser provides browser,
-        ) {
-            ProvideMochiBrowserUriHandler(browser) {
-                ProvideMochiOverscroll {
-                    ProvideMochiTextToolbar {
-                        MochiPrivacyScreen(enabled = true) {
-                            Box(Modifier.fillMaxSize().background(MochiDefaults.groupedBackground())) {
-                                Box(Modifier.fillMaxSize().mochiSheetBackdrop(browser.sheetState)) {
-                                    MochiNavHost(navigator = nav, modifier = Modifier.fillMaxSize()) { route ->
-                                        ZakChatRoute(route)
-                                    }
-                                    MochiToastHost(toast)
-                                }
-                                MochiBrowserSheet(state = browser)
-                            }
-                        }
+        CompositionLocalProvider(LocalGraph provides graph) {
+            MochiPrivacyScreen(enabled = true) {
+                Box(Modifier.fillMaxSize().background(MochiDefaults.groupedBackground())) {
+                    when (val state = authState) {
+                        AuthState.Restoring -> RestoringSessionScreen()
+                        AuthState.LoggedOut -> AuthScreen()
+                        is AuthState.LoggedIn -> key(state.userId) { LoggedInApp(graph) }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LoggedInApp(graph: AppGraph) {
+    val nav = rememberMochiNavigator(Routes.MAIN)
+    val toast = rememberMochiToastState()
+    val browser = rememberMochiBrowserState()
+    CompositionLocalProvider(
+        LocalNav provides nav,
+        LocalToast provides toast,
+        LocalBrowser provides browser,
+    ) {
+        ProvideMochiBrowserUriHandler(browser) {
+            ProvideMochiOverscroll {
+                ProvideMochiTextToolbar {
+                    Box(Modifier.fillMaxSize().mochiSheetBackdrop(browser.sheetState)) {
+                        MochiNavHost(navigator = nav, modifier = Modifier.fillMaxSize()) { route ->
+                            ZakChatRoute(route)
+                        }
+                        MochiToastHost(toast)
+                    }
+                    MochiBrowserSheet(state = browser)
                 }
             }
         }
@@ -157,7 +174,6 @@ private fun isSoftwareGpu(): Boolean {
 
 @Composable
 private fun ZakChatRoute(route: String) {
-    val graph = LocalGraph.current
     when {
         route == Routes.MAIN -> MainTabsScreen()
         route.startsWith("chat/") -> ChatScreen(conversationId = route.removePrefix("chat/"))

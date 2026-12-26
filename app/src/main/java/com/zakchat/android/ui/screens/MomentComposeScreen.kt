@@ -46,6 +46,7 @@ import ui.feice.mochi.basic.Text
 import ui.feice.mochi.icons.MochiLucideIcon
 import ui.feice.mochi.list.MochiEditableGrid
 import ui.feice.mochi.list.MochiListCard
+import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.navigation.MochiBackButton
 import ui.feice.mochi.navigation.MochiLazyCompactTitleScaffold
@@ -64,7 +65,6 @@ fun MomentComposeScreen() {
     val images by graph.momentDrafts.images.collectAsState()
 
     var text by rememberSaveable { mutableStateOf("") }
-    var location by rememberSaveable { mutableStateOf("") }
     var visibility by rememberSaveable { mutableStateOf(0) }
     var publishing by remember { mutableStateOf(false) }
 
@@ -102,7 +102,13 @@ fun MomentComposeScreen() {
         if (!canPublish) return
         publishing = true
         scope.launch {
-            runCatching { graph.moments.publish(text = text, images = images, location = location) }
+            runCatching {
+                graph.moments.publish(
+                    text = text,
+                    images = images,
+                    visibility = if (visibility == 0) "friends" else "public",
+                )
+            }
                 .onSuccess {
                     graph.momentDrafts.clear()
                     publishing = false
@@ -212,13 +218,13 @@ fun MomentComposeScreen() {
             }
         }
         item(key = "compose-location") {
-            MochiTextField(
-                value = location,
-                onValueChange = { location = it.take(60) },
-                placeholder = "所在位置（可选）",
-                leading = { MochiLucideIcon("map-pin", size = 20.dp) },
-                modifier = Modifier.fillMaxWidth(),
-            )
+            MochiListSection(footer = "图片会先在本地压缩（最长边 1600px / JPEG 质量 85），再通过预签名 URL 直传对象存储。") {
+                MochiListRow(
+                    title = "图片上传",
+                    subtitle = "压缩后直传 MinIO / S3",
+                    leading = { MochiLucideIcon("cloud-upload") },
+                )
+            }
         }
         item(key = "compose-visibility") {
             MochiListSection(header = "可见范围", footer = "选择谁可以看到这条动态。") {

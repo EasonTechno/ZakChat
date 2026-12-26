@@ -19,14 +19,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.zakchat.android.data.remote.ApiException
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
 import com.zakchat.android.ui.glue.LocalToast
 import com.zakchat.android.ui.glue.MochiAvatarFor
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.launch
 import ui.feice.mochi.basic.MochiBarButton
+import ui.feice.mochi.basic.MochiDialog
+import ui.feice.mochi.basic.MochiDialogAction
+import ui.feice.mochi.basic.MochiDialogActionRole
 import ui.feice.mochi.basic.MochiListTextFieldRow
 import ui.feice.mochi.basic.Text
+import ui.feice.mochi.icons.MochiLucideIcon
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.navigation.MochiBackButton
@@ -45,6 +51,7 @@ fun ProfileEditScreen() {
     var bio by rememberSaveable(profile.id) { mutableStateOf(profile.bio) }
     var avatarPath by rememberSaveable(profile.id) { mutableStateOf(profile.avatarPath) }
     var saving by remember { mutableStateOf(false) }
+    var errorDialog by remember { mutableStateOf<String?>(null) }
 
     val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
         if (uri != null) {
@@ -64,16 +71,22 @@ fun ProfileEditScreen() {
         if (saving) return
         saving = true
         scope.launch {
-            graph.auth.updateProfile { current ->
-                current.copy(
-                    nickname = nickname.trim(),
-                    bio = bio.trim(),
-                    avatarPath = avatarPath,
-                )
+            runCatching {
+                graph.auth.updateProfile { current ->
+                    current.copy(
+                        nickname = nickname.trim(),
+                        bio = bio.trim(),
+                        avatarPath = avatarPath,
+                    )
+                }
+            }.onSuccess {
+                saving = false
+                toast.show("资料已保存")
+                nav.pop()
+            }.onFailure { error ->
+                saving = false
+                errorDialog = (error as? ApiException)?.userMessage() ?: error.message ?: "保存失败"
             }
-            saving = false
-            toast.show("资料已保存")
-            nav.pop()
         }
     }
 
@@ -99,10 +112,10 @@ fun ProfileEditScreen() {
             }
         }
         item(key = "profile-fields") {
-            MochiListSection(header = "个人资料", footer = "昵称与签名会显示在朋友圈与评论中，仅保存在本机。") {
+            MochiListSection(header = "个人资料", footer = "保存后通过 PATCH /api/v1/me 同步到服务端；昵称非空且已设置头像后资料完成（profile_completed=true）。") {
                 MochiListRow(
                     title = "头像",
-                    subtitle = "从系统相册选择",
+                    subtitle = "从系统相册选择（压缩后上传为 avatar 附件）",
                     leading = { MochiAvatarFor(nickname.ifBlank { "我" }, avatarPath, 40.dp) },
                     value = if (avatarPath != null) "已设置" else "未设置",
                     chevron = true,
@@ -122,7 +135,22 @@ fun ProfileEditScreen() {
                     singleLine = false,
                     maxLines = 3,
                 )
+                MochiListRow(
+                    title = "资料完成度",
+                    value = if (profile.profileCompleted) "已完成" else if (nickname.isBlank() || avatarPath == null) "待完善（昵称 + 头像）" else "保存后生效",
+                    leading = { MochiLucideIcon("circle-check") },
+                )
             }
         }
     }
+
+    MochiDialog(
+        visible = errorDialog != null,
+        onDismissRequest = { errorDialog = null },
+        title = "保存失败",
+        message = errorDialog.orEmpty(),
+        actions = persistentListOf(
+            MochiDialogAction("知道了", MochiDialogActionRole.Cancel) { errorDialog = null },
+        ),
+    )
 }

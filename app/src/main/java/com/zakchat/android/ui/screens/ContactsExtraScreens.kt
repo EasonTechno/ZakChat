@@ -25,6 +25,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.data.model.ConversationKind
+import com.zakchat.android.data.model.FriendRequestStatus
+import com.zakchat.android.data.remote.ApiException
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
 import com.zakchat.android.ui.glue.LocalToast
@@ -71,6 +73,7 @@ fun FriendRequestsScreen() {
     var name by rememberSaveable { mutableStateOf("") }
     var note by rememberSaveable { mutableStateOf("") }
     var submitting by remember { mutableStateOf(false) }
+    var errorDialog by remember { mutableStateOf<String?>(null) }
 
     MochiLazyCompactTitleScaffold(
         title = "新的朋友",
@@ -83,7 +86,7 @@ fun FriendRequestsScreen() {
             item(key = "requests-empty") {
                 MochiEmptyState(
                     title = "暂无好友申请",
-                    message = "输入好友 ID 即可添加好友，本地策略会自动通过申请。",
+                    message = "输入好友的 Rain ID 或用户名发送申请；对方为虚拟联系人时自动通过。",
                     icon = { MochiLucideIcon("user-round-plus", size = 48.dp) },
                     action = {
                         MochiButton(onClick = { sheet.show() }) {
@@ -93,20 +96,58 @@ fun FriendRequestsScreen() {
                 )
             }
         } else {
-            mochiListSection(key = "requests", header = "好友申请", footer = "本地策略：申请提交后自动通过。") {
+            mochiListSection(key = "requests", header = "好友申请", footer = "好友申请需对方通过；虚拟联系人自动通过。") {
                 rows(requests, key = { it.id }) { request ->
-                    MochiListRow(
-                        title = request.name,
-                        subtitle = request.note.ifBlank { "申请自动通过" },
-                        leading = { MochiAvatarFor(request.name, null, 36.dp) },
-                        status = {
-                            MochiListStatusChip(
-                                text = if (request.autoApproved) "自动通过" else request.status.label,
-                                containerColor = MochiTheme.colorScheme.secondaryContainer,
-                                contentColor = MochiTheme.colorScheme.onSecondaryContainer,
-                            )
-                        },
-                    )
+                    Column(Modifier.fillMaxWidth()) {
+                        MochiListRow(
+                            title = request.name,
+                            subtitle = request.note.ifBlank {
+                                when {
+                                    request.autoApproved -> "申请自动通过"
+                                    request.outgoing -> "等待对方通过"
+                                    else -> "请求添加你为好友"
+                                }
+                            },
+                            leading = { MochiAvatarFor(request.name, null, 36.dp) },
+                            status = {
+                                MochiListStatusChip(
+                                    text = when {
+                                        request.autoApproved -> "自动通过"
+                                        request.outgoing && request.status == FriendRequestStatus.Pending -> "已发送"
+                                        else -> request.status.label
+                                    },
+                                    containerColor = MochiTheme.colorScheme.secondaryContainer,
+                                    contentColor = MochiTheme.colorScheme.onSecondaryContainer,
+                                )
+                            },
+                        )
+                        if (request.status == FriendRequestStatus.Pending && !request.outgoing) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(start = 58.dp, end = 14.dp, bottom = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                MochiButton(onClick = {
+                                    scope.launch {
+                                        runCatching { graph.contacts.acceptRequest(request.id) }
+                                            .onFailure { e -> errorDialog = (e as? ApiException)?.userMessage() ?: e.message ?: "操作失败" }
+                                    }
+                                }) {
+                                    Text("接受")
+                                }
+                                MochiButton(
+                                    onClick = {
+                                        scope.launch {
+                                            runCatching { graph.contacts.rejectRequest(request.id) }
+                                                .onFailure { e -> errorDialog = (e as? ApiException)?.userMessage() ?: e.message ?: "操作失败" }
+                                        }
+                                    },
+                                    style = MochiButtonStyle.Tonal,
+                                ) {
+                                    Text("拒绝")
+                                }
+                            }
+                        }
+                    }
                 }
                 row(key = "requests-add") {
                     MochiListButton(text = "添加好友", onClick = { sheet.show() })
@@ -125,12 +166,12 @@ fun FriendRequestsScreen() {
             },
         )
         MochiSheetContent {
-            MochiListSection(footer = "本地自动通过策略生效后，对方会直接出现在联系人列表。") {
+            MochiListSection(footer = "输入好友的 Rain ID / 用户名或用户 ID；对方为虚拟联系人时自动通过。") {
                 MochiListTextFieldRow(
                     value = name,
-                    onValueChange = { name = it.take(32) },
+                    onValueChange = { name = it.take(64) },
                     label = "好友 ID",
-                    placeholder = "输入好友 ID",
+                    placeholder = "Rain ID / 用户名 / 用户 ID",
                 )
                 MochiListTextFieldRow(
                     value = note,
@@ -153,12 +194,24 @@ fun FriendRequestsScreen() {
                         }
                         submitting = true
                         scope.launch {
-                            val (_, newContact) = graph.contacts.sendFriendRequest(input, note)
-                            submitting = false
-                            name = ""
-                            note = ""
-                            sheet.hide()
-                            toast.show(if (newContact != null) "好友申请已自动通过" else "对方已在好友列表中")
+                            runCatching { graph.contacts.sendFriendRequest(input, note) }
+                                .onSuccess { (request, newContact) ->
+                                    submitting = false
+                                    name = ""
+                                    note = ""
+                                    sheet.hide()
+                                    toast.show(
+                                        when {
+                                            newContact != null -> "好友申请已自动通过"
+                                            request.status == FriendRequestStatus.Pending -> "好友申请已发送，等待对方通过"
+                                            else -> "对方已在好友列表中"
+                                        },
+                                    )
+                                }
+                                .onFailure { error ->
+                                    submitting = false
+                                    errorDialog = (error as? ApiException)?.userMessage() ?: error.message ?: "发送失败"
+                                }
                         }
                     },
                     text = "发送申请",
@@ -168,6 +221,16 @@ fun FriendRequestsScreen() {
             }
         }
     }
+
+    MochiDialog(
+        visible = errorDialog != null,
+        onDismissRequest = { errorDialog = null },
+        title = "操作失败",
+        message = errorDialog.orEmpty(),
+        actions = persistentListOf(
+            MochiDialogAction("知道了", MochiDialogActionRole.Cancel) { errorDialog = null },
+        ),
+    )
 }
 
 @Composable
@@ -239,13 +302,18 @@ fun ContactProfileScreen(contactId: String) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     MochiButton(onClick = {
                         scope.launch {
-                            val conversation = graph.chat.ensureConversation(
-                                kind = ConversationKind.Direct,
-                                peerId = contact.id,
-                                title = contact.name,
-                                avatarPath = contact.avatarPath,
-                            )
-                            nav.push(Routes.chat(conversation.id))
+                            runCatching {
+                                graph.chat.ensureConversation(
+                                    kind = ConversationKind.Direct,
+                                    peerId = contact.id,
+                                    title = contact.name,
+                                    avatarPath = contact.avatarPath,
+                                )
+                            }.onSuccess { conversation ->
+                                nav.push(Routes.chat(conversation.id))
+                            }.onFailure { error ->
+                                toast.show("无法发起会话：${(error as? ApiException)?.userMessage() ?: error.message ?: "未知错误"}")
+                            }
                         }
                     }) {
                         Text("发消息")
@@ -320,9 +388,14 @@ fun ContactProfileScreen(contactId: String) {
             MochiDialogAction("取消", MochiDialogActionRole.Cancel),
             MochiDialogAction("删除", MochiDialogActionRole.Destructive) {
                 scope.launch {
-                    graph.contacts.removeContact(contact.id)
-                    toast.show("已删除好友")
-                    nav.pop()
+                    runCatching { graph.contacts.removeContact(contact.id) }
+                        .onSuccess {
+                            toast.show("已删除好友")
+                            nav.pop()
+                        }
+                        .onFailure { error ->
+                            toast.show("删除失败：${(error as? ApiException)?.userMessage() ?: error.message ?: "未知错误"}")
+                        }
                 }
             },
         ),
@@ -361,16 +434,21 @@ fun GroupCreateScreen() {
         if (!canCreate) return
         creating = true
         scope.launch {
-            val group = graph.groups.createGroup(name.trim(), "", selected.toList())
-            val conversation = graph.chat.ensureConversation(
-                kind = ConversationKind.Group,
-                groupId = group.id,
-                title = group.name,
-            )
-            graph.chat.appendSystemMessage(conversation.id, "群聊「${group.name}」已创建，成员 ${selected.size + 1} 人")
-            creating = false
-            nav.pop()
-            nav.push(Routes.chat(conversation.id))
+            runCatching {
+                val group = graph.groups.createGroup(name.trim(), "", selected.toList())
+                graph.chat.ensureConversation(
+                    kind = ConversationKind.Group,
+                    groupId = group.id,
+                    title = group.name,
+                )
+            }.onSuccess { conversation ->
+                creating = false
+                nav.pop()
+                nav.push(Routes.chat(conversation.id))
+            }.onFailure { error ->
+                creating = false
+                toast.show("创建失败：${(error as? ApiException)?.userMessage() ?: error.message ?: "未知错误"}")
+            }
         }
     }
 

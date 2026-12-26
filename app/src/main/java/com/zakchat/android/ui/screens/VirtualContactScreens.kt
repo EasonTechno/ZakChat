@@ -37,12 +37,18 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.data.model.ConversationKind
+import com.zakchat.android.data.model.Distillation
+import com.zakchat.android.data.model.DistillationStatus
 import com.zakchat.android.data.model.ME_ID
 import com.zakchat.android.data.model.MemorySource
 import com.zakchat.android.data.model.Message
 import com.zakchat.android.data.model.ReplyStyle
+import com.zakchat.android.data.model.SandboxExecResult
+import com.zakchat.android.data.model.SandboxLog
+import com.zakchat.android.data.model.SandboxStatus
 import com.zakchat.android.data.model.VirtualContact
 import com.zakchat.android.data.model.VirtualLogKind
+import com.zakchat.android.data.remote.ApiException
 import com.zakchat.android.domain.Passcode
 import com.zakchat.android.domain.VirtualContactEngine
 import com.zakchat.android.ui.glue.LocalGraph
@@ -122,6 +128,7 @@ fun VirtualContactCreateScreen() {
     var passcode by rememberSaveable { mutableStateOf("") }
     var avatarPath by rememberSaveable { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
+    var errorDialog by remember { mutableStateOf<String?>(null) }
 
     val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
         if (uri != null) {
@@ -144,22 +151,28 @@ fun VirtualContactCreateScreen() {
         saving = true
         scope.launch {
             val salt = Passcode.newSalt()
-            val created = graph.virtualContacts.create(
-                name = name.trim(),
-                avatarPath = avatarPath,
-                bio = bio.trim(),
-                persona = bio.trim(),
-                autoReply = true,
-                allowTools = false,
-                replyStyle = ReplyStyle.Balanced,
-                impersonationEnabled = false,
-                note = "",
-                passcodeSalt = salt,
-                passcodeHash = Passcode.hash(passcode, salt),
-            )
-            saving = false
-            nav.pop()
-            nav.push(Routes.virtualProfile(created.id))
+            runCatching {
+                graph.virtualContacts.create(
+                    name = name.trim(),
+                    avatarPath = avatarPath,
+                    bio = bio.trim(),
+                    persona = bio.trim(),
+                    autoReply = true,
+                    allowTools = false,
+                    replyStyle = ReplyStyle.Balanced,
+                    impersonationEnabled = false,
+                    note = "",
+                    passcodeSalt = salt,
+                    passcodeHash = Passcode.hash(passcode, salt),
+                )
+            }.onSuccess { created ->
+                saving = false
+                nav.pop()
+                nav.push(Routes.virtualProfile(created.id))
+            }.onFailure { error ->
+                saving = false
+                errorDialog = (error as? ApiException)?.userMessage() ?: error.message ?: "创建失败"
+            }
         }
     }
 
@@ -237,6 +250,16 @@ fun VirtualContactCreateScreen() {
             }
         }
     }
+
+    MochiDialog(
+        visible = errorDialog != null,
+        onDismissRequest = { errorDialog = null },
+        title = "创建失败",
+        message = errorDialog.orEmpty(),
+        actions = persistentListOf(
+            MochiDialogAction("知道了", MochiDialogActionRole.Cancel) { errorDialog = null },
+        ),
+    )
 }
 
 /**
@@ -268,14 +291,19 @@ fun VirtualContactProfileScreen(virtualId: String) {
     var editName by remember(virtual.id, virtual.name) { mutableStateOf(virtual.name) }
     var editNote by remember(virtual.id, virtual.note) { mutableStateOf(virtual.note) }
     var editBio by remember(virtual.id, virtual.bio) { mutableStateOf(virtual.bio) }
+    var saveError by remember { mutableStateOf<String?>(null) }
 
     val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
         if (uri != null) {
             scope.launch {
                 val imported = graph.media.importImage(uri, 512)
                 if (imported != null) {
-                    graph.virtualContacts.update(virtual.copy(avatarPath = imported.path, updatedAt = System.currentTimeMillis()))
-                    toast.show("头像已更新")
+                    scope.launch {
+                        runCatching {
+                            graph.virtualContacts.update(virtual.copy(avatarPath = imported.path, updatedAt = System.currentTimeMillis()))
+                        }.onSuccess { toast.show("头像已更新") }
+                            .onFailure { toast.show("头像更新失败：${(it as? ApiException)?.userMessage() ?: it.message ?: "未知错误"}") }
+                    }
                 } else {
                     toast.show("头像读取失败")
                 }
@@ -311,13 +339,18 @@ fun VirtualContactProfileScreen(virtualId: String) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     MochiButton(onClick = {
                         scope.launch {
-                            val conversation = graph.chat.ensureConversation(
-                                kind = ConversationKind.Virtual,
-                                peerId = virtual.id,
-                                title = virtual.name,
-                                avatarPath = virtual.avatarPath,
-                            )
-                            nav.push(Routes.chat(conversation.id))
+                            runCatching {
+                                graph.chat.ensureConversation(
+                                    kind = ConversationKind.Virtual,
+                                    peerId = virtual.id,
+                                    title = virtual.name,
+                                    avatarPath = virtual.avatarPath,
+                                )
+                            }.onSuccess { conversation ->
+                                nav.push(Routes.chat(conversation.id))
+                            }.onFailure { error ->
+                                toast.show("无法发起会话：${(error as? ApiException)?.userMessage() ?: error.message ?: "未知错误"}")
+                            }
                         }
                     }) {
                         Text("发消息")
@@ -370,16 +403,21 @@ fun VirtualContactProfileScreen(virtualId: String) {
                     onClick = {
                         if (editName.isBlank()) return@MochiButton
                         scope.launch {
-                            graph.virtualContacts.update(
-                                virtual.copy(
-                                    name = editName.trim(),
-                                    note = editNote.trim(),
-                                    bio = editBio.trim(),
-                                    updatedAt = System.currentTimeMillis(),
-                                ),
-                            )
-                            sheet.hide()
-                            toast.show("已保存")
+                            runCatching {
+                                graph.virtualContacts.update(
+                                    virtual.copy(
+                                        name = editName.trim(),
+                                        note = editNote.trim(),
+                                        bio = editBio.trim(),
+                                        updatedAt = System.currentTimeMillis(),
+                                    ),
+                                )
+                            }.onSuccess {
+                                sheet.hide()
+                                toast.show("已保存")
+                            }.onFailure { error ->
+                                saveError = (error as? ApiException)?.userMessage() ?: error.message ?: "保存失败"
+                            }
                         }
                     },
                     enabled = editName.isNotBlank(),
@@ -399,11 +437,25 @@ fun VirtualContactProfileScreen(virtualId: String) {
             MochiDialogAction("取消", MochiDialogActionRole.Cancel),
             MochiDialogAction("删除", MochiDialogActionRole.Destructive) {
                 scope.launch {
-                    graph.virtualContacts.delete(virtual.id)
-                    toast.show("已删除好友")
-                    nav.pop()
+                    runCatching { graph.deleteVirtualContact(virtual.id) }
+                        .onSuccess {
+                            toast.show("已删除好友")
+                            nav.pop()
+                        }
+                        .onFailure { error ->
+                            toast.show("删除失败：${(error as? ApiException)?.userMessage() ?: error.message ?: "未知错误"}")
+                        }
                 }
             },
+        ),
+    )
+    MochiDialog(
+        visible = saveError != null,
+        onDismissRequest = { saveError = null },
+        title = "保存失败",
+        message = saveError.orEmpty(),
+        actions = persistentListOf(
+            MochiDialogAction("知道了", MochiDialogActionRole.Cancel) { saveError = null },
         ),
     )
 }
@@ -587,12 +639,52 @@ fun VirtualControlPanelScreen(virtualId: String) {
     var logFilterName by rememberSaveable(virtual.id) { mutableStateOf<String?>(null) }
     var impersonationText by rememberSaveable(virtual.id) { mutableStateOf("") }
     var confirmClearLogs by remember { mutableStateOf(false) }
+    val policiesMap by graph.virtualContacts.policies.collectAsState()
+    val policies = policiesMap[virtual.id]
+    val distillationsMap by graph.virtualContacts.distillations.collectAsState()
+    var loadError by remember(virtual.id) { mutableStateOf<String?>(null) }
+    var sandboxStatus by remember(virtual.id) { mutableStateOf<SandboxStatus?>(null) }
+    var sandboxError by remember(virtual.id) { mutableStateOf<String?>(null) }
+    var distillBusy by remember(virtual.id) { mutableStateOf(false) }
+    var distillError by remember(virtual.id) { mutableStateOf<String?>(null) }
+    var lastDistill by remember(virtual.id) { mutableStateOf<Distillation?>(null) }
+
+    LaunchedEffect(virtual.id) {
+        graph.virtualContacts.refreshOne(virtual.id)
+        graph.virtualContacts.refreshPolicies(virtual.id).onFailure { e ->
+            loadError = (e as? ApiException)?.userMessage() ?: e.message
+        }
+        graph.virtualContacts.refreshMemories(virtual.id)
+        graph.virtualContacts.refreshLogs(virtual.id)
+        graph.virtualContacts.fetchDistillations(virtual.id).onSuccess { list ->
+            lastDistill = list.firstOrNull()
+        }
+    }
+    LaunchedEffect(tab, virtual.id) {
+        when (tab) {
+            2 -> {
+                graph.virtualContacts.refreshMemories(virtual.id)
+                graph.virtualContacts.fetchDistillations(virtual.id).onSuccess { list -> lastDistill = list.firstOrNull() }
+            }
+            3 -> graph.virtualContacts.refreshLogs(virtual.id)
+            4 -> {
+                graph.virtualContacts.fetchSandbox(virtual.id)
+                    .onSuccess { sandboxStatus = it; sandboxError = null }
+                    .onFailure { sandboxError = (it as? ApiException)?.userMessage() ?: it.message }
+            }
+        }
+    }
 
     fun togglePolicy(updated: VirtualContact, description: String) {
         scope.launch {
-            graph.virtualContacts.update(updated.copy(updatedAt = System.currentTimeMillis()))
-            graph.virtualContacts.appendLog(virtual.id, VirtualLogKind.Policy, description)
-            toast.show("策略已更新")
+            runCatching { graph.virtualContacts.update(updated) }
+                .onSuccess {
+                    runCatching { graph.virtualContacts.refreshPolicies(virtual.id) }
+                    toast.show("策略已更新")
+                }
+                .onFailure { error ->
+                    toast.show("保存失败：${(error as? ApiException)?.userMessage() ?: error.message ?: "未知错误"}")
+                }
         }
     }
 
@@ -600,19 +692,66 @@ fun VirtualControlPanelScreen(virtualId: String) {
         val body = impersonationText.trim()
         if (body.isEmpty() || !virtual.impersonationEnabled) return
         scope.launch {
-            val conversation = graph.chat.ensureConversation(
-                kind = ConversationKind.Virtual,
-                peerId = virtual.id,
-                title = virtual.name,
-                avatarPath = virtual.avatarPath,
-            )
-            val sent = graph.engine.sendAsVirtual(virtual.id, conversation.id, body)
-            if (sent != null) {
+            runCatching {
+                val conversation = graph.chat.ensureConversation(
+                    kind = ConversationKind.Virtual,
+                    peerId = virtual.id,
+                    title = virtual.name,
+                    avatarPath = virtual.avatarPath,
+                )
+                graph.virtualContacts.impersonate(virtual.id, conversation.id, body).getOrThrow()
+            }.onSuccess {
                 impersonationText = ""
                 toast.show("已以 ${virtual.name} 身份发送")
-            } else {
-                toast.show("发送失败：请先开启代它说话")
+            }.onFailure { error ->
+                toast.show("发送失败：${(error as? ApiException)?.userMessage() ?: error.message ?: "未知错误"}")
             }
+        }
+    }
+
+    fun startDistill() {
+        if (distillBusy) return
+        distillBusy = true
+        distillError = null
+        scope.launch {
+            runCatching {
+                var task = graph.virtualContacts.startDistillation(virtual.id, "preview").getOrThrow()
+                lastDistill = task
+                repeat(20) {
+                    if (task.status == DistillationStatus.Pending || task.status == DistillationStatus.Running) {
+                        delay(500)
+                        task = graph.virtualContacts.getDistillation(virtual.id, task.id).getOrThrow()
+                        lastDistill = task
+                    }
+                }
+                task
+            }.onSuccess { task ->
+                distillBusy = false
+                if (task.status == DistillationStatus.Failed) {
+                    distillError = "蒸馏失败：${task.errorCode ?: "未知错误"}"
+                }
+            }.onFailure { error ->
+                distillBusy = false
+                distillError = (error as? ApiException)?.userMessage() ?: error.message ?: "蒸馏失败"
+            }
+        }
+    }
+
+    fun applyDistill() {
+        val task = lastDistill ?: return
+        if (task.status != DistillationStatus.Succeeded || distillBusy) return
+        distillBusy = true
+        scope.launch {
+            runCatching { graph.virtualContacts.applyDistillation(virtual.id, task.id).getOrThrow() }
+                .onSuccess {
+                    distillBusy = false
+                    distillError = null
+                    toast.show("已应用蒸馏人格")
+                }
+                .onFailure { error ->
+                    distillBusy = false
+                    distillError = (error as? ApiException)?.userMessage() ?: error.message ?: "应用失败"
+                }
         }
     }
 
@@ -628,6 +767,17 @@ fun VirtualControlPanelScreen(virtualId: String) {
                 onSelect = { tab = it },
                 modifier = Modifier.fillMaxWidth(),
             )
+        }
+        if (loadError != null) {
+            item(key = "panel-error") {
+                Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
+                    MochiListStatusChip(
+                        text = "策略加载失败：${loadError.orEmpty().take(40)}",
+                        containerColor = MochiTheme.colorScheme.errorContainer,
+                        contentColor = MochiTheme.colorScheme.onErrorContainer,
+                    )
+                }
+            }
         }
         when (tab) {
             0 -> {
@@ -657,6 +807,36 @@ fun VirtualControlPanelScreen(virtualId: String) {
                                 )
                             },
                         )
+                    }
+                }
+                item(key = "policy-overrides") {
+                    MochiListSection(
+                        header = "按好友覆盖",
+                        footer = "来自服务端 GET /virtual-contacts/{id}/policies；未覆盖的好友继承默认策略。",
+                    ) {
+                        val overrides = policies?.overrides.orEmpty()
+                        if (overrides.isEmpty()) {
+                            MochiListRow(
+                                title = "暂无按好友覆盖",
+                                subtitle = "所有好友使用默认策略",
+                                leading = { MochiLucideIcon("users-round") },
+                            )
+                        } else {
+                            overrides.forEach { override ->
+                                MochiListRow(
+                                    title = override.friendName.ifBlank { override.friendId.take(8) },
+                                    subtitle = "自动回复=${if (override.effectiveAutoReply) "开启" else "关闭"} / 工具=${if (override.effectiveAllowTools) "开启" else "关闭"}",
+                                    leading = { MochiAvatarFor(override.friendName.ifBlank { "好友" }, override.friendAvatarUrl, 36.dp) },
+                                    status = {
+                                        MochiListStatusChip(
+                                            text = if (override.autoReply != null || override.allowTools != null) "覆盖" else "继承",
+                                            containerColor = MochiTheme.colorScheme.tertiaryContainer,
+                                            contentColor = MochiTheme.colorScheme.onTertiaryContainer,
+                                        )
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
                 item(key = "policy-style") {
@@ -703,6 +883,23 @@ fun VirtualControlPanelScreen(virtualId: String) {
                                     style = MochiTheme.textStyles.body,
                                     color = MochiTheme.colorScheme.onSurface,
                                 )
+                                if (virtual.distilledPersona.isNotBlank()) {
+                                    Spacer(Modifier.height(10.dp))
+                                    Text(
+                                        text = "蒸馏人格",
+                                        style = MochiTheme.textStyles.footnote.emphasized(),
+                                        color = MochiTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    MochiExpandableText(
+                                        text = virtual.distilledPersona,
+                                        initiallyExpanded = false,
+                                        collapsedLines = 3,
+                                        expandLabel = "展开",
+                                        collapseLabel = "收起",
+                                        style = MochiTheme.textStyles.footnote,
+                                        color = MochiTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
                     }
@@ -766,6 +963,65 @@ fun VirtualControlPanelScreen(virtualId: String) {
                 val shownMemories = memoriesAll.filter { it.virtualId == virtual.id && (sourceFilter == null || it.source == sourceFilter) }
                     .sortedByDescending { it.createdAt }
                 val totalMemories = memoriesAll.count { it.virtualId == virtual.id }
+                item(key = "distill-section") {
+                    MochiListSection(
+                        header = "人格蒸馏",
+                        footer = "服务端只读取创建者「代它说话」的文字消息（至少 3 条）；异步任务完成后可应用到人格。",
+                    ) {
+                        MochiListRow(
+                            title = "最近任务",
+                            subtitle = lastDistill?.let { "消息样本 ${it.messageCount} 条 / ${it.statusLabel}" } ?: "尚未发起",
+                            leading = { MochiLucideIcon("sparkles") },
+                            status = lastDistill?.let { task ->
+                                {
+                                    MochiListStatusChip(
+                                        text = task.statusLabel,
+                                        containerColor = if (task.status == DistillationStatus.Succeeded) MochiTheme.colorScheme.primaryContainer else MochiTheme.colorScheme.secondaryContainer,
+                                        contentColor = if (task.status == DistillationStatus.Succeeded) MochiTheme.colorScheme.onPrimaryContainer else MochiTheme.colorScheme.onSecondaryContainer,
+                                    )
+                                }
+                            },
+                        )
+                        if (lastDistill?.resultPersona?.isNotBlank() == true) {
+                            MochiExpandableText(
+                                text = lastDistill?.resultPersona.orEmpty(),
+                                initiallyExpanded = false,
+                                collapsedLines = 3,
+                                expandLabel = "展开",
+                                collapseLabel = "收起",
+                                style = MochiTheme.textStyles.footnote,
+                                color = MochiTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (distillError != null) {
+                            MochiListRow(
+                                title = "任务状态",
+                                subtitle = distillError.orEmpty(),
+                                leading = { MochiLucideIcon("circle-alert") },
+                            )
+                        }
+                    }
+                }
+                item(key = "distill-actions") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                    ) {
+                        MochiLoadingButton(
+                            onClick = { startDistill() },
+                            text = "生成人格预览",
+                            loading = distillBusy,
+                            enabled = !distillBusy,
+                        )
+                        MochiButton(
+                            onClick = { applyDistill() },
+                            enabled = lastDistill?.status == DistillationStatus.Succeeded && !distillBusy,
+                            style = MochiButtonStyle.Tonal,
+                        ) {
+                            Text("应用到人格")
+                        }
+                    }
+                }
                 item(key = "memory-add") {
                     MochiListSection(header = "记忆", footer = "记忆来源分为手动、代它说话与自动；长按条目可删除。") {
                         MochiListInputRow(
@@ -773,8 +1029,9 @@ fun VirtualControlPanelScreen(virtualId: String) {
                             value = "$totalMemories 条",
                             onConfirm = { content ->
                                 scope.launch {
-                                    graph.virtualContacts.addMemory(virtual.id, content, MemorySource.Manual)
-                                    toast.show("已添加记忆")
+                                    runCatching { graph.virtualContacts.addMemory(virtual.id, content, MemorySource.Manual) }
+                                        .onSuccess { toast.show("已添加记忆") }
+                                        .onFailure { e -> toast.show("添加失败：${(e as? ApiException)?.userMessage() ?: e.message ?: "未知错误"}") }
                                 }
                             },
                             placeholder = "例如：喜欢周末去爬山",
@@ -832,8 +1089,9 @@ fun VirtualControlPanelScreen(virtualId: String) {
                                             icon = { tint -> MochiLucideIcon("trash-2", tint = tint, size = 18.dp) },
                                         ) {
                                             scope.launch {
-                                                graph.virtualContacts.deleteMemory(memory.id)
-                                                toast.show("已删除记忆")
+                                                runCatching { graph.virtualContacts.deleteMemory(memory.id) }
+                                                    .onSuccess { toast.show("已删除记忆") }
+                                                    .onFailure { e -> toast.show("删除失败：${(e as? ApiException)?.userMessage() ?: e.message ?: "未知错误"}") }
                                             }
                                         },
                                     ),
@@ -897,11 +1155,25 @@ fun VirtualControlPanelScreen(virtualId: String) {
             }
 
             else -> {
+                val sb = sandboxStatus
                 item(key = "sandbox-section") {
                     MochiListSection(
                         header = "沙箱",
-                        footer = "沙箱只用于本地测试自动回复与工具开关，不写入正式会话与记忆。",
+                        footer = "沙箱状态来自服务端 GET /virtual-contacts/{id}/sandbox；未配置沙箱运行时（SANDBOX_RUNNER=stub）会返回 sandbox_unavailable。",
                     ) {
+                        MochiListRow(
+                            title = "沙箱状态",
+                            subtitle = sb?.let { "容器 ${it.containerName} / 空闲回收 ${it.idleTimeoutSeconds}s" }
+                                ?: (sandboxError ?: "尚未获取"),
+                            leading = { MochiLucideIcon("terminal") },
+                            status = {
+                                MochiListStatusChip(
+                                    text = sb?.statusLabel ?: "未知",
+                                    containerColor = if (sb?.status == "running") MochiTheme.colorScheme.primaryContainer else MochiTheme.colorScheme.secondaryContainer,
+                                    contentColor = if (sb?.status == "running") MochiTheme.colorScheme.onPrimaryContainer else MochiTheme.colorScheme.onSecondaryContainer,
+                                )
+                            },
+                        )
                         MochiListRow(title = "自动回复", value = if (virtual.autoReply) "开启" else "关闭")
                         MochiListRow(title = "允许工具调用", value = if (virtual.allowTools) "开启" else "关闭")
                         MochiListRow(title = "回复风格", value = virtual.replyStyle.label)
@@ -914,7 +1186,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                 item(key = "sandbox-open") {
                     Box(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 24.dp), contentAlignment = Alignment.Center) {
                         MochiButton(onClick = { nav.push(Routes.virtualSandbox(virtual.id)) }) {
-                            Text("打开沙箱测试")
+                            Text("打开沙箱")
                         }
                     }
                 }
@@ -940,14 +1212,15 @@ fun VirtualControlPanelScreen(virtualId: String) {
     )
 }
 
-/** 沙箱：本地测试自动回复 / 工具开关，不写入正式会话与记忆，只记录沙箱日志。 */
+
+/** 沙箱：真实服务端沙箱控制台（状态 / 启动 / 停止 / 重启 / exec / 日志）。 */
 @Composable
 fun VirtualSandboxScreen(virtualId: String) {
     val graph = LocalGraph.current
+    val nav = LocalNav.current
     val toast = LocalToast.current
     val scope = rememberCoroutineScope()
     val virtuals by graph.virtualContacts.virtualContacts.collectAsState()
-    val profile by graph.auth.profile.collectAsState()
     val virtual = virtuals.firstOrNull { it.id == virtualId }
     if (virtual == null) {
         MochiLazyCompactTitleScaffold(title = "沙箱", navigationIcon = { MochiBackButton() }) {
@@ -962,151 +1235,199 @@ fun VirtualSandboxScreen(virtualId: String) {
         return
     }
 
-    val sandboxMessages = remember(virtualId) { mutableStateListOf<Message>() }
-    val sandboxLines = remember(virtualId) { mutableStateListOf<String>() }
-    var draft by rememberSaveable(virtualId) { mutableStateOf("") }
-    var nextId by remember(virtualId) { mutableIntStateOf(0) }
-    val listState = rememberLazyListState()
+    var status by remember(virtualId) { mutableStateOf<SandboxStatus?>(null) }
+    var logs by remember(virtualId) { mutableStateOf<List<SandboxLog>>(emptyList()) }
+    var execResult by remember(virtualId) { mutableStateOf<SandboxExecResult?>(null) }
+    var command by rememberSaveable(virtualId) { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var errorDialog by remember { mutableStateOf<String?>(null) }
 
-    suspend fun sendSandbox() {
-        val text = draft.trim()
-        if (text.isEmpty()) return
-        draft = ""
-        val now = System.currentTimeMillis()
-        sandboxMessages.add(
-            Message(
-                id = "sandbox-${nextId++}",
-                conversationId = "sandbox",
-                senderId = profile.id.ifBlank { ME_ID },
-                senderName = profile.nickname.ifBlank { "我" },
-                outgoing = true,
-                text = text,
-                createdAt = now,
-            ),
-        )
-        sandboxLines.add("${formatLogTime(now)} [你] $text")
-        graph.virtualContacts.appendLog(virtual.id, VirtualLogKind.Sandbox, "沙箱测试：${text.take(40)}")
-        if (!virtual.autoReply) {
-            sandboxLines.add("${formatLogTime(System.currentTimeMillis())} [策略] autoReply=false，未生成回复")
-            return
-        }
-        delay(VirtualContactEngine.AUTO_REPLY_DELAY_MS)
-        val reply = graph.engine.buildReply(virtual, text)
-        val replyAt = System.currentTimeMillis()
-        sandboxMessages.add(
-            Message(
-                id = "sandbox-${nextId++}",
-                conversationId = "sandbox",
-                senderId = virtual.id,
-                senderName = virtual.name,
-                outgoing = false,
-                text = reply,
-                createdAt = replyAt,
-                autoReply = true,
-            ),
-        )
-        sandboxLines.add("${formatLogTime(replyAt)} [自动回复] $reply")
-        val toolLike = text.startsWith("/") || listOf("查询", "搜索", "计算", "翻译", "天气").any { text.contains(it) }
-        if (toolLike) {
-            sandboxLines.add("${formatLogTime(System.currentTimeMillis())} [工具检查] allowTools=${virtual.allowTools}，本地沙箱未执行外部调用")
+    fun fail(error: Throwable) {
+        errorDialog = (error as? ApiException)?.userMessage() ?: error.message ?: "沙箱操作失败"
+    }
+
+    fun refresh() {
+        scope.launch {
+            graph.virtualContacts.fetchSandbox(virtualId)
+                .onSuccess { status = it }
+                .onFailure { fail(it) }
+            graph.virtualContacts.fetchSandboxLogs(virtualId)
+                .onSuccess { logs = it }
         }
     }
 
-    LaunchedEffect(sandboxMessages.size) {
-        if (sandboxMessages.isNotEmpty()) listState.animateScrollToItem(0)
-    }
+    LaunchedEffect(virtualId) { refresh() }
 
-    MochiToolbarScaffold(
-        modifier = Modifier.fillMaxSize(),
-        toolbar = {
-            MochiComposerBar(
-                value = draft,
-                onValueChange = { draft = it },
-                onSend = { scope.launch { sendSandbox() } },
-                modifier = Modifier.align(Alignment.BottomCenter),
-                placeholder = "向 ${virtual.name} 发送沙箱测试消息…",
-                attachmentsRow = {
-                    MochiChipGroup(contentPadding = PaddingValues(0.dp)) {
-                        persistentListOf("你好", "今天天气如何？", "/help").forEach { quick ->
-                            MochiChip(label = quick, selected = false, onClick = { draft = quick })
-                        }
-                    }
-                },
-            )
-        },
-    ) {
-        Column(Modifier.fillMaxSize()) {
-            MochiTitleBar(
-                title = "沙箱 / ${virtual.name}",
-                subtitle = "本地测试，不写入正式会话与记忆",
-                navigationIcon = { MochiBackButton() },
-                actions = {
-                    MochiBarIconButton(onClick = {
-                        sandboxMessages.clear()
-                        sandboxLines.clear()
-                        scope.launch {
-                            graph.virtualContacts.appendLog(virtual.id, VirtualLogKind.Sandbox, "沙箱已重置")
-                        }
-                        toast.show("沙箱已重置")
-                    }) {
-                        MochiLucideIcon("rotate-ccw", contentDescription = "重置沙箱")
-                    }
-                },
-            )
-            LazyColumn(
-                state = listState,
-                reverseLayout = true,
-                modifier = Modifier.fillMaxSize().weight(1f),
-                contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 12.dp, bottom = 120.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                items(count = sandboxMessages.size, key = { sandboxMessages[sandboxMessages.lastIndex - it].id }) { reverseIndex ->
-                    val message = sandboxMessages[sandboxMessages.lastIndex - reverseIndex]
-                    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                        if (message.autoReply) {
-                            MochiListStatusChip(
-                                text = "自动回复 / 本地",
-                                containerColor = MochiTheme.colorScheme.secondaryContainer,
-                                contentColor = MochiTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.padding(vertical = 4.dp),
-                            )
-                        }
-                        MochiMessageRow(outgoing = message.outgoing, position = MochiMessagePosition.Single) {
-                            MochiMessageBubble(
-                                text = message.text,
-                                outgoing = message.outgoing,
-                                position = MochiMessagePosition.Single,
-                            )
-                        }
-                    }
-                }
-                if (sandboxMessages.isEmpty()) {
-                    item(key = "sandbox-empty") {
-                        MochiEmptyState(
-                            title = "沙箱空对话",
-                            message = "发送一条测试消息，观察自动回复、工具开关与过滤效果；沙箱不会写入真实会话或记忆。",
-                            icon = { MochiLucideIcon("terminal", size = 48.dp) },
-                        )
-                    }
-                }
-                item(key = "sandbox-config") {
-                    MochiListSection(header = "当前配置") {
-                        MochiListRow(title = "自动回复", value = if (virtual.autoReply) "开启" else "关闭")
-                        MochiListRow(title = "允许工具调用", value = if (virtual.allowTools) "开启" else "关闭")
-                        MochiListRow(title = "回复风格", value = virtual.replyStyle.label)
-                        MochiListRow(title = "人格", value = virtual.persona.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().ifBlank { "未设置" })
-                    }
-                }
-                if (sandboxLines.isNotEmpty()) {
-                    item(key = "sandbox-log") {
-                        MochiLogView(
-                            lines = sandboxLines.toImmutableList(),
-                            followTail = true,
-                            modifier = Modifier.fillMaxWidth().height(180.dp),
-                        )
-                    }
-                }
+    fun control(action: suspend () -> Result<SandboxStatus>) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            action().onSuccess {
+                busy = false
+                status = it
+                toast.show("沙箱状态：${it.statusLabel}")
+                refresh()
+            }.onFailure {
+                busy = false
+                fail(it)
             }
         }
     }
+
+    fun exec() {
+        val cmd = command.trim()
+        if (cmd.isEmpty() || busy) return
+        busy = true
+        scope.launch {
+            graph.virtualContacts.execSandbox(virtualId, cmd)
+                .onSuccess {
+                    busy = false
+                    execResult = it
+                    command = ""
+                    graph.virtualContacts.fetchSandboxLogs(virtualId).onSuccess { list -> logs = list }
+                    graph.virtualContacts.fetchSandbox(virtualId).onSuccess { st -> status = st }
+                }
+                .onFailure {
+                    busy = false
+                    fail(it)
+                }
+        }
+    }
+
+    val sb = status
+    MochiLazyCompactTitleScaffold(
+        title = "沙箱",
+        subtitle = virtual.name,
+        navigationIcon = { MochiBackButton() },
+        actions = {
+            MochiBarButton(text = "刷新", onClick = { refresh() })
+        },
+    ) {
+        item(key = "sandbox-status") {
+            MochiListSection(
+                header = "运行状态",
+                footer = "容器只读根文件系统、非 root 用户在 /workspace 执行；单条命令超时上限 30 秒。",
+            ) {
+                MochiListRow(
+                    title = "状态",
+                    subtitle = sb?.let { "${it.containerName} / 空闲回收 ${it.idleTimeoutSeconds}s" } ?: "尚未获取",
+                    leading = { MochiLucideIcon("terminal") },
+                    status = {
+                        MochiListStatusChip(
+                            text = sb?.statusLabel ?: "未知",
+                            containerColor = if (sb?.status == "running") MochiTheme.colorScheme.primaryContainer else MochiTheme.colorScheme.secondaryContainer,
+                            contentColor = if (sb?.status == "running") MochiTheme.colorScheme.onPrimaryContainer else MochiTheme.colorScheme.onSecondaryContainer,
+                        )
+                    },
+                )
+                if (!sb?.stopReason.isNullOrBlank()) {
+                    MochiListRow(title = "停止原因", value = sb?.stopReason.orEmpty())
+                }
+            }
+        }
+        item(key = "sandbox-controls") {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            ) {
+                MochiButton(
+                    onClick = { control { graph.virtualContacts.startSandbox(virtualId) } },
+                    enabled = !busy,
+                ) {
+                    Text("启动")
+                }
+                MochiButton(
+                    onClick = { control { graph.virtualContacts.stopSandbox(virtualId) } },
+                    enabled = !busy,
+                    style = MochiButtonStyle.Tonal,
+                ) {
+                    Text("停止")
+                }
+                MochiButton(
+                    onClick = { control { graph.virtualContacts.restartSandbox(virtualId) } },
+                    enabled = !busy,
+                    style = MochiButtonStyle.Tonal,
+                ) {
+                    Text("重启")
+                }
+            }
+        }
+        item(key = "sandbox-exec") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                MochiTextField(
+                    value = command,
+                    onValueChange = { command = it.take(2000) },
+                    placeholder = "在沙箱内执行命令，例如 id && ls -la /workspace",
+                    leading = { MochiLucideIcon("square-terminal", size = 20.dp) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    MochiLoadingButton(
+                        onClick = { exec() },
+                        text = "执行命令",
+                        loading = busy,
+                        enabled = command.isNotBlank() && !busy,
+                    )
+                }
+            }
+        }
+        execResult?.let { result ->
+            item(key = "sandbox-exec-result") {
+                MochiListSection(
+                    header = "执行结果",
+                    footer = "exit=${result.exitCode} / ${result.durationMs}ms" +
+                        (if (result.timedOut) " / 超时" else "") +
+                        (if (result.truncated) " / 输出已截断" else ""),
+                ) {
+                    MochiLogView(
+                        lines = buildList {
+                            if (result.stdout.isNotBlank()) addAll(result.stdout.trimEnd().lines())
+                            if (result.stderr.isNotBlank()) addAll(result.stderr.trimEnd().lines().map { "[stderr] $it" })
+                            if (isEmpty()) add("(无输出)")
+                        }.toImmutableList(),
+                        modifier = Modifier.fillMaxWidth().height(160.dp),
+                    )
+                }
+            }
+        }
+        item(key = "sandbox-logs") {
+            MochiListSection(header = "沙箱日志", footer = "GET /virtual-contacts/{id}/sandbox/logs") {
+                if (logs.isEmpty()) {
+                    MochiEmptyState(
+                        title = "暂无沙箱日志",
+                        message = "启动沙箱或执行命令后，stdout / stderr / exec 记录会显示在这里。",
+                        icon = { MochiLucideIcon("scroll-text", size = 44.dp) },
+                    )
+                } else {
+                    MochiLogView(
+                        lines = logs.map { log ->
+                            val exit = log.exitCode?.let { " (exit=$it)" }.orEmpty()
+                            "${formatLogTime(log.createdAt)} [${log.stream}] ${log.content.trimEnd()}$exit"
+                        }.toImmutableList(),
+                        followTail = true,
+                        modifier = Modifier.fillMaxWidth().height(220.dp),
+                    )
+                }
+            }
+        }
+        item(key = "sandbox-hint") {
+            MochiListSection(footer = "服务端 SANDBOX_RUNNER=stub 时，启动 / exec 会返回 503 sandbox_unavailable，界面会给出明确错误提示。") {
+                MochiListRow(
+                    title = "当前联系人",
+                    value = virtual.name,
+                    leading = { MochiLucideIcon("user-round") },
+                )
+            }
+        }
+    }
+
+    MochiDialog(
+        visible = errorDialog != null,
+        onDismissRequest = { errorDialog = null },
+        title = "沙箱操作失败",
+        message = errorDialog.orEmpty(),
+        actions = persistentListOf(
+            MochiDialogAction("知道了", MochiDialogActionRole.Cancel) { errorDialog = null },
+        ),
+    )
 }

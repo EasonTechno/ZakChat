@@ -140,6 +140,16 @@ impl UserRepo for MemoryUserRepo {
                     return Err(AppError::conflict("username_taken", "用户名已被占用"));
                 }
             }
+            if let Some(email) = &user.email {
+                if db.users.iter().any(|u| {
+                    u.email
+                        .as_deref()
+                        .map(|x| x.eq_ignore_ascii_case(email))
+                        .unwrap_or(false)
+                }) {
+                    return Err(AppError::conflict("email_taken", "邮箱已被注册"));
+                }
+            }
             if db
                 .users
                 .iter()
@@ -182,6 +192,21 @@ impl UserRepo for MemoryUserRepo {
         })
     }
 
+    async fn find_by_email(&self, email: &str) -> AppResult<Option<User>> {
+        self.0.with(|db| {
+            Ok(db
+                .users
+                .iter()
+                .find(|u| {
+                    u.email
+                        .as_deref()
+                        .map(|x| x.eq_ignore_ascii_case(email.trim()))
+                        .unwrap_or(false)
+                })
+                .cloned())
+        })
+    }
+
     async fn find_by_rain_id(&self, rain_id: &str) -> AppResult<Option<User>> {
         self.0.with(|db| {
             Ok(db
@@ -198,6 +223,7 @@ impl UserRepo for MemoryUserRepo {
         display_name: String,
         bio: String,
         avatar_attachment_id: Option<Uuid>,
+        avatar_url: Option<String>,
         now: DateTime<Utc>,
     ) -> AppResult<Option<User>> {
         self.0.with(|db| {
@@ -207,6 +233,7 @@ impl UserRepo for MemoryUserRepo {
             u.display_name = display_name;
             u.bio = bio;
             u.avatar_attachment_id = avatar_attachment_id;
+            u.avatar_url = avatar_url;
             u.updated_at = now;
             Ok(Some(u.clone()))
         })

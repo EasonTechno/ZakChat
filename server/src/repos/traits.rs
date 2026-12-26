@@ -80,6 +80,8 @@ pub trait UserRepo: Send + Sync {
     async fn find_user(&self, id: Uuid) -> AppResult<Option<User>>;
     async fn find_users_by_ids(&self, ids: &[Uuid]) -> AppResult<Vec<User>>;
     async fn find_by_username(&self, username: &str) -> AppResult<Option<User>>;
+    /// Case-insensitive lookup by normalized email.
+    async fn find_by_email(&self, email: &str) -> AppResult<Option<User>>;
     async fn find_by_rain_id(&self, rain_id: &str) -> AppResult<Option<User>>;
     async fn update_profile(
         &self,
@@ -87,6 +89,7 @@ pub trait UserRepo: Send + Sync {
         display_name: String,
         bio: String,
         avatar_attachment_id: Option<Uuid>,
+        avatar_url: Option<String>,
         now: DateTime<Utc>,
     ) -> AppResult<Option<User>>;
     async fn update_password_hash(

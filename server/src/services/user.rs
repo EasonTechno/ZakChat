@@ -9,12 +9,14 @@ use crate::error::{AppError, AppResult};
 use crate::models::attachment::{AttachmentPurpose, AttachmentStatus};
 use crate::models::sync::NewSyncEvent;
 use crate::models::user::{
-    Device, DeviceView, MeView, Relationship, User, UserListResponse, UserView,
+    Device, DeviceView, MeView, Relationship, SelfUserView, User, UserListResponse, UserView,
 };
 use crate::models::user::{DevicePlatform, PushProvider};
 use crate::services::{make_sync_event, publish_realtime, relationship_with, user_summary};
 use crate::state::AppState;
-use crate::validation::{validate_bio, validate_display_name, validate_password};
+use crate::validation::{
+    validate_avatar_url, validate_bio, validate_display_name, validate_password,
+};
 
 fn double_option<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
 where
@@ -30,6 +32,10 @@ pub struct UpdateMeRequest {
     pub bio: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
     pub avatar_attachment_id: Option<Option<Uuid>>,
+    /// Direct avatar URL (`http`/`https`). Mutually exclusive with
+    /// `avatar_attachment_id`; `null` clears the avatar entirely.
+    #[serde(default, deserialize_with = "double_option")]
+    pub avatar_url: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -61,8 +67,26 @@ pub async fn build_user_view(
     })
 }
 
+/// Self view for `/me` and auth token responses: includes `email` and
+/// `profile_completed` (display_name non-empty AND effective avatar_url non-empty).
+pub async fn build_self_user_view(state: &AppState, user: &User) -> AppResult<SelfUserView> {
+    let user_view = build_user_view(state, user, Relationship::SelfUser).await?;
+    let profile_completed = !user_view.summary.display_name.trim().is_empty()
+        && user_view
+            .summary
+            .avatar_url
+            .as_deref()
+            .map(|u| !u.trim().is_empty())
+            .unwrap_or(false);
+    Ok(SelfUserView {
+        user: user_view,
+        email: user.email.clone(),
+        profile_completed,
+    })
+}
+
 pub async fn build_me_view(state: &AppState, caller: &User) -> AppResult<MeView> {
-    let user = build_user_view(state, caller, Relationship::SelfUser).await?;
+    let user = build_self_user_view(state, caller).await?;
     let unread_total = state.repos.messages.count_all_unread(caller.id).await?;
     Ok(MeView { user, unread_total })
 }
@@ -80,26 +104,46 @@ pub async fn update_me(state: &AppState, caller: &User, req: UpdateMeRequest) ->
         Some(v) => validate_bio(&v)?,
         None => caller.bio.clone(),
     };
-    let avatar_attachment_id =
-        match req.avatar_attachment_id {
-            Some(Some(id)) => {
-                let att =
-                    state.repos.attachments.find(id).await?.ok_or_else(|| {
+    if req.avatar_attachment_id.is_some() && req.avatar_url.is_some() {
+        return Err(AppError::validation(
+            "avatar_url",
+            "avatar_attachment_id 与 avatar_url 只能提供一个",
+        ));
+    }
+    let (avatar_attachment_id, avatar_url) =
+        if let Some(attachment_opt) = req.avatar_attachment_id {
+            match attachment_opt {
+                Some(id) => {
+                    let att = state.repos.attachments.find(id).await?.ok_or_else(|| {
                         AppError::validation("avatar_attachment_id", "附件不存在")
                     })?;
-                if att.uploader_id != caller.id
-                    || att.purpose != AttachmentPurpose::Avatar
-                    || att.status != AttachmentStatus::Ready
-                {
-                    return Err(AppError::validation(
-                        "avatar_attachment_id",
-                        "头像必须是本人已上传完成的 avatar 附件",
-                    ));
+                    if att.uploader_id != caller.id
+                        || att.purpose != AttachmentPurpose::Avatar
+                        || att.status != AttachmentStatus::Ready
+                    {
+                        return Err(AppError::validation(
+                            "avatar_attachment_id",
+                            "头像必须是本人已上传完成的 avatar 附件",
+                        ));
+                    }
+                    (Some(id), None)
                 }
-                Some(id)
+                None => (None, None),
             }
-            Some(None) => None,
-            None => caller.avatar_attachment_id,
+        } else if let Some(url_opt) = req.avatar_url {
+            match url_opt {
+                Some(raw) => {
+                    let url = validate_avatar_url(&raw)?;
+                    if url.is_empty() {
+                        (None, None)
+                    } else {
+                        (None, Some(url))
+                    }
+                }
+                None => (None, None),
+            }
+        } else {
+            (caller.avatar_attachment_id, caller.avatar_url.clone())
         };
     let updated = state
         .repos
@@ -109,6 +153,7 @@ pub async fn update_me(state: &AppState, caller: &User, req: UpdateMeRequest) ->
             display_name,
             bio,
             avatar_attachment_id,
+            avatar_url,
             Utc::now(),
         )
         .await?

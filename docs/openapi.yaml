@@ -1,0 +1,3055 @@
+openapi: 3.1.0
+info:
+  title: ZakChat API
+  version: 0.1.0
+  description: |
+    ZakChat REST 契约（P0）。字段名、枚举值、错误码与 `docs/spec.md`、`docs/data-model.md`、`docs/architecture.md` 保持一致。
+
+    ## 约定
+    - 认证：`Authorization: Bearer <access_token>`（JWT，15 分钟）。刷新令牌通过 `POST /api/v1/auth/refresh` 轮换。
+    - 错误统一结构 `ErrorEnvelope`：`{"error":{"code":"...","message":"...","details":{},"request_id":"..."}}`；HTTP 状态见各响应，`error.code` 为稳定契约值。
+    - **虚拟联系人控制面**（编辑/删除/策略/代发/记忆/蒸馏/Runs/沙箱）仅创建者（owner）可访问；其他已登录用户一律返回 **403 `not_virtual_owner`**（响应体示例见 `components/responses/NotVirtualOwner`）。
+    - 虚拟联系人账号不可登录：`POST /auth/login` 命中虚拟账号返回 403 `virtual_login_forbidden`；`/auth/refresh` 同理拒绝。
+    - 列表分页：`cursor`（不透明）+ `limit`；消息历史使用 `before_seq`/`after_seq` + `limit`，结果按 `seq DESC` 返回。
+    - 幂等：发送消息以 `(sender_id, client_msg_id)` 幂等；重复提交返回 200（首次 201）。加好友对虚拟联系人自动通过并返回 200。
+    - 媒体：先 `POST /media/uploads` 获取预签名 PUT，直传对象存储后调用 `POST /media/uploads/{attachment_id}/complete`；附件在消息/动态 DTO 中带短时签名 `url`。
+    - 实时：REST 为消息真相源；实时通道（MobileIMSDK S2C）只推送 `SyncEvent` 信封唤醒客户端，客户端随后调用 `GET /sync/events?cursor=` 增量拉取。
+servers:
+  - url: https://api.zakchat.example
+    description: 生产（占位域名；未配置域名前为 http://82.156.99.214）
+  - url: http://localhost:8080
+    description: 本地开发
+security:
+  - bearerAuth: []
+tags:
+  - name: Auth
+    description: 注册、登录、刷新、登出、IM 登录凭证
+  - name: Me
+    description: 当前用户与设备管理
+  - name: Users
+    description: 用户资料、搜索
+  - name: Friends
+    description: 好友申请、自动通过、好友列表
+  - name: Conversations
+    description: 会话列表、会话设置、已读状态
+  - name: Messages
+    description: 消息历史、发送、撤回
+  - name: Groups
+    description: 群组 CRUD 与成员
+  - name: Moments
+    description: 朋友圈发布、流、点赞、评论
+  - name: Media
+    description: 媒体上传签名与附件
+  - name: VirtualContacts
+    description: 虚拟联系人 CRUD、策略、代发、记忆、蒸馏、Runs、沙箱（控制面仅创建者）
+  - name: Sync
+    description: 云端增量同步（local-first 拉取）
+
+paths:
+  # ───────────────────────────── Auth ─────────────────────────────
+  /api/v1/auth/register:
+    post:
+      tags: [Auth]
+      operationId: register
+      summary: 注册真人账号并登录
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RegisterRequest'}
+      responses:
+        '201':
+          description: 注册成功，返回令牌与设备登记
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TokenPair'}
+        '409':
+          description: 用户名冲突（`username_taken`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      summary: 登录（虚拟联系人账号不可登录）
+      description: '`identifier` 可为 `username` 或 `rain_id`。命中 `is_virtual=true` 的用户返回 403 `virtual_login_forbidden`。'
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LoginRequest'}
+      responses:
+        '200':
+          description: 登录成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TokenPair'}
+        '401':
+          description: 账号或密码错误（`invalid_credentials`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+              example:
+                error: {code: invalid_credentials, message: 账号或密码错误, details: {}, request_id: req_01}
+        '403':
+          description: 虚拟账号禁止登录（`virtual_login_forbidden`）或账号已停用（`account_disabled`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+              examples:
+                virtualLoginForbidden:
+                  value:
+                    error: {code: virtual_login_forbidden, message: 虚拟联系人账号不能登录, details: {user_id: '0193b8f2-0000-7000-8000-000000000001'}, request_id: req_02}
+                accountDisabled:
+                  value:
+                    error: {code: account_disabled, message: 账号已注销或停用, details: {}, request_id: req_03}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+  /api/v1/auth/refresh:
+    post:
+      tags: [Auth]
+      operationId: refreshToken
+      summary: 轮换刷新令牌
+      description: 旧 refresh token 若被再次使用（重用）则吊销整个 token family 并返回 401 `refresh_token_reused`。
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RefreshRequest'}
+      responses:
+        '200':
+          description: 新令牌对
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TokenPair'}
+        '401':
+          description: 刷新令牌无效/过期/重用（`refresh_token_invalid` / `refresh_token_reused`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '403':
+          description: 账号已停用（`account_disabled`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: 登出当前设备会话
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LogoutRequest'}
+      responses:
+        '204':
+          description: 已登出并吊销该设备 refresh token 与推送 token
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/auth/im-token:
+    post:
+      tags: [Auth]
+      operationId: issueImToken
+      summary: 为当前设备签发/续期实时通道凭证
+      responses:
+        '200':
+          description: IM 凭证
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ImTokenResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  # ───────────────────────────── Me / Devices ─────────────────────────────
+  /api/v1/me:
+    get:
+      tags: [Me]
+      operationId: getMe
+      summary: 当前用户信息
+      responses:
+        '200':
+          description: 当前用户
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Me'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+    patch:
+      tags: [Me]
+      operationId: updateMe
+      summary: 修改当前用户资料
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateMeRequest'}
+      responses:
+        '200':
+          description: 更新后的用户
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Me'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /api/v1/me/password:
+    put:
+      tags: [Me]
+      operationId: changePassword
+      summary: 修改密码（吊销其他设备会话）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChangePasswordRequest'}
+      responses:
+        '204':
+          description: 已修改；其他设备 refresh token 与实时连接被吊销
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          description: 旧密码错误（`forbidden`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /api/v1/me/devices/{device_id}:
+    put:
+      tags: [Me]
+      operationId: updateDevice
+      summary: 更新当前账号下某设备信息/推送 token
+      parameters:
+        - {$ref: '#/components/parameters/DeviceIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateDeviceRequest'}
+      responses:
+        '200':
+          description: 更新后的设备
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Device'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    delete:
+      tags: [Me]
+      operationId: deleteDevice
+      summary: 移除设备（吊销会话并踢下线）
+      parameters:
+        - {$ref: '#/components/parameters/DeviceIdPath'}
+      responses:
+        '204':
+          description: 已移除
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  # ───────────────────────────── Users ─────────────────────────────
+  /api/v1/users/search:
+    get:
+      tags: [Users]
+      operationId: searchUsers
+      summary: 搜索用户（含虚拟联系人，排除已注销账号）
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 64}
+          description: rain_id 精确或 display_name 模糊匹配
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 搜索结果
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UserListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/users/by-rain-id/{rain_id}:
+    get:
+      tags: [Users]
+      operationId: getUserByRainId
+      summary: 按 rainId 查询用户资料
+      parameters:
+        - {$ref: '#/components/parameters/RainIdPath'}
+      responses:
+        '200':
+          description: 用户资料
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/users/{user_id}:
+    get:
+      tags: [Users]
+      operationId: getUser
+      summary: 查询用户资料（含 relationship 与 is_virtual / deleted_at）
+      parameters:
+        - {$ref: '#/components/parameters/UserIdPath'}
+      responses:
+        '200':
+          description: 用户资料
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  # ───────────────────────────── Friends ─────────────────────────────
+  /api/v1/friends/requests:
+    post:
+      tags: [Friends]
+      operationId: createFriendRequest
+      summary: 发送好友申请（目标为未删除虚拟联系人时自动通过）
+      description: |
+        - 目标 `is_virtual=true` 且 `deleted_at IS NULL` → 自动创建 `accepted` 关系，返回 **200**，`status="accepted"`、`auto_accepted=true`。
+        - 目标为真人 → 创建 `pending` 申请，返回 **201**。
+        - 目标已删除或不存在 → 404 `not_found`；目标为已删除虚拟联系人 → 409 `virtual_contact_deleted`；已有 pending/accepted → 409 `already_friends`；加自己 → 422。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateFriendRequest'}
+      responses:
+        '200':
+          description: 自动通过（虚拟联系人）或幂等命中已有 accepted 关系
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Friendship'}
+        '201':
+          description: 已创建待对方确认的申请
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Friendship'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 已存在好友/申请（`already_friends`、`friend_request_exists`）或虚拟联系人已删除（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+    get:
+      tags: [Friends]
+      operationId: listFriendRequests
+      summary: 我收到/发出的好友申请
+      parameters:
+        - name: direction
+          in: query
+          schema: {type: string, enum: [incoming, outgoing], default: incoming}
+        - name: status
+          in: query
+          schema: {type: string, enum: [pending, accepted, rejected], default: pending}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 申请列表
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FriendshipListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/friends/requests/{request_id}/accept:
+    post:
+      tags: [Friends]
+      operationId: acceptFriendRequest
+      summary: 接受好友申请
+      parameters:
+        - {$ref: '#/components/parameters/FriendshipIdPath'}
+      responses:
+        '200':
+          description: 已接受
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Friendship'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /api/v1/friends/requests/{request_id}/reject:
+    post:
+      tags: [Friends]
+      operationId: rejectFriendRequest
+      summary: 拒绝好友申请
+      parameters:
+        - {$ref: '#/components/parameters/FriendshipIdPath'}
+      responses:
+        '200':
+          description: 已拒绝
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Friendship'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /api/v1/friends:
+    get:
+      tags: [Friends]
+      operationId: listFriends
+      summary: 好友列表
+      parameters:
+        - name: q
+          in: query
+          schema: {type: string, maxLength: 64}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 好友列表
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FriendListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/friends/status:
+    get:
+      tags: [Friends]
+      operationId: getFriendStatus
+      summary: 我与目标用户的关系
+      parameters:
+        - name: user_id
+          in: query
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: 关系
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FriendStatusResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/friends/{user_id}:
+    delete:
+      tags: [Friends]
+      operationId: deleteFriend
+      summary: 删除好友（双向解除）
+      parameters:
+        - {$ref: '#/components/parameters/UserIdPath'}
+      responses:
+        '204':
+          description: 已解除
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  # ───────────────────────────── Conversations ─────────────────────────────
+  /api/v1/conversations:
+    get:
+      tags: [Conversations]
+      operationId: listConversations
+      summary: 会话列表（置顶优先，其后按最近消息时间倒序）
+      parameters:
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 会话列表
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ConversationListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+    post:
+      tags: [Conversations]
+      operationId: createDirectConversation
+      summary: 创建或获取直接会话（幂等）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateConversationRequest'}
+      responses:
+        '200':
+          description: 已存在的会话
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Conversation'}
+        '201':
+          description: 新建的会话
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Conversation'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          description: 对方不是好友（`friend_required`）或账号不可用（`account_disabled`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '409':
+          description: 对方虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /api/v1/conversations/{conversation_id}:
+    get:
+      tags: [Conversations]
+      operationId: getConversation
+      summary: 会话详情
+      parameters:
+        - {$ref: '#/components/parameters/ConversationIdPath'}
+      responses:
+        '200':
+          description: 会话
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Conversation'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotInConversation'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    patch:
+      tags: [Conversations]
+      operationId: updateConversation
+      summary: 会话个人设置（置顶/免打扰）
+      parameters:
+        - {$ref: '#/components/parameters/ConversationIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateConversationRequest'}
+      responses:
+        '200':
+          description: 更新后的会话
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Conversation'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotInConversation'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/conversations/{conversation_id}/read:
+    post:
+      tags: [Conversations]
+      operationId: markConversationRead
+      summary: 推进已读游标
+      parameters:
+        - {$ref: '#/components/parameters/ConversationIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReadRequest'}
+      responses:
+        '200':
+          description: 更新后的成员已读状态
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReadStateResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotInConversation'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /api/v1/conversations/{conversation_id}/read-state:
+    get:
+      tags: [Conversations]
+      operationId: getReadState
+      summary: 会话成员已读游标
+      parameters:
+        - {$ref: '#/components/parameters/ConversationIdPath'}
+      responses:
+        '200':
+          description: 已读状态
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReadStateResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotInConversation'}
+  /api/v1/conversations/{conversation_id}/clear:
+    post:
+      tags: [Conversations]
+      operationId: clearConversation
+      summary: 清空我的本地历史（cleared_before_seq，仅影响自己）
+      parameters:
+        - {$ref: '#/components/parameters/ConversationIdPath'}
+      responses:
+        '200':
+          description: 更新后的会话
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Conversation'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotInConversation'}
+
+  # ───────────────────────────── Messages ─────────────────────────────
+  /api/v1/conversations/{conversation_id}/messages:
+    get:
+      tags: [Messages]
+      operationId: listMessages
+      summary: 消息历史分页（按 seq 倒序返回）
+      description: |
+        - 不传 `before_seq`/`after_seq`：返回最新 `limit` 条（`seq DESC`）。
+        - 传 `before_seq`：返回 `seq < before_seq` 的更早消息（`seq DESC`）。
+        - 传 `after_seq`：返回 `seq > after_seq` 的更新消息（结果仍按 `seq DESC` 返回，客户端自行反转用于补齐）。
+        - 响应 `next_before_seq` = 本批最旧 `seq`（无更多为 null）；`next_after_seq` = 本批最新 `seq`；`has_more` 表示当前方向是否还有更多。
+      parameters:
+        - {$ref: '#/components/parameters/ConversationIdPath'}
+        - name: before_seq
+          in: query
+          schema: {type: integer, format: int64, minimum: 1}
+        - name: after_seq
+          in: query
+          schema: {type: integer, format: int64, minimum: 0}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+      responses:
+        '200':
+          description: 消息分页
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MessageListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotInConversation'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+    post:
+      tags: [Messages]
+      operationId: sendMessage
+      summary: 发送消息（文字/图片/文件）
+      description: |
+        幂等键 `(sender_id, client_msg_id)`。首次写入返回 201，重复提交返回 200（返回已存在消息，不重复分配 seq、不重复触发虚拟联系人）。
+        虚拟联系人回复与代发使用独立接口（`/virtual-contacts/{id}/impersonate`、服务端 AI 写回）。对虚拟联系人发言统一 `source="user"`。
+      parameters:
+        - {$ref: '#/components/parameters/ConversationIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SendMessageRequest'}
+      responses:
+        '200':
+          description: 幂等重放：返回已存在消息
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Message'}
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Message'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          description: 非会话成员（`not_in_conversation`）、非好友（`friend_required`）、被禁言（`muted`）、群已解散（`group_dissolved`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+              examples:
+                muted:
+                  value:
+                    error: {code: muted, message: 你已被禁言, details: {muted_until: '2026-12-26T12:00:00Z'}, request_id: req_10}
+                friendRequired:
+                  value:
+                    error: {code: friend_required, message: 你们还不是好友, details: {}, request_id: req_11}
+        '409':
+          description: 对方虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+              examples:
+                virtualContactDeleted:
+                  value:
+                    error: {code: virtual_contact_deleted, message: 该虚拟联系人已注销, details: {contact_id: '0193b8f2-0000-7000-8000-000000000001'}, request_id: req_12}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+  /api/v1/conversations/{conversation_id}/messages/{message_id}:
+    get:
+      tags: [Messages]
+      operationId: getMessage
+      summary: 单条消息
+      parameters:
+        - {$ref: '#/components/parameters/ConversationIdPath'}
+        - {$ref: '#/components/parameters/MessageIdPath'}
+      responses:
+        '200':
+          description: 消息
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Message'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotInConversation'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    delete:
+      tags: [Messages]
+      operationId: recallMessage
+      summary: 撤回消息
+      description: 发送者可在 120 秒内撤回自己的消息；虚拟联系人的创建者可不限时撤回其虚拟联系人发出的消息（`sender_id=contact_id`）；其他用户 403 `forbidden`。重复撤回幂等返回 200 已撤回态。
+      parameters:
+        - {$ref: '#/components/parameters/ConversationIdPath'}
+        - {$ref: '#/components/parameters/MessageIdPath'}
+      responses:
+        '200':
+          description: 撤回后的消息（`deleted=true`, `content=null`, `attachments=[]`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Message'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+
+  # ───────────────────────────── Sync ─────────────────────────────
+  /api/v1/sync/bootstrap:
+    get:
+      tags: [Sync]
+      operationId: syncBootstrap
+      summary: 新设备/重装后的全量快照与初始游标
+      description: 在一致快照（REPEATABLE READ）内返回当前用户的基础数据与 `cursor`（该用户 `sync_events` 当前最大 id）。之后用 `GET /sync/events?cursor=` 增量拉取。
+      responses:
+        '200':
+          description: 快照
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BootstrapResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/sync/events:
+    get:
+      tags: [Sync]
+      operationId: syncEvents
+      summary: 按游标增量拉取同步事件
+      description: 返回 `id > cursor` 的事件（`id ASC`）。`cursor` 只能来自 bootstrap 或上一次响应；若游标早于保留窗口（默认 30 天）返回 409 `cursor_expired`，客户端重新 bootstrap。
+      parameters:
+        - name: cursor
+          in: query
+          required: true
+          schema: {type: integer, format: int64, minimum: 1}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 500, default: 200}
+      responses:
+        '200':
+          description: 事件批次
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SyncEventsResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409':
+          description: 游标过期（`cursor_expired`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+              example:
+                error:
+                  code: cursor_expired
+                  message: 同步游标已过期，请重新全量同步
+                  details: {earliest_cursor: 92000}
+                  request_id: req_20
+
+  # ───────────────────────────── Groups ─────────────────────────────
+  /api/v1/groups:
+    post:
+      tags: [Groups]
+      operationId: createGroup
+      summary: 建群（创建者为 owner，自动生成群会话与系统消息）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateGroupRequest'}
+      responses:
+        '201':
+          description: 群已创建
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Group'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409':
+          description: 成员数超限（`group_full`）或虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+    get:
+      tags: [Groups]
+      operationId: listGroups
+      summary: 我的群列表
+      parameters:
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 群列表
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GroupListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/groups/{group_id}:
+    get:
+      tags: [Groups]
+      operationId: getGroup
+      summary: 群详情
+      parameters:
+        - {$ref: '#/components/parameters/GroupIdPath'}
+      responses:
+        '200':
+          description: 群详情（解散后 `deleted_at` 非空）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Group'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotGroupMember'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    patch:
+      tags: [Groups]
+      operationId: updateGroup
+      summary: 修改群资料（owner/admin）
+      parameters:
+        - {$ref: '#/components/parameters/GroupIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateGroupRequest'}
+      responses:
+        '200':
+          description: 更新后的群
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Group'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+    delete:
+      tags: [Groups]
+      operationId: dissolveGroup
+      summary: 解散群（仅 owner；软删，历史只读）
+      parameters:
+        - {$ref: '#/components/parameters/GroupIdPath'}
+      responses:
+        '204':
+          description: 已解散
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/groups/{group_id}/members:
+    get:
+      tags: [Groups]
+      operationId: listGroupMembers
+      summary: 群成员列表
+      parameters:
+        - {$ref: '#/components/parameters/GroupIdPath'}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 成员列表
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GroupMemberListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotGroupMember'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    post:
+      tags: [Groups]
+      operationId: addGroupMembers
+      summary: 拉人入群（任何活跃成员可操作；支持真人与未删除虚拟联系人）
+      parameters:
+        - {$ref: '#/components/parameters/GroupIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AddGroupMembersRequest'}
+      responses:
+        '200':
+          description: 添加结果（已在群内者跳过）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AddGroupMembersResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          description: 非群成员（`not_group_member`）或群已解散（`group_dissolved`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 群成员或虚拟联系人数量达上限（`group_full`）；虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /api/v1/groups/{group_id}/members/{user_id}:
+    patch:
+      tags: [Groups]
+      operationId: updateGroupMember
+      summary: 修改成员角色/群昵称/禁言（按角色权限）
+      parameters:
+        - {$ref: '#/components/parameters/GroupIdPath'}
+        - {$ref: '#/components/parameters/UserIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateGroupMemberRequest'}
+      responses:
+        '200':
+          description: 更新后的成员
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GroupMember'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+    delete:
+      tags: [Groups]
+      operationId: removeGroupMember
+      summary: 移除成员（owner/admin）或自行退群（`user_id` 为自己时等同 leave）
+      parameters:
+        - {$ref: '#/components/parameters/GroupIdPath'}
+        - {$ref: '#/components/parameters/UserIdPath'}
+      responses:
+        '204':
+          description: 已移除/已退群
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: owner 未转让（`owner_must_transfer`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+  /api/v1/groups/{group_id}/leave:
+    post:
+      tags: [Groups]
+      operationId: leaveGroup
+      summary: 退群（owner 需先转让，否则 409 `owner_must_transfer`）
+      parameters:
+        - {$ref: '#/components/parameters/GroupIdPath'}
+      responses:
+        '204':
+          description: 已退群
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotGroupMember'}
+        '409':
+          description: owner 未转让（`owner_must_transfer`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+
+  # ───────────────────────────── Moments ─────────────────────────────
+  /api/v1/moments:
+    post:
+      tags: [Moments]
+      operationId: createMoment
+      summary: 发布朋友圈（文字/图片，最多 9 图）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateMomentRequest'}
+      responses:
+        '201':
+          description: 已发布
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Moment'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /api/v1/moments/feed:
+    get:
+      tags: [Moments]
+      operationId: getMomentsFeed
+      summary: 朋友圈流（自己 + 好友的 friends 可见 + 所有人 public 可见）
+      parameters:
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 动态流（按 created_at,id 倒序）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MomentListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/users/{user_id}/moments:
+    get:
+      tags: [Moments]
+      operationId: listUserMoments
+      summary: 某用户的动态（按可见性过滤）
+      parameters:
+        - {$ref: '#/components/parameters/UserIdPath'}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 动态列表
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MomentListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/moments/{moment_id}:
+    get:
+      tags: [Moments]
+      operationId: getMoment
+      summary: 单条动态（不可见按 404 处理）
+      parameters:
+        - {$ref: '#/components/parameters/MomentIdPath'}
+      responses:
+        '200':
+          description: 动态
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Moment'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    delete:
+      tags: [Moments]
+      operationId: deleteMoment
+      summary: 删除自己的动态（软删）
+      parameters:
+        - {$ref: '#/components/parameters/MomentIdPath'}
+      responses:
+        '204':
+          description: 已删除
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/moments/{moment_id}/like:
+    put:
+      tags: [Moments]
+      operationId: likeMoment
+      summary: 点赞（幂等）
+      parameters:
+        - {$ref: '#/components/parameters/MomentIdPath'}
+      responses:
+        '200':
+          description: 最新点赞状态
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MomentLikeResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    delete:
+      tags: [Moments]
+      operationId: unlikeMoment
+      summary: 取消点赞（幂等）
+      parameters:
+        - {$ref: '#/components/parameters/MomentIdPath'}
+      responses:
+        '200':
+          description: 最新点赞状态
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MomentLikeResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/moments/{moment_id}/likes:
+    get:
+      tags: [Moments]
+      operationId: listMomentLikes
+      summary: 点赞列表
+      parameters:
+        - {$ref: '#/components/parameters/MomentIdPath'}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 点赞用户列表
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UserListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/moments/{moment_id}/comments:
+    post:
+      tags: [Moments]
+      operationId: createMomentComment
+      summary: 评论/回复动态
+      parameters:
+        - {$ref: '#/components/parameters/MomentIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateCommentRequest'}
+      responses:
+        '201':
+          description: 已发表
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MomentComment'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+    get:
+      tags: [Moments]
+      operationId: listMomentComments
+      summary: 评论列表（旧→新）
+      parameters:
+        - {$ref: '#/components/parameters/MomentIdPath'}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 评论列表
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MomentCommentListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/moments/{moment_id}/comments/{comment_id}:
+    delete:
+      tags: [Moments]
+      operationId: deleteMomentComment
+      summary: 删除评论（评论作者或动态作者）
+      parameters:
+        - {$ref: '#/components/parameters/MomentIdPath'}
+        - {$ref: '#/components/parameters/CommentIdPath'}
+      responses:
+        '204':
+          description: 已删除
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  # ───────────────────────────── Media ─────────────────────────────
+  /api/v1/media/uploads:
+    post:
+      tags: [Media]
+      operationId: createUpload
+      summary: 申请预签名上传（PUT，10 分钟有效）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateUploadRequest'}
+      responses:
+        '201':
+          description: 上传凭据
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CreateUploadResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+  /api/v1/media/uploads/{attachment_id}/complete:
+    post:
+      tags: [Media]
+      operationId: completeUpload
+      summary: 完成上传（校验对象并置 ready）
+      parameters:
+        - {$ref: '#/components/parameters/AttachmentIdPath'}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CompleteUploadRequest'}
+      responses:
+        '200':
+          description: 附件已就绪（含签名 url）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Attachment'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /api/v1/media/{attachment_id}:
+    get:
+      tags: [Media]
+      operationId: getAttachment
+      summary: 获取附件元数据与新的签名 url（1 小时有效）
+      parameters:
+        - {$ref: '#/components/parameters/AttachmentIdPath'}
+      responses:
+        '200':
+          description: 附件
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Attachment'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    delete:
+      tags: [Media]
+      operationId: deleteAttachment
+      summary: 删除未绑定的本人附件
+      parameters:
+        - {$ref: '#/components/parameters/AttachmentIdPath'}
+      responses:
+        '204':
+          description: 已删除
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+
+  # ───────────────────────────── VirtualContacts: CRUD ─────────────────────────────
+  /api/v1/virtual-contacts:
+    post:
+      tags: [VirtualContacts]
+      operationId: createVirtualContact
+      summary: 创建虚拟联系人（仅 Elite 用户）
+      description: |
+        创建 `users(is_virtual=true, owner_id=当前用户)`、`virtual_contacts`、默认策略（`auto_reply=true, allow_tools=true`），并自动建立创建者↔虚拟联系人的 accepted 好友关系。
+        非 Elite 返回 403 `elite_required`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateVirtualContactRequest'}
+      responses:
+        '201':
+          description: 创建成功（owner 视图）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VirtualContact'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          description: 非 Elite（`elite_required`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+              example:
+                error: {code: elite_required, message: 只有 Elite 用户可以创建虚拟联系人, details: {}, request_id: req_30}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /api/v1/virtual-contacts/mine:
+    get:
+      tags: [VirtualContacts]
+      operationId: listMyVirtualContacts
+      summary: 我创建的虚拟联系人列表（owner）
+      parameters:
+        - name: include_deleted
+          in: query
+          schema: {type: boolean, default: false}
+          description: 是否包含已软删（墓碑）条目
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 我的虚拟联系人列表
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VirtualContactListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/virtual-contacts/{contact_id}:
+    get:
+      tags: [VirtualContacts]
+      operationId: getVirtualContact
+      summary: 查看虚拟联系人资料（所有登录用户；owner 视图含 persona/策略）
+      description: |
+        非创建者仅返回公开字段（`user`、`tagline`、`greeting`、`group_reply_mode`、`is_owner=false`），`persona`/`distilled_persona`/`policy` 为 null。
+        已删除（墓碑）时返回 200 且 `user.deleted_at` 非空，供历史界面显示「已注销」。
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+      responses:
+        '200':
+          description: 虚拟联系人
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VirtualContact'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    patch:
+      tags: [VirtualContacts]
+      operationId: updateVirtualContact
+      summary: 编辑虚拟联系人（仅创建者）
+      description: 非创建者返回 403 `not_virtual_owner`；已删除联系人返回 409 `virtual_contact_deleted`（先校验所有权，再校验墓碑状态）。
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateVirtualContactRequest'}
+      responses:
+        '200':
+          description: 更新后的虚拟联系人
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VirtualContact'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+    delete:
+      tags: [VirtualContacts]
+      operationId: deleteVirtualContact
+      summary: 删除虚拟联系人（软删墓碑；仅创建者）
+      description: 设置 `users.deleted_at`、取消 queued 触发、终止运行中 Run、销毁沙箱；历史消息保留不悬空；控制面数据 30 天后物理清理。
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+      responses:
+        '204':
+          description: 已软删（幂等）
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  # ───────────────────────────── VirtualContacts: Policies ─────────────────────────────
+  /api/v1/virtual-contacts/{contact_id}/policies:
+    get:
+      tags: [VirtualContacts]
+      operationId: getVirtualContactPolicies
+      summary: 查看策略（默认 + 按好友覆盖；仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+      responses:
+        '200':
+          description: 策略集合
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PoliciesResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/virtual-contacts/{contact_id}/policies/default:
+    put:
+      tags: [VirtualContacts]
+      operationId: putVirtualContactDefaultPolicy
+      summary: 设置默认策略（autoReply / allowTools；仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PolicyValues'}
+      responses:
+        '200':
+          description: 更新后的策略集合
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PoliciesResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /api/v1/virtual-contacts/{contact_id}/policies/friends/{friend_user_id}:
+    put:
+      tags: [VirtualContacts]
+      operationId: putVirtualContactFriendPolicy
+      summary: 设置/更新按好友覆盖策略（null 字段表示继承默认；仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - {$ref: '#/components/parameters/FriendUserIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/FriendPolicyValues'}
+      responses:
+        '200':
+          description: 更新后的策略集合
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PoliciesResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+    delete:
+      tags: [VirtualContacts]
+      operationId: deleteVirtualContactFriendPolicy
+      summary: 移除按好友覆盖（恢复继承默认；仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - {$ref: '#/components/parameters/FriendUserIdPath'}
+      responses:
+        '200':
+          description: 更新后的策略集合
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PoliciesResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  # ───────────────────────────── VirtualContacts: Impersonation ─────────────────────────────
+  /api/v1/virtual-contacts/{contact_id}/impersonate:
+    post:
+      tags: [VirtualContacts]
+      operationId: impersonateVirtualContact
+      summary: 创建者代虚拟联系人发言（文字/图片/文件；不触发 AI 回复）
+      description: |
+        以虚拟联系人身份在指定会话（直接或群）发送消息：`sender_id=contact_id`、`source="impersonation"`、`actor_id=当前创建者`。
+        要求：调用者是创建者；虚拟联系人未注销；调用者与该虚拟联系人均为目标会话活跃成员。
+        非创建者返回 403 `not_virtual_owner`。
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ImpersonateRequest'}
+      responses:
+        '200':
+          description: 幂等重放（同 client_msg_id）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Message'}
+        '201':
+          description: 代发成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Message'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+
+  # ───────────────────────────── VirtualContacts: Memories ─────────────────────────────
+  /api/v1/virtual-contacts/{contact_id}/memories:
+    get:
+      tags: [VirtualContacts]
+      operationId: listVirtualContactMemories
+      summary: 记忆列表（全局唯一一份；可按来源/关键字筛选；仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - name: source
+          in: query
+          schema: {$ref: '#/components/schemas/MemorySource'}
+        - name: q
+          in: query
+          schema: {type: string, maxLength: 100}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 记忆列表（按 created_at 倒序）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MemoryListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    post:
+      tags: [VirtualContacts]
+      operationId: createVirtualContactMemory
+      summary: 手动新增记忆（source=manual；仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateMemoryRequest'}
+      responses:
+        '201':
+          description: 已新增
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Memory'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 虚拟联系人已注销（`virtual_contact_deleted`）或重复记忆（`conflict`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+    delete:
+      tags: [VirtualContacts]
+      operationId: clearVirtualContactMemories
+      summary: 清空记忆（全部或按来源；物理删除；仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - name: source
+          in: query
+          schema: {$ref: '#/components/schemas/MemorySource'}
+          description: 省略则清空全部来源
+      responses:
+        '200':
+          description: 已清空
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ClearMemoriesResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+  /api/v1/virtual-contacts/{contact_id}/memories/{memory_id}:
+    delete:
+      tags: [VirtualContacts]
+      operationId: deleteVirtualContactMemory
+      summary: 删除单条记忆（物理删除；仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - {$ref: '#/components/parameters/MemoryIdPath'}
+      responses:
+        '204':
+          description: 已删除
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  # ───────────────────────────── VirtualContacts: Persona Distillation ─────────────────────────────
+  /api/v1/virtual-contacts/{contact_id}/persona/distillations:
+    post:
+      tags: [VirtualContacts]
+      operationId: createPersonaDistillation
+      summary: 发起人格蒸馏（仅读 source=impersonation 且 actor=owner 的文字消息；仅创建者）
+      description: 异步任务；样本不足 3 条返回 422 `validation_error`（`details.reason="insufficient_impersonation_samples"`）。`mode="apply"` 时成功后自动应用。
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateDistillationRequest'}
+      responses:
+        '202':
+          description: 已入队
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Distillation'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+    get:
+      tags: [VirtualContacts]
+      operationId: listPersonaDistillations
+      summary: 蒸馏历史（仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 蒸馏记录列表
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DistillationListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/virtual-contacts/{contact_id}/persona/distillations/{distillation_id}:
+    get:
+      tags: [VirtualContacts]
+      operationId: getPersonaDistillation
+      summary: 查询蒸馏任务/结果（仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - {$ref: '#/components/parameters/DistillationIdPath'}
+      responses:
+        '200':
+          description: 蒸馏记录
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Distillation'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/virtual-contacts/{contact_id}/persona/distillations/{distillation_id}/apply:
+    post:
+      tags: [VirtualContacts]
+      operationId: applyPersonaDistillation
+      summary: 应用蒸馏结果到 distilled_persona（仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - {$ref: '#/components/parameters/DistillationIdPath'}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ApplyDistillationRequest'}
+      responses:
+        '200':
+          description: 已应用，返回更新后的虚拟联系人
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VirtualContact'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 蒸馏未完成（`distillation_not_ready`）或虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+
+  # ───────────────────────────── VirtualContacts: Runs & Thinking Logs ─────────────────────────────
+  /api/v1/virtual-contacts/{contact_id}/runs:
+    get:
+      tags: [VirtualContacts]
+      operationId: listVirtualContactRuns
+      summary: AI 运行记录列表（仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - name: status
+          in: query
+          schema: {$ref: '#/components/schemas/VcRunStatus'}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: Run 列表（按 created_at 倒序）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VcRunListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/virtual-contacts/{contact_id}/runs/{run_id}:
+    get:
+      tags: [VirtualContacts]
+      operationId: getVirtualContactRun
+      summary: 单次 Run 详情（仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - {$ref: '#/components/parameters/RunIdPath'}
+      responses:
+        '200':
+          description: Run 详情
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VcRun'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/virtual-contacts/{contact_id}/runs/{run_id}/events:
+    get:
+      tags: [VirtualContacts]
+      operationId: listVirtualContactRunEvents
+      summary: 思考/调用日志（thought / tool_call / tool_result / llm_* / error / final；仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - {$ref: '#/components/parameters/RunIdPath'}
+        - name: after_seq
+          in: query
+          schema: {type: integer, minimum: 0, default: 0}
+        - name: kinds
+          in: query
+          description: 逗号分隔的事件类型过滤，例如 `thought,tool_call,tool_result`
+          schema:
+            type: array
+            items: {$ref: '#/components/schemas/VcRunEventKind'}
+          style: form
+          explode: false
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 500, default: 200}
+      responses:
+        '200':
+          description: 事件列表（seq 升序）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VcRunEventListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  # ───────────────────────────── VirtualContacts: Sandbox ─────────────────────────────
+  /api/v1/virtual-contacts/{contact_id}/sandbox:
+    get:
+      tags: [VirtualContacts]
+      operationId: getVirtualContactSandbox
+      summary: 沙箱状态（仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+      responses:
+        '200':
+          description: 沙箱状态（从未启动时 `status="not_created"`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SandboxStatus'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/virtual-contacts/{contact_id}/sandbox/start:
+    post:
+      tags: [VirtualContacts]
+      operationId: startVirtualContactSandbox
+      summary: 启动沙箱（仅创建者；幂等）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+      responses:
+        '200':
+          description: 沙箱状态
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SandboxStatus'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '503': {$ref: '#/components/responses/SandboxUnavailable'}
+  /api/v1/virtual-contacts/{contact_id}/sandbox/stop:
+    post:
+      tags: [VirtualContacts]
+      operationId: stopVirtualContactSandbox
+      summary: 停止沙箱（仅创建者；幂等）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+      responses:
+        '200':
+          description: 沙箱状态
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SandboxStatus'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/SandboxUnavailable'}
+  /api/v1/virtual-contacts/{contact_id}/sandbox/restart:
+    post:
+      tags: [VirtualContacts]
+      operationId: restartVirtualContactSandbox
+      summary: 重启沙箱（仅创建者；重建容器保留 /workspace 卷）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+      responses:
+        '200':
+          description: 沙箱状态
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SandboxStatus'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '503': {$ref: '#/components/responses/SandboxUnavailable'}
+  /api/v1/virtual-contacts/{contact_id}/sandbox/logs:
+    get:
+      tags: [VirtualContacts]
+      operationId: listVirtualContactSandboxLogs
+      summary: 沙箱日志（Pi 日志/容器 stdout/stderr/exec 记录；仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - name: session_id
+          in: query
+          schema: {type: string, format: uuid}
+        - name: stream
+          in: query
+          schema:
+            type: array
+            items: {$ref: '#/components/schemas/SandboxLogStream'}
+          style: form
+          explode: false
+        - name: after_id
+          in: query
+          schema: {type: integer, format: int64, minimum: 0}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 500, default: 200}
+      responses:
+        '200':
+          description: 日志（id 升序）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SandboxLogListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/virtual-contacts/{contact_id}/sandbox/exec:
+    post:
+      tags: [VirtualContacts]
+      operationId: execVirtualContactSandbox
+      summary: 在沙箱内执行排障命令（仅创建者；超时 ≤ 30s）
+      description: 若会话未运行会先自动启动（≤10s）。命令在 `/workspace` 下以非 root 用户执行；超时返回 200 且 `timed_out=true`、`exit_code=124`；容器不可用返回 503 `sandbox_unavailable`。
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SandboxExecRequest'}
+      responses:
+        '200':
+          description: 执行结果
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SandboxExecResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '503': {$ref: '#/components/responses/SandboxUnavailable'}
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: 登录/注册/刷新返回的 access_token（15 分钟有效）。
+
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+    Cursor:
+      name: cursor
+      in: query
+      schema: {type: string}
+      description: 不透明分页游标（来自上一页 `next_cursor`）
+    DeviceIdPath:
+      name: device_id
+      in: path
+      required: true
+      schema: {type: string, minLength: 8, maxLength: 64}
+    UserIdPath:
+      name: user_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    RainIdPath:
+      name: rain_id
+      in: path
+      required: true
+      schema: {type: string, pattern: '^[a-z0-9_]{4,24}$'}
+    FriendshipIdPath:
+      name: request_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    ConversationIdPath:
+      name: conversation_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    MessageIdPath:
+      name: message_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    GroupIdPath:
+      name: group_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    MomentIdPath:
+      name: moment_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    CommentIdPath:
+      name: comment_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    AttachmentIdPath:
+      name: attachment_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    ContactIdPath:
+      name: contact_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+      description: 虚拟联系人的 userId
+    FriendUserIdPath:
+      name: friend_user_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    MemoryIdPath:
+      name: memory_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    DistillationIdPath:
+      name: distillation_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    RunIdPath:
+      name: run_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+
+  responses:
+    Unauthorized:
+      description: 未认证、access token 无效/过期（`unauthorized` / `token_expired`）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    Forbidden:
+      description: 无权执行（`forbidden`）或业务 forbid 码（`muted` / `group_dissolved` / `account_disabled` / `friend_required` 等）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    NotVirtualOwner:
+      description: 非虚拟联系人创建者访问控制面接口（`not_virtual_owner`）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+          example:
+            error:
+              code: not_virtual_owner
+              message: 只有虚拟联系人的创建者可以执行该操作
+              details: {contact_id: '0193b8f2-0000-7000-8000-000000000001'}
+              request_id: req_40
+    NotInConversation:
+      description: 非会话成员（`not_in_conversation`）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    NotGroupMember:
+      description: 非群成员（`not_group_member`）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    NotFound:
+      description: 资源不存在或不可见（`not_found`）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    Conflict:
+      description: 状态冲突（`conflict` 或具体冲突错误码）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    ValidationError:
+      description: 参数/业务校验失败（`validation_error`）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+          example:
+            error:
+              code: validation_error
+              message: 参数校验失败
+              details: {field: content, reason: must_not_be_blank}
+              request_id: req_41
+    PayloadTooLarge:
+      description: 负载/附件大小或数量超限（`payload_too_large` / `too_many_attachments`）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    RateLimited:
+      description: 频率或配额超限（`rate_limited` / `quota_exceeded`）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+          headers:
+            Retry-After:
+              schema: {type: integer}
+    SandboxUnavailable:
+      description: 沙箱不可用（`sandbox_unavailable`）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+          example:
+            error:
+              code: sandbox_unavailable
+              message: 沙箱暂不可用，请稍后重试
+              details: {reason: start_failed}
+              request_id: req_42
+
+  schemas:
+    # ───────────── Errors ─────────────
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error: {$ref: '#/components/schemas/Error'}
+    Error:
+      type: object
+      required: [code, message, request_id]
+      properties:
+        code:
+          $ref: '#/components/schemas/ErrorCode'
+        message:
+          type: string
+          description: 人读说明（客户端应按 code 映射文案，不直接展示）
+        details:
+          type: object
+          additionalProperties: true
+        request_id:
+          type: string
+          description: 与响应头 X-Request-Id 一致
+    ErrorCode:
+      type: string
+      description: 稳定错误码枚举；HTTP 状态映射见 docs/spec.md §11
+      enum:
+        - bad_request
+        - unauthorized
+        - token_expired
+        - invalid_credentials
+        - refresh_token_invalid
+        - refresh_token_reused
+        - forbidden
+        - not_virtual_owner
+        - elite_required
+        - virtual_login_forbidden
+        - account_disabled
+        - not_in_conversation
+        - friend_required
+        - not_group_member
+        - muted
+        - group_dissolved
+        - not_found
+        - conflict
+        - username_taken
+        - rain_id_taken
+        - already_friends
+        - friend_request_exists
+        - already_member
+        - virtual_contact_deleted
+        - owner_must_transfer
+        - group_full
+        - cursor_expired
+        - run_not_finished
+        - distillation_not_ready
+        - payload_too_large
+        - too_many_attachments
+        - validation_error
+        - rate_limited
+        - quota_exceeded
+        - internal_error
+        - sandbox_unavailable
+        - service_unavailable
+        - timeout
+        - tool_not_allowed
+
+    # ───────────── Common ─────────────
+    DeviceInput:
+      type: object
+      required: [device_id, platform]
+      properties:
+        device_id: {type: string, minLength: 8, maxLength: 64}
+        platform: {type: string, enum: [android, ios, web], default: android}
+        name: {type: string, maxLength: 64, default: ''}
+        app_version: {type: string, maxLength: 32, default: ''}
+        push_provider:
+          type: string
+          enum: [none, fcm, huawei, xiaomi, oppo, vivo, honor]
+          default: none
+        push_token: {type: [string, 'null']}
+    Device:
+      type: object
+      required: [device_id, platform, name, app_version, push_provider, push_enabled, created_at]
+      properties:
+        device_id: {type: string}
+        platform: {type: string, enum: [android, ios, web]}
+        name: {type: string}
+        app_version: {type: string}
+        push_provider: {type: string, enum: [none, fcm, huawei, xiaomi, oppo, vivo, honor]}
+        push_enabled: {type: boolean}
+        last_seen_at: {type: [string, 'null'], format: date-time}
+        created_at: {type: string, format: date-time}
+        revoked_at: {type: [string, 'null'], format: date-time}
+    UserSummary:
+      type: object
+      required: [id, rain_id, display_name, is_virtual]
+      properties:
+        id: {type: string, format: uuid}
+        rain_id: {type: string}
+        display_name: {type: string}
+        avatar_url: {type: [string, 'null'], format: uri}
+        avatar_url_expires_at: {type: [string, 'null'], format: date-time}
+        bio: {type: string}
+        is_virtual: {type: boolean}
+        deleted_at: {type: [string, 'null'], format: date-time}
+    User:
+      allOf:
+        - $ref: '#/components/schemas/UserSummary'
+        - type: object
+          required: [is_elite, relationship, created_at]
+          properties:
+            is_elite: {type: boolean}
+            relationship:
+              type: string
+              enum: [none, friend, pending_in, pending_out, self]
+              description: 当前登录用户与目标用户的关系
+            created_at: {type: string, format: date-time}
+    UserListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/User'}
+        next_cursor: {type: [string, 'null']}
+        has_more: {type: boolean}
+
+    # ───────────── Auth / Me ─────────────
+    RegisterRequest:
+      type: object
+      required: [username, password, display_name, device]
+      properties:
+        username: {type: string, pattern: '^[a-z0-9_]{3,32}$'}
+        password: {type: string, minLength: 8, maxLength: 72}
+        display_name: {type: string, minLength: 1, maxLength: 32}
+        device: {$ref: '#/components/schemas/DeviceInput'}
+    LoginRequest:
+      type: object
+      required: [identifier, password, device]
+      properties:
+        identifier:
+          type: string
+          description: username 或 rain_id
+          minLength: 3
+          maxLength: 64
+        password: {type: string, minLength: 8, maxLength: 72}
+        device: {$ref: '#/components/schemas/DeviceInput'}
+    RefreshRequest:
+      type: object
+      required: [refresh_token, device_id]
+      properties:
+        refresh_token: {type: string}
+        device_id: {type: string}
+    LogoutRequest:
+      type: object
+      properties:
+        refresh_token: {type: string}
+    ImCredentials:
+      type: object
+      required: [im_user_id, token, host, tcp_port, use_tls, expires_at]
+      properties:
+        im_user_id: {type: string, description: '设备级 IM 登录名：u<uid32>d<dev12>'}
+        token: {type: string, description: MobileIMSDK 登录 token（JWT typ=im）}
+        host: {type: string}
+        tcp_port: {type: integer, default: 8901}
+        use_tls: {type: boolean, default: false}
+        expires_at: {type: string, format: date-time}
+    ImTokenResponse:
+      type: object
+      required: [im]
+      properties:
+        im: {$ref: '#/components/schemas/ImCredentials'}
+    TokenPair:
+      type: object
+      required: [access_token, refresh_token, token_type, expires_in, refresh_expires_in, user, im, device]
+      properties:
+        access_token: {type: string}
+        refresh_token: {type: string}
+        token_type: {type: string, const: Bearer}
+        expires_in: {type: integer, description: access_token 有效秒数（900）}
+        refresh_expires_in: {type: integer, description: refresh_token 有效秒数（2592000）}
+        user: {$ref: '#/components/schemas/User'}
+        im: {$ref: '#/components/schemas/ImCredentials'}
+        device: {$ref: '#/components/schemas/Device'}
+    Me:
+      allOf:
+        - $ref: '#/components/schemas/User'
+        - type: object
+          required: [unread_total]
+          properties:
+            unread_total: {type: integer, minimum: 0}
+    UpdateMeRequest:
+      type: object
+      properties:
+        display_name: {type: string, minLength: 1, maxLength: 32}
+        avatar_attachment_id: {type: [string, 'null'], format: uuid}
+        bio: {type: string, maxLength: 200}
+    ChangePasswordRequest:
+      type: object
+      required: [old_password, new_password]
+      properties:
+        old_password: {type: string}
+        new_password: {type: string, minLength: 8, maxLength: 72}
+    UpdateDeviceRequest:
+      type: object
+      properties:
+        name: {type: string, maxLength: 64}
+        app_version: {type: string, maxLength: 32}
+        push_provider:
+          type: string
+          enum: [none, fcm, huawei, xiaomi, oppo, vivo, honor]
+        push_token: {type: [string, 'null']}
+        push_enabled: {type: boolean}
+
+    # ───────────── Friends ─────────────
+    CreateFriendRequest:
+      type: object
+      description: user_id 与 rain_id 二选一必填
+      properties:
+        user_id: {type: string, format: uuid}
+        rain_id: {type: string, pattern: '^[a-z0-9_]{4,24}$'}
+        message: {type: string, maxLength: 100}
+    Friendship:
+      type: object
+      required: [id, status, auto_accepted, requester, addressee, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        status: {type: string, enum: [pending, accepted, rejected]}
+        auto_accepted: {type: boolean, description: 'true 表示目标为虚拟联系人而自动通过'}
+        requester: {$ref: '#/components/schemas/UserSummary'}
+        addressee: {$ref: '#/components/schemas/UserSummary'}
+        message: {type: [string, 'null']}
+        created_at: {type: string, format: date-time}
+        responded_at: {type: [string, 'null'], format: date-time}
+    FriendshipListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Friendship'}
+        next_cursor: {type: [string, 'null']}
+        has_more: {type: boolean}
+    FriendItem:
+      type: object
+      required: [user, is_virtual, friend_since]
+      properties:
+        user: {$ref: '#/components/schemas/UserSummary'}
+        is_virtual: {type: boolean}
+        friend_since: {type: string, format: date-time}
+    FriendListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/FriendItem'}
+        next_cursor: {type: [string, 'null']}
+        has_more: {type: boolean}
+    FriendStatusResponse:
+      type: object
+      required: [user_id, relationship]
+      properties:
+        user_id: {type: string, format: uuid}
+        relationship: {type: string, enum: [none, friend, pending_in, pending_out, self]}
+        friendship_id: {type: [string, 'null'], format: uuid}
+
+    # ───────────── Conversations / Messages ─────────────
+    ConversationType:
+      type: string
+      enum: [direct, group]
+    MessageSource:
+      type: string
+      enum: [user, impersonation, ai, system]
+    MessageContentType:
+      type: string
+      enum: [text, image, file, system]
+    GroupSummary:
+      type: object
+      required: [id, name, member_count, owner_id]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        avatar_url: {type: [string, 'null'], format: uri}
+        member_count: {type: integer}
+        owner_id: {type: string, format: uuid}
+        deleted_at: {type: [string, 'null'], format: date-time}
+    LastMessagePreview:
+      type: object
+      required: [id, seq, sender_id, content_type, source, deleted, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        seq: {type: integer, format: int64}
+        sender_id: {type: [string, 'null'], format: uuid}
+        sender_display_name: {type: [string, 'null']}
+        content_type: {$ref: '#/components/schemas/MessageContentType'}
+        source: {$ref: '#/components/schemas/MessageSource'}
+        content_preview: {type: [string, 'null'], description: 文本截断（≤ 100 字符）；图片/文件为占位描述；撤回为 null}
+        deleted: {type: boolean}
+        created_at: {type: string, format: date-time}
+    Conversation:
+      type: object
+      required: [id, type, last_seq, last_read_seq, unread_count, is_pinned, is_muted, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        type: {$ref: '#/components/schemas/ConversationType'}
+        peer:
+          description: 直接会话的对方（头像可能为墓碑态）
+          oneOf:
+            - {$ref: '#/components/schemas/UserSummary'}
+            - {type: 'null'}
+        group:
+          oneOf:
+            - {$ref: '#/components/schemas/GroupSummary'}
+            - {type: 'null'}
+        last_seq: {type: integer, format: int64}
+        last_read_seq: {type: integer, format: int64}
+        cleared_before_seq: {type: integer, format: int64}
+        unread_count: {type: integer, minimum: 0}
+        is_pinned: {type: boolean}
+        is_muted: {type: boolean}
+        last_message:
+          oneOf:
+            - {$ref: '#/components/schemas/LastMessagePreview'}
+            - {type: 'null'}
+        last_message_at: {type: [string, 'null'], format: date-time}
+        can_send: {type: boolean, description: 当前用户是否可发送（非好友/群解散/对方注销/被禁言时为 false）}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    ConversationListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Conversation'}
+        next_cursor: {type: [string, 'null']}
+        has_more: {type: boolean}
+    CreateConversationRequest:
+      type: object
+      required: [type, peer_user_id]
+      properties:
+        type: {type: string, const: direct}
+        peer_user_id: {type: string, format: uuid}
+    UpdateConversationRequest:
+      type: object
+      properties:
+        is_pinned: {type: boolean}
+        is_muted: {type: boolean}
+    ReadRequest:
+      type: object
+      required: [seq]
+      properties:
+        seq: {type: integer, format: int64, minimum: 0}
+    ReadStateMember:
+      type: object
+      required: [user_id, last_read_seq]
+      properties:
+        user_id: {type: string, format: uuid}
+        last_read_seq: {type: integer, format: int64}
+        left_at: {type: [string, 'null'], format: date-time}
+    ReadStateResponse:
+      type: object
+      required: [conversation_id, last_seq, members]
+      properties:
+        conversation_id: {type: string, format: uuid}
+        last_seq: {type: integer, format: int64}
+        members:
+          type: array
+          items: {$ref: '#/components/schemas/ReadStateMember'}
+    MessageAttachment:
+      type: object
+      required: [id, purpose, mime_type, size_bytes, url, url_expires_at]
+      properties:
+        id: {type: string, format: uuid, description: attachment_id}
+        purpose: {type: string, enum: [chat_image, chat_file, avatar, moment_image]}
+        filename: {type: string}
+        mime_type: {type: string}
+        size_bytes: {type: integer, format: int64}
+        width: {type: [integer, 'null']}
+        height: {type: [integer, 'null']}
+        url: {type: [string, 'null'], format: uri, description: 签名下载地址（1 小时有效）}
+        url_expires_at: {type: [string, 'null'], format: date-time}
+    Message:
+      type: object
+      required: [id, conversation_id, seq, client_msg_id, sender, source, content_type, attachments, mentions, meta, deleted, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        conversation_id: {type: string, format: uuid}
+        group_id: {type: [string, 'null'], format: uuid, description: 非空=该消息发生在该群（追溯用）}
+        seq: {type: integer, format: int64}
+        client_msg_id: {type: string, format: uuid}
+        sender:
+          description: 发送者摘要；系统消息为 null
+          oneOf:
+            - {$ref: '#/components/schemas/UserSummary'}
+            - {type: 'null'}
+        sender_id: {type: [string, 'null'], format: uuid}
+        source: {$ref: '#/components/schemas/MessageSource'}
+        actor_id: {type: [string, 'null'], format: uuid, description: 'impersonation=创建者；user=发送者；ai/system=null'}
+        content_type: {$ref: '#/components/schemas/MessageContentType'}
+        content:
+          type: [string, 'null']
+          description: 'text 为正文；image/file 为可选说明；system 为系统事件文本；撤回后为 null'
+        attachments:
+          type: array
+          items: {$ref: '#/components/schemas/MessageAttachment'}
+        reply_to_message_id: {type: [string, 'null'], format: uuid}
+        mentions:
+          type: array
+          items: {type: string, format: uuid}
+        meta:
+          type: object
+          additionalProperties: true
+          description: 'AI: {run_id, model, latency_ms}；impersonation: {impersonated_by}；system: {event, ...}'
+        edited_at: {type: [string, 'null'], format: date-time}
+        deleted: {type: boolean}
+        deleted_at: {type: [string, 'null'], format: date-time}
+        created_at: {type: string, format: date-time}
+    MessageListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          description: 按 seq 倒序（最新在前）
+          items: {$ref: '#/components/schemas/Message'}
+        next_before_seq: {type: [integer, 'null'], format: int64}
+        next_after_seq: {type: [integer, 'null'], format: int64}
+        has_more: {type: boolean}
+    SendMessageRequest:
+      type: object
+      required: [client_msg_id, content_type]
+      properties:
+        client_msg_id: {type: string, format: uuid, description: 客户端生成，幂等键}
+        content_type: {type: string, enum: [text, image, file]}
+        content: {type: [string, 'null'], maxLength: 4000}
+        attachment_ids:
+          type: array
+          maxItems: 9
+          items: {type: string, format: uuid}
+        reply_to_message_id: {type: [string, 'null'], format: uuid}
+        mentions:
+          type: array
+          maxItems: 20
+          items: {type: string, format: uuid}
+
+    # ───────────── Groups ─────────────
+    CreateGroupRequest:
+      type: object
+      required: [name, member_ids]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 64}
+        member_ids:
+          type: array
+          minItems: 1
+          maxItems: 499
+          uniqueItems: true
+          items: {type: string, format: uuid}
+        avatar_attachment_id: {type: [string, 'null'], format: uuid}
+    UpdateGroupRequest:
+      type: object
+      properties:
+        name: {type: string, minLength: 1, maxLength: 64}
+        avatar_attachment_id: {type: [string, 'null'], format: uuid}
+        announcement: {type: string, maxLength: 500}
+    Group:
+      type: object
+      required: [id, conversation_id, name, owner_id, announcement, max_members, member_count, my_role, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        conversation_id: {type: string, format: uuid}
+        name: {type: string}
+        avatar_url: {type: [string, 'null'], format: uri}
+        owner_id: {type: string, format: uuid}
+        announcement: {type: string}
+        max_members: {type: integer}
+        member_count: {type: integer}
+        my_role: {type: string, enum: [owner, admin, member]}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        deleted_at: {type: [string, 'null'], format: date-time}
+    GroupListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Group'}
+        next_cursor: {type: [string, 'null']}
+        has_more: {type: boolean}
+    GroupMember:
+      type: object
+      required: [group_id, user, role, joined_at]
+      properties:
+        group_id: {type: string, format: uuid}
+        user: {$ref: '#/components/schemas/UserSummary'}
+        role: {type: string, enum: [owner, admin, member]}
+        group_nickname: {type: [string, 'null']}
+        muted_until: {type: [string, 'null'], format: date-time}
+        joined_at: {type: string, format: date-time}
+        left_at: {type: [string, 'null'], format: date-time}
+    GroupMemberListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/GroupMember'}
+        next_cursor: {type: [string, 'null']}
+        has_more: {type: boolean}
+    AddGroupMembersRequest:
+      type: object
+      required: [user_ids]
+      properties:
+        user_ids:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          items: {type: string, format: uuid}
+    AddGroupMembersResponse:
+      type: object
+      required: [group_id, added, skipped, member_count]
+      properties:
+        group_id: {type: string, format: uuid}
+        added:
+          type: array
+          items: {type: string, format: uuid}
+        skipped:
+          type: array
+          items: {type: string, format: uuid}
+        member_count: {type: integer}
+    UpdateGroupMemberRequest:
+      type: object
+      properties:
+        role:
+          type: string
+          enum: [admin, member, owner]
+          description: 'owner 仅可由当前 owner 转让；admin/member 仅 owner 可设置'
+        group_nickname: {type: [string, 'null'], maxLength: 32}
+        muted_until: {type: [string, 'null'], format: date-time}
+
+    # ───────────── Moments ─────────────
+    MomentMediaInput:
+      type: object
+      required: [attachment_id]
+      properties:
+        attachment_id: {type: string, format: uuid}
+        width: {type: [integer, 'null']}
+        height: {type: [integer, 'null']}
+    MomentMedia:
+      type: object
+      required: [attachment_id, position, url, url_expires_at]
+      properties:
+        attachment_id: {type: string, format: uuid}
+        position: {type: integer, minimum: 0, maximum: 8}
+        url: {type: [string, 'null'], format: uri}
+        url_expires_at: {type: [string, 'null'], format: date-time}
+        width: {type: [integer, 'null']}
+        height: {type: [integer, 'null']}
+    Moment:
+      type: object
+      required: [id, author, content, visibility, media, like_count, comment_count, liked_by_me, is_mine, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        author: {$ref: '#/components/schemas/UserSummary'}
+        content: {type: string}
+        visibility: {type: string, enum: [friends, public]}
+        media:
+          type: array
+          items: {$ref: '#/components/schemas/MomentMedia'}
+        like_count: {type: integer, minimum: 0}
+        comment_count: {type: integer, minimum: 0}
+        liked_by_me: {type: boolean}
+        is_mine: {type: boolean}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    CreateMomentRequest:
+      type: object
+      properties:
+        content: {type: [string, 'null'], maxLength: 2000}
+        media:
+          type: array
+          maxItems: 9
+          items: {$ref: '#/components/schemas/MomentMediaInput'}
+        visibility:
+          type: string
+          enum: [friends, public]
+          default: friends
+      description: content 与 media 至少提供其一
+    MomentListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Moment'}
+        next_cursor: {type: [string, 'null']}
+        has_more: {type: boolean}
+    MomentLikeResponse:
+      type: object
+      required: [moment_id, liked_by_me, like_count]
+      properties:
+        moment_id: {type: string, format: uuid}
+        liked_by_me: {type: boolean}
+        like_count: {type: integer, minimum: 0}
+    MomentComment:
+      type: object
+      required: [id, moment_id, author, deleted, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        moment_id: {type: string, format: uuid}
+        author: {$ref: '#/components/schemas/UserSummary'}
+        content: {type: [string, 'null'], description: 已删除评论为 null 或空串（deleted=true）}
+        reply_to_comment_id: {type: [string, 'null'], format: uuid}
+        deleted: {type: boolean}
+        created_at: {type: string, format: date-time}
+        deleted_at: {type: [string, 'null'], format: date-time}
+    CreateCommentRequest:
+      type: object
+      required: [content]
+      properties:
+        content: {type: string, minLength: 1, maxLength: 500}
+        reply_to_comment_id: {type: [string, 'null'], format: uuid}
+    MomentCommentListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/MomentComment'}
+        next_cursor: {type: [string, 'null']}
+        has_more: {type: boolean}
+
+    # ───────────── Media ─────────────
+    AttachmentPurpose:
+      type: string
+      enum: [chat_image, chat_file, avatar, moment_image]
+    CreateUploadRequest:
+      type: object
+      required: [purpose, filename, mime_type, size_bytes]
+      properties:
+        purpose: {$ref: '#/components/schemas/AttachmentPurpose'}
+        filename: {type: string, minLength: 1, maxLength: 255}
+        mime_type: {type: string}
+        size_bytes: {type: integer, format: int64, minimum: 1}
+        sha256: {type: [string, 'null'], pattern: '^[0-9a-f]{64}$'}
+    UploadHeader:
+      type: object
+      required: [name, value]
+      properties:
+        name: {type: string}
+        value: {type: string}
+    CreateUploadResponse:
+      type: object
+      required: [attachment_id, upload_url, method, headers, expires_at]
+      properties:
+        attachment_id: {type: string, format: uuid}
+        upload_url: {type: string, format: uri}
+        method: {type: string, const: PUT}
+        headers:
+          type: array
+          items: {$ref: '#/components/schemas/UploadHeader'}
+        expires_at: {type: string, format: date-time}
+    CompleteUploadRequest:
+      type: object
+      properties:
+        width: {type: [integer, 'null']}
+        height: {type: [integer, 'null']}
+        sha256: {type: [string, 'null'], pattern: '^[0-9a-f]{64}$'}
+    Attachment:
+      type: object
+      required: [id, purpose, filename, mime_type, size_bytes, status, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        purpose: {$ref: '#/components/schemas/AttachmentPurpose'}
+        filename: {type: string}
+        mime_type: {type: string}
+        size_bytes: {type: integer, format: int64}
+        width: {type: [integer, 'null']}
+        height: {type: [integer, 'null']}
+        status: {type: string, enum: [pending, ready, deleted]}
+        url: {type: [string, 'null'], format: uri}
+        url_expires_at: {type: [string, 'null'], format: date-time}
+        created_at: {type: string, format: date-time}
+
+    # ───────────── Virtual Contacts ─────────────
+    GroupReplyMode:
+      type: string
+      enum: [mention_only, all]
+      description: 群聊回复模式：仅被 @ 时回复 / 群内任意真人消息都回复
+    PolicyValues:
+      type: object
+      required: [auto_reply, allow_tools]
+      properties:
+        auto_reply: {type: boolean}
+        allow_tools: {type: boolean}
+    FriendPolicyValues:
+      type: object
+      description: 按好友覆盖；null 或省略表示继承默认策略
+      properties:
+        auto_reply: {type: [boolean, 'null']}
+        allow_tools: {type: [boolean, 'null']}
+    CreateVirtualContactRequest:
+      type: object
+      required: [display_name, persona]
+      properties:
+        display_name: {type: string, minLength: 1, maxLength: 32}
+        avatar_attachment_id: {type: [string, 'null'], format: uuid}
+        bio: {type: string, maxLength: 200}
+        persona: {type: string, minLength: 1, maxLength: 8000}
+        tagline: {type: string, maxLength: 80}
+        greeting: {type: string, maxLength: 500}
+        group_reply_mode: {$ref: '#/components/schemas/GroupReplyMode'}
+        policy: {$ref: '#/components/schemas/PolicyValues'}
+    UpdateVirtualContactRequest:
+      type: object
+      properties:
+        display_name: {type: string, minLength: 1, maxLength: 32}
+        avatar_attachment_id: {type: [string, 'null'], format: uuid}
+        bio: {type: string, maxLength: 200}
+        persona: {type: string, minLength: 1, maxLength: 8000}
+        tagline: {type: string, maxLength: 80}
+        greeting: {type: string, maxLength: 500}
+        group_reply_mode: {$ref: '#/components/schemas/GroupReplyMode'}
+    VirtualContact:
+      type: object
+      required: [user, is_owner, tagline, greeting, group_reply_mode, created_at, updated_at]
+      properties:
+        user: {$ref: '#/components/schemas/UserSummary'}
+        owner_id: {type: [string, 'null'], format: uuid, description: 仅 owner 视图返回，否则为 null}
+        persona: {type: [string, 'null'], description: 仅 owner 视图返回}
+        distilled_persona: {type: [string, 'null'], description: 仅 owner 视图返回}
+        tagline: {type: string}
+        greeting: {type: string}
+        group_reply_mode: {$ref: '#/components/schemas/GroupReplyMode'}
+        is_owner: {type: boolean, description: 当前登录用户是否为创建者}
+        policy:
+          description: 默认策略（仅 owner 视图返回，否则为 null）
+          oneOf:
+            - {$ref: '#/components/schemas/PolicyValues'}
+            - {type: 'null'}
+        distilling: {type: boolean, description: 是否有运行中的蒸馏任务（仅 owner）}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    VirtualContactListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/VirtualContact'}
+        next_cursor: {type: [string, 'null']}
+        has_more: {type: boolean}
+    FriendPolicy:
+      type: object
+      required: [friend, auto_reply, allow_tools, effective_auto_reply, effective_allow_tools, updated_at]
+      properties:
+        friend: {$ref: '#/components/schemas/UserSummary'}
+        auto_reply: {type: [boolean, 'null'], description: 'null=继承默认'}
+        allow_tools: {type: [boolean, 'null']}
+        effective_auto_reply: {type: boolean}
+        effective_allow_tools: {type: boolean}
+        updated_at: {type: string, format: date-time}
+    PoliciesResponse:
+      type: object
+      required: [contact_id, default, overrides]
+      properties:
+        contact_id: {type: string, format: uuid}
+        default: {$ref: '#/components/schemas/PolicyValues'}
+        overrides:
+          type: array
+          items: {$ref: '#/components/schemas/FriendPolicy'}
+    ImpersonateRequest:
+      type: object
+      required: [client_msg_id, conversation_id, content_type]
+      properties:
+        client_msg_id: {type: string, format: uuid, description: 幂等键（与 sent message 绑定）}
+        conversation_id: {type: string, format: uuid}
+        content_type: {type: string, enum: [text, image, file]}
+        content: {type: [string, 'null'], maxLength: 4000}
+        attachment_ids:
+          type: array
+          maxItems: 9
+          items: {type: string, format: uuid}
+        reply_to_message_id: {type: [string, 'null'], format: uuid}
+    MemorySource:
+      type: string
+      enum: [manual, impersonation, ai]
+      description: 记忆来源；人格蒸馏只读 impersonation
+    Memory:
+      type: object
+      required: [id, contact_id, content, source, importance, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        contact_id: {type: string, format: uuid}
+        content: {type: string}
+        source: {$ref: '#/components/schemas/MemorySource'}
+        importance: {type: integer, minimum: 1, maximum: 5}
+        source_message_id: {type: [string, 'null'], format: uuid}
+        source_conversation_id: {type: [string, 'null'], format: uuid}
+        source_group_id: {type: [string, 'null'], format: uuid, description: 仅追溯这句话在哪说的；不做记忆分区}
+        created_by: {type: [string, 'null'], format: uuid}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    MemoryListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Memory'}
+        next_cursor: {type: [string, 'null']}
+        has_more: {type: boolean}
+    CreateMemoryRequest:
+      type: object
+      required: [content]
+      properties:
+        content: {type: string, minLength: 1, maxLength: 1000}
+        importance: {type: integer, minimum: 1, maximum: 5, default: 3}
+    ClearMemoriesResponse:
+      type: object
+      required: [contact_id, deleted_count, cleared_at]
+      properties:
+        contact_id: {type: string, format: uuid}
+        deleted_count: {type: integer, minimum: 0}
+        cleared_at: {type: string, format: date-time}
+        source: {type: [string, 'null'], enum: [manual, impersonation, ai, null], description: 本次清空的来源范围；null=全部}
+    DistillationStatus:
+      type: string
+      enum: [pending, running, succeeded, failed]
+    CreateDistillationRequest:
+      type: object
+      properties:
+        mode: {type: string, enum: [preview, apply], default: preview}
+    ApplyDistillationRequest:
+      type: object
+      properties:
+        mode: {type: string, enum: [replace], default: replace}
+    Distillation:
+      type: object
+      required: [id, contact_id, requested_by, mode, status, message_count, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        contact_id: {type: string, format: uuid}
+        requested_by: {type: string, format: uuid}
+        mode: {type: string, enum: [preview, apply]}
+        status: {$ref: '#/components/schemas/DistillationStatus'}
+        message_count: {type: integer, description: 参与蒸馏的 impersonation 文字消息条数}
+        result_persona: {type: [string, 'null'], maxLength: 4000}
+        error_code: {type: [string, 'null']}
+        applied_at: {type: [string, 'null'], format: date-time}
+        created_at: {type: string, format: date-time}
+        started_at: {type: [string, 'null'], format: date-time}
+        finished_at: {type: [string, 'null'], format: date-time}
+    DistillationListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Distillation'}
+        next_cursor: {type: [string, 'null']}
+        has_more: {type: boolean}
+    VcRunStatus:
+      type: string
+      enum: [pending, running, succeeded, failed, cancelled]
+    VcRun:
+      type: object
+      required: [id, contact_id, conversation_id, trigger_message_ids, status, allow_tools_snapshot, auto_reply_snapshot, group_reply_mode_snapshot, prompt_tokens, completion_tokens, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        contact_id: {type: string, format: uuid}
+        conversation_id: {type: string, format: uuid}
+        group_id: {type: [string, 'null'], format: uuid}
+        trigger_message_ids:
+          type: array
+          items: {type: string, format: uuid}
+        status: {$ref: '#/components/schemas/VcRunStatus'}
+        allow_tools_snapshot: {type: boolean}
+        auto_reply_snapshot: {type: boolean}
+        group_reply_mode_snapshot: {$ref: '#/components/schemas/GroupReplyMode'}
+        model: {type: [string, 'null']}
+        prompt_tokens: {type: integer, minimum: 0}
+        completion_tokens: {type: integer, minimum: 0}
+        output_message_id: {type: [string, 'null'], format: uuid}
+        error_code: {type: [string, 'null']}
+        error_message: {type: [string, 'null']}
+        created_at: {type: string, format: date-time}
+        started_at: {type: [string, 'null'], format: date-time}
+        finished_at: {type: [string, 'null'], format: date-time}
+    VcRunListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/VcRun'}
+        next_cursor: {type: [string, 'null']}
+        has_more: {type: boolean}
+    VcRunEventKind:
+      type: string
+      enum: [status, thought, llm_request, llm_response, tool_call, tool_result, error, final]
+    VcRunEvent:
+      type: object
+      required: [run_id, seq, kind, payload, created_at]
+      properties:
+        run_id: {type: string, format: uuid}
+        seq: {type: integer, minimum: 1}
+        kind: {$ref: '#/components/schemas/VcRunEventKind'}
+        payload:
+          type: object
+          additionalProperties: true
+          description: |
+            按 kind 约定（已脱敏，不含密钥）：
+            - thought: {text}
+            - llm_request: {model, message_count, tools[]}
+            - llm_response: {finish_reason, usage:{prompt_tokens, completion_tokens}}
+            - tool_call: {id, tool, args}
+            - tool_result: {id, tool, ok, output, duration_ms}
+            - error: {code, message, retryable}
+            - final: {text}
+        created_at: {type: string, format: date-time}
+    VcRunEventListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/VcRunEvent'}
+        next_after_seq: {type: [integer, 'null']}
+        has_more: {type: boolean}
+    SandboxStatusEnum:
+      type: string
+      enum: [not_created, starting, running, stopped, failed, removed]
+    SandboxLogStream:
+      type: string
+      enum: [stdout, stderr, exec, pi, system]
+    SandboxStatus:
+      type: object
+      required: [contact_id, container_name, status, idle_timeout_seconds]
+      properties:
+        contact_id: {type: string, format: uuid}
+        session_id: {type: [string, 'null'], format: uuid}
+        container_name: {type: string, description: 'zakchat-vc-{contact_id}'}
+        image: {type: [string, 'null']}
+        status: {$ref: '#/components/schemas/SandboxStatusEnum'}
+        stop_reason: {type: [string, 'null'], enum: [idle, manual, restart, contact_deleted, image_upgrade, error, null]}
+        started_at: {type: [string, 'null'], format: date-time}
+        last_active_at: {type: [string, 'null'], format: date-time}
+        stopped_at: {type: [string, 'null'], format: date-time}
+        idle_timeout_seconds: {type: integer, description: 空闲自动停止秒数（默认 900）}
+    SandboxLog:
+      type: object
+      required: [id, contact_id, stream, content, created_at]
+      properties:
+        id: {type: integer, format: int64}
+        contact_id: {type: string, format: uuid}
+        session_id: {type: [string, 'null'], format: uuid}
+        run_id: {type: [string, 'null'], format: uuid}
+        stream: {$ref: '#/components/schemas/SandboxLogStream'}
+        content: {type: string}
+        exit_code: {type: [integer, 'null']}
+        exec_id: {type: [string, 'null'], format: uuid}
+        created_at: {type: string, format: date-time}
+    SandboxLogListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/SandboxLog'}
+        next_cursor: {type: [string, 'null'], description: 上一批最后一条的 id（字符串形式），作为下次 after_id}
+        has_more: {type: boolean}
+    SandboxExecRequest:
+      type: object
+      required: [command]
+      properties:
+        command: {type: string, minLength: 1, maxLength: 2000}
+        timeout_ms: {type: integer, minimum: 100, maximum: 30000, default: 30000}
+    SandboxExecResponse:
+      type: object
+      required: [exec_id, session_id, exit_code, timed_out, duration_ms, stdout, stderr, truncated]
+      properties:
+        exec_id: {type: string, format: uuid}
+        session_id: {type: string, format: uuid}
+        exit_code: {type: integer, description: 超时为 124}
+        timed_out: {type: boolean}
+        duration_ms: {type: integer, minimum: 0}
+        stdout: {type: string, description: 截断上限 64KB}
+        stderr: {type: string, description: 截断上限 64KB}
+        truncated: {type: boolean}
+
+    # ───────────── Sync ─────────────
+    SyncEventKind:
+      type: string
+      enum:
+        - message.new
+        - message.updated
+        - message.deleted
+        - conversation.updated
+        - conversation.removed
+        - conversation.read
+        - friend.requested
+        - friend.accepted
+        - friend.rejected
+        - friend.removed
+        - group.updated
+        - group.dissolved
+        - group.member.joined
+        - group.member.left
+        - group.member.updated
+        - moment.new
+        - moment.deleted
+        - moment.liked
+        - moment.unliked
+        - moment.comment.created
+        - moment.comment.deleted
+        - virtual_contact.updated
+        - virtual_contact.deleted
+        - virtual_contact.policy_updated
+        - virtual_contact.memory.updated
+        - virtual_contact.run.updated
+        - virtual_contact.sandbox.updated
+        - sync.reset
+    SyncEvent:
+      type: object
+      required: [id, kind, entity_type, payload, created_at]
+      properties:
+        id: {type: integer, format: int64, description: 每用户单调递增的事件 id（游标）}
+        kind: {$ref: '#/components/schemas/SyncEventKind'}
+        entity_type:
+          type: string
+          enum: [message, conversation, user, group, moment, comment, virtual_contact, run, sandbox, system]
+        entity_id: {type: [string, 'null'], format: uuid}
+        conversation_id: {type: [string, 'null'], format: uuid}
+        payload:
+          type: object
+          additionalProperties: true
+          description: 结构见 docs/data-model.md §3.6 事件 payload 约定
+        created_at: {type: string, format: date-time}
+    SyncEventsResponse:
+      type: object
+      required: [items, next_cursor, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/SyncEvent'}
+        next_cursor: {type: integer, format: int64, description: 本批最后一条事件 id；无事件时等于请求 cursor}
+        has_more: {type: boolean}
+    BootstrapResponse:
+      type: object
+      required: [cursor, me, devices, friends, conversations, owned_virtual_contacts, server_time]
+      properties:
+        cursor: {type: integer, format: int64, description: 初始同步游标（该用户 sync_events 当前最大 id）}
+        me: {$ref: '#/components/schemas/Me'}
+        devices:
+          type: array
+          items: {$ref: '#/components/schemas/Device'}
+        friends:
+          type: array
+          items: {$ref: '#/components/schemas/FriendItem'}
+        conversations:
+          type: array
+          items: {$ref: '#/components/schemas/Conversation'}
+        owned_virtual_contacts:
+          type: array
+          items: {$ref: '#/components/schemas/VirtualContact'}
+        server_time: {type: string, format: date-time}
+

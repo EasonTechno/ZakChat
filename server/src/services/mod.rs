@@ -138,11 +138,22 @@ pub async fn user_summaries(
         attachments.into_iter().map(|a| (a.id, a)).collect();
     let mut map = HashMap::new();
     for user in users {
-        let signed = user
+        let mut signed = user
             .avatar_attachment_id
             .and_then(|id| attachment_map.get(&id))
             .map(|a| sign_attachment(state, a))
             .unwrap_or((None, None));
+        // Fallback to a directly configured avatar URL (PATCH /me avatar_url).
+        if signed.0.is_none() {
+            if let Some(url) = user
+                .avatar_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            {
+                signed = (Some(url.to_string()), None);
+            }
+        }
         map.insert(
             user.id,
             UserSummary {

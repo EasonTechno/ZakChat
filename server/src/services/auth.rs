@@ -8,25 +8,42 @@ use uuid::Uuid;
 use crate::auth::password::{hash_password, verify_password};
 use crate::error::{AppError, AppResult};
 use crate::models::user::{
-    Device, DeviceInput, DeviceView, ImCredentials, Relationship, Session, User, UserView,
+    Device, DeviceInput, DeviceView, ImCredentials, SelfUserView, Session, User,
 };
-use crate::services::user::build_user_view;
+use crate::services::user::build_self_user_view;
 use crate::state::AppState;
 use crate::validation::{
-    validate_device_id, validate_display_name, validate_password, validate_username,
+    email_domain, normalize_email, validate_device_id, validate_display_name, validate_password,
+    validate_username,
 };
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RegisterRequest {
-    pub username: String,
+    /// Email-first registration (mainstream domain allowlist, lowercase
+    /// normalized). At least one of `email` / legacy `username` is required.
+    #[serde(default)]
+    pub email: Option<String>,
+    /// Legacy username registration (kept for backward compatibility).
+    #[serde(default)]
+    pub username: Option<String>,
     pub password: String,
-    pub display_name: String,
+    /// Optional; legacy username-only registration still requires it.
+    #[serde(default)]
+    pub display_name: Option<String>,
     pub device: DeviceInput,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LoginRequest {
-    pub identifier: String,
+    /// Email, username, or rain_id (kept for legacy clients).
+    #[serde(default)]
+    pub identifier: Option<String>,
+    /// Email shorthand accepted in addition to `identifier`.
+    #[serde(default)]
+    pub email: Option<String>,
+    /// Username shorthand accepted in addition to `identifier`.
+    #[serde(default)]
+    pub username: Option<String>,
     pub password: String,
     pub device: DeviceInput,
 }
@@ -54,7 +71,7 @@ pub struct TokenPairResponse {
     pub token_type: String,
     pub expires_in: i64,
     pub refresh_expires_in: i64,
-    pub user: UserView,
+    pub user: SelfUserView,
     pub im: ImCredentials,
     pub device: DeviceView,
 }
@@ -128,7 +145,7 @@ async fn issue_pair(
         user_agent: None,
     };
     state.repos.users.create_session(session).await?;
-    let user_view = build_user_view(state, user, Relationship::SelfUser).await?;
+    let user_view = build_self_user_view(state, user).await?;
     let im = ImCredentials {
         im_user_id: im_id,
         token: im_token,
@@ -149,11 +166,25 @@ async fn issue_pair(
     })
 }
 
-async fn generate_rain_id(state: &AppState, username: &str) -> AppResult<String> {
-    if (4..=24).contains(&username.len())
-        && state.repos.users.find_by_rain_id(username).await?.is_none()
-    {
-        return Ok(username.to_string());
+async fn generate_rain_id(state: &AppState, preferred: Option<&str>) -> AppResult<String> {
+    if let Some(raw) = preferred {
+        let candidate: String = raw
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')
+            .take(24)
+            .collect();
+        if (4..=24).contains(&candidate.len())
+            && state
+                .repos
+                .users
+                .find_by_rain_id(&candidate)
+                .await?
+                .is_none()
+        {
+            return Ok(candidate);
+        }
     }
     for _ in 0..8 {
         let suffix = hex::encode(rand::random::<[u8; 5]>());
@@ -174,30 +205,98 @@ async fn generate_rain_id(state: &AppState, username: &str) -> AppResult<String>
 }
 
 pub async fn register(state: &AppState, req: RegisterRequest) -> AppResult<TokenPairResponse> {
-    let username = validate_username(&req.username)?;
-    validate_password(&req.password)?;
-    let display_name = validate_display_name(&req.display_name)?;
-    validate_device_id(&req.device.device_id)?;
-    if state
-        .repos
-        .users
-        .find_by_username(&username)
-        .await?
-        .is_some()
-    {
-        return Err(AppError::conflict("username_taken", "用户名已被占用"));
+    let email_input = req
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let username_input = req
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if email_input.is_none() && username_input.is_none() {
+        return Err(AppError::validation("email", "email 或 username 必填"));
     }
-    let rain_id = generate_rain_id(state, &username).await?;
+    validate_password(&req.password)?;
+    validate_device_id(&req.device.device_id)?;
+
+    let email = match email_input {
+        Some(raw) => {
+            let email = normalize_email(raw)?;
+            let domain = email_domain(&email);
+            if !state
+                .config
+                .auth_email_domains
+                .iter()
+                .any(|allowed| allowed == domain)
+            {
+                return Err(AppError::bad_request_code(
+                    "email_domain_not_allowed",
+                    format!(
+                        "仅支持主流邮箱域名（{}）",
+                        state.config.auth_email_domains.join("、")
+                    ),
+                ));
+            }
+            Some(email)
+        }
+        None => None,
+    };
+
+    let username = match username_input {
+        Some(raw) => {
+            let username = validate_username(raw)?;
+            if state
+                .repos
+                .users
+                .find_by_username(&username)
+                .await?
+                .is_some()
+            {
+                return Err(AppError::conflict("username_taken", "用户名已被占用"));
+            }
+            Some(username)
+        }
+        None => None,
+    };
+
+    let display_name = match req.display_name.as_deref() {
+        Some(raw) if raw.trim().is_empty() && email.is_some() => String::new(),
+        Some(raw) => validate_display_name(raw)?,
+        None if email.is_some() => String::new(),
+        None => {
+            return Err(AppError::validation(
+                "display_name",
+                "display_name 长度必须在 1-32 之间",
+            ));
+        }
+    };
+
+    if let Some(email) = &email {
+        if state.repos.users.find_by_email(email).await?.is_some() {
+            return Err(AppError::conflict("email_taken", "邮箱已被注册"));
+        }
+    }
+
+    let rain_seed = username.clone().or_else(|| {
+        email
+            .as_ref()
+            .and_then(|e| e.split_once('@'))
+            .map(|(local, _)| local.to_string())
+    });
+    let rain_id = generate_rain_id(state, rain_seed.as_deref()).await?;
     let password_hash = hash_password(req.password).await?;
     let now = Utc::now();
     let user = User {
         id: Uuid::new_v4(),
         rain_id,
-        username: Some(username),
-        email: None,
+        username,
+        email,
         password_hash: Some(password_hash),
         display_name,
         avatar_attachment_id: None,
+        avatar_url: None,
         bio: String::new(),
         is_virtual: false,
         owner_id: None,
@@ -214,17 +313,34 @@ pub async fn register(state: &AppState, req: RegisterRequest) -> AppResult<Token
 
 pub async fn login(state: &AppState, req: LoginRequest) -> AppResult<TokenPairResponse> {
     let now = Utc::now();
-    let identifier = req.identifier.trim();
-    if identifier.is_empty() || req.password.is_empty() {
+    let raw_identifier = req
+        .identifier
+        .as_deref()
+        .or(req.email.as_deref())
+        .or(req.username.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(raw_identifier) = raw_identifier else {
+        return Err(AppError::unauthorized_code(
+            "invalid_credentials",
+            "账号或密码错误",
+        ));
+    };
+    if req.password.is_empty() {
         return Err(AppError::unauthorized_code(
             "invalid_credentials",
             "账号或密码错误",
         ));
     }
-    let mut user = state.repos.users.find_by_username(identifier).await?;
-    if user.is_none() {
-        user = state.repos.users.find_by_rain_id(identifier).await?;
-    }
+    let normalized = raw_identifier.to_ascii_lowercase();
+    let user = if normalized.contains('@') {
+        state.repos.users.find_by_email(&normalized).await?
+    } else {
+        match state.repos.users.find_by_username(&normalized).await? {
+            Some(user) => Some(user),
+            None => state.repos.users.find_by_rain_id(&normalized).await?,
+        }
+    };
     let Some(user) = user else {
         return Err(AppError::unauthorized_code(
             "invalid_credentials",

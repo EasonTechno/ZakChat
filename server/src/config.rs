@@ -45,6 +45,9 @@ pub struct Config {
     /// Dev/P1 convenience: newly registered users become Elite so they can
     /// create virtual contacts. Production keeps this false.
     pub register_grants_elite: bool,
+    /// Lowercase mainstream email domains accepted by register
+    /// (`AUTH_EMAIL_DOMAINS`, comma separated; defaults to DEFAULT_EMAIL_DOMAINS).
+    pub auth_email_domains: Vec<String>,
 
     /// Optional Redis for P2 execution queues (`zakchat:vc:trigger`, `zakchat:vc:distill`)
     /// and the per-contact distributed lock. Empty = process-local fallback.
@@ -176,6 +179,20 @@ impl Config {
             opt(vars, "VC_DISTILL_GROUP").unwrap_or_else(|| "vc-distill-workers".into());
 
         let register_grants_elite = parse_bool_or(vars, "REGISTER_GRANTS_ELITE", false)?;
+        let auth_email_domains: Vec<String> = match opt(vars, "AUTH_EMAIL_DOMAINS") {
+            Some(raw) => raw
+                .split([',', ' ', '\n'])
+                .map(|d| d.trim().trim_start_matches('@').to_ascii_lowercase())
+                .filter(|d| !d.is_empty())
+                .collect(),
+            None => crate::validation::DEFAULT_EMAIL_DOMAINS
+                .iter()
+                .map(|d| (*d).to_string())
+                .collect(),
+        };
+        if auth_email_domains.is_empty() {
+            bail!("AUTH_EMAIL_DOMAINS must contain at least one domain");
+        }
         let reply_worker_enabled = parse_bool_or(vars, "REPLY_WORKER_ENABLED", true)?;
         let reply_poll_interval_ms = parse_or(vars, "REPLY_POLL_INTERVAL_MS", 500u64)?;
         let reply_batch_size = parse_or(vars, "REPLY_BATCH_SIZE", 10i64)?;
@@ -285,6 +302,7 @@ impl Config {
             vc_distill_stream,
             vc_distill_group,
             register_grants_elite,
+            auth_email_domains,
             reply_worker_enabled,
             reply_poll_interval_ms,
             reply_batch_size,

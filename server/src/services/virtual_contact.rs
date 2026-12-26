@@ -233,6 +233,7 @@ pub async fn create_virtual_contact(
         password_hash: None,
         display_name,
         avatar_attachment_id,
+        avatar_url: None,
         bio,
         is_virtual: true,
         owner_id: Some(caller.id),

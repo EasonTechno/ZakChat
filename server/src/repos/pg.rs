@@ -20,7 +20,7 @@ use crate::repos::traits::*;
 use crate::repos::{GroupRepo, Repos};
 use crate::validation::canonical_pair;
 
-const U_COLS: &str = "id, rain_id, username, email, password_hash, display_name, avatar_attachment_id, bio, is_virtual, owner_id, is_elite, last_active_at, created_at, updated_at, deleted_at";
+const U_COLS: &str = "id, rain_id, username, email, password_hash, display_name, avatar_attachment_id, avatar_url, bio, is_virtual, owner_id, is_elite, last_active_at, created_at, updated_at, deleted_at";
 const DEV_COLS: &str = "user_id, device_id, platform, name, app_version, im_user_id, push_provider, push_token, push_enabled, last_seen_at, created_at, updated_at, revoked_at";
 const SES_COLS: &str = "id, user_id, device_id, family_id, refresh_token_hash, issued_at, expires_at, rotated_at, revoked_at, revoked_reason, replaced_by, ip, user_agent";
 const FR_COLS: &str = "id, requester_id, addressee_id, status, message, auto_accepted, created_at, updated_at, responded_at";
@@ -155,7 +155,7 @@ pub struct PgGroupRepo {
 #[async_trait]
 impl UserRepo for PgUserRepo {
     async fn create_user(&self, u: User) -> AppResult<User> {
-        let sql = format!("INSERT INTO users (id, rain_id, username, email, password_hash, display_name, avatar_attachment_id, bio, is_virtual, owner_id, is_elite, last_active_at, created_at, updated_at, deleted_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING {U_COLS}");
+        let sql = format!("INSERT INTO users (id, rain_id, username, email, password_hash, display_name, avatar_attachment_id, avatar_url, bio, is_virtual, owner_id, is_elite, last_active_at, created_at, updated_at, deleted_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING {U_COLS}");
         sqlx::query_as::<_, User>(&sql)
             .bind(u.id)
             .bind(&u.rain_id)
@@ -164,6 +164,7 @@ impl UserRepo for PgUserRepo {
             .bind(&u.password_hash)
             .bind(&u.display_name)
             .bind(u.avatar_attachment_id)
+            .bind(&u.avatar_url)
             .bind(&u.bio)
             .bind(u.is_virtual)
             .bind(u.owner_id)
@@ -174,7 +175,15 @@ impl UserRepo for PgUserRepo {
             .bind(u.deleted_at)
             .fetch_one(&self.pool)
             .await
-            .map_err(|e| map_unique(e, "username_taken", "用户名或 rain_id 已被占用"))
+            .map_err(|e| {
+                if let sqlx::Error::Database(db) = &e {
+                    let msg = db.message();
+                    if msg.contains("users_email_key") || msg.contains("(email)") {
+                        return AppError::conflict("email_taken", "邮箱已被注册");
+                    }
+                }
+                map_unique(e, "username_taken", "用户名或 rain_id 已被占用")
+            })
     }
     async fn find_user(&self, id: Uuid) -> AppResult<Option<User>> {
         Ok(
@@ -203,6 +212,14 @@ impl UserRepo for PgUserRepo {
         .fetch_optional(&self.pool)
         .await?)
     }
+    async fn find_by_email(&self, email: &str) -> AppResult<Option<User>> {
+        Ok(sqlx::query_as::<_, User>(&format!(
+            "SELECT {U_COLS} FROM users WHERE lower(email) = lower($1)"
+        ))
+        .bind(email.trim())
+        .fetch_optional(&self.pool)
+        .await?)
+    }
     async fn find_by_rain_id(&self, rain_id: &str) -> AppResult<Option<User>> {
         Ok(sqlx::query_as::<_, User>(&format!(
             "SELECT {U_COLS} FROM users WHERE rain_id = lower($1)"
@@ -217,10 +234,11 @@ impl UserRepo for PgUserRepo {
         display_name: String,
         bio: String,
         avatar_attachment_id: Option<Uuid>,
+        avatar_url: Option<String>,
         now: DateTime<Utc>,
     ) -> AppResult<Option<User>> {
-        Ok(sqlx::query_as::<_, User>(&format!("UPDATE users SET display_name=$2, bio=$3, avatar_attachment_id=$4, updated_at=$5 WHERE id=$1 AND deleted_at IS NULL RETURNING {U_COLS}"))
-            .bind(id).bind(display_name).bind(bio).bind(avatar_attachment_id).bind(now).fetch_optional(&self.pool).await?)
+        Ok(sqlx::query_as::<_, User>(&format!("UPDATE users SET display_name=$2, bio=$3, avatar_attachment_id=$4, avatar_url=$5, updated_at=$6 WHERE id=$1 AND deleted_at IS NULL RETURNING {U_COLS}"))
+            .bind(id).bind(display_name).bind(bio).bind(avatar_attachment_id).bind(avatar_url).bind(now).fetch_optional(&self.pool).await?)
     }
     async fn update_password_hash(
         &self,
@@ -496,7 +514,7 @@ impl FriendshipRepo for PgFriendshipRepo {
         Ok((rows, has_more))
     }
     async fn list_accepted_with_users(&self, user_id: Uuid) -> AppResult<Vec<(Friendship, User)>> {
-        let sql = "SELECT f.id, f.requester_id, f.addressee_id, f.status, f.message, f.auto_accepted, f.created_at, f.updated_at, f.responded_at, u.id AS u_id, u.rain_id AS u_rain_id, u.username AS u_username, u.email AS u_email, u.password_hash AS u_password_hash, u.display_name AS u_display_name, u.avatar_attachment_id AS u_avatar_attachment_id, u.bio AS u_bio, u.is_virtual AS u_is_virtual, u.owner_id AS u_owner_id, u.is_elite AS u_is_elite, u.last_active_at AS u_last_active_at, u.created_at AS u_created_at, u.updated_at AS u_updated_at, u.deleted_at AS u_deleted_at FROM friendships f JOIN users u ON u.id = CASE WHEN f.requester_id=$1 THEN f.addressee_id ELSE f.requester_id END WHERE (f.requester_id=$1 OR f.addressee_id=$1) AND f.status='accepted' ORDER BY lower(u.display_name), u.id".to_string();
+        let sql = "SELECT f.id, f.requester_id, f.addressee_id, f.status, f.message, f.auto_accepted, f.created_at, f.updated_at, f.responded_at, u.id AS u_id, u.rain_id AS u_rain_id, u.username AS u_username, u.email AS u_email, u.password_hash AS u_password_hash, u.display_name AS u_display_name, u.avatar_attachment_id AS u_avatar_attachment_id, u.avatar_url AS u_avatar_url, u.bio AS u_bio, u.is_virtual AS u_is_virtual, u.owner_id AS u_owner_id, u.is_elite AS u_is_elite, u.last_active_at AS u_last_active_at, u.created_at AS u_created_at, u.updated_at AS u_updated_at, u.deleted_at AS u_deleted_at FROM friendships f JOIN users u ON u.id = CASE WHEN f.requester_id=$1 THEN f.addressee_id ELSE f.requester_id END WHERE (f.requester_id=$1 OR f.addressee_id=$1) AND f.status='accepted' ORDER BY lower(u.display_name), u.id".to_string();
         #[derive(FromRow)]
         struct Row {
             id: Uuid,
@@ -515,6 +533,7 @@ impl FriendshipRepo for PgFriendshipRepo {
             u_password_hash: Option<String>,
             u_display_name: String,
             u_avatar_attachment_id: Option<Uuid>,
+            u_avatar_url: Option<String>,
             u_bio: String,
             u_is_virtual: bool,
             u_owner_id: Option<Uuid>,
@@ -551,6 +570,7 @@ impl FriendshipRepo for PgFriendshipRepo {
                         password_hash: r.u_password_hash,
                         display_name: r.u_display_name,
                         avatar_attachment_id: r.u_avatar_attachment_id,
+                        avatar_url: r.u_avatar_url,
                         bio: r.u_bio,
                         is_virtual: r.u_is_virtual,
                         owner_id: r.u_owner_id,
@@ -1210,7 +1230,7 @@ impl MomentRepo for PgMomentRepo {
         limit: i64,
         offset: i64,
     ) -> AppResult<(Vec<User>, bool)> {
-        let sql = "SELECT u.id, u.rain_id, u.username, u.email, u.password_hash, u.display_name, u.avatar_attachment_id, u.bio, u.is_virtual, u.owner_id, u.is_elite, u.last_active_at, u.created_at, u.updated_at, u.deleted_at FROM moment_likes l JOIN users u ON u.id=l.user_id WHERE l.moment_id=$1 ORDER BY l.created_at DESC, l.user_id LIMIT $2 OFFSET $3".to_string();
+        let sql = "SELECT u.id, u.rain_id, u.username, u.email, u.password_hash, u.display_name, u.avatar_attachment_id, u.avatar_url, u.bio, u.is_virtual, u.owner_id, u.is_elite, u.last_active_at, u.created_at, u.updated_at, u.deleted_at FROM moment_likes l JOIN users u ON u.id=l.user_id WHERE l.moment_id=$1 ORDER BY l.created_at DESC, l.user_id LIMIT $2 OFFSET $3".to_string();
         let mut rows = sqlx::query_as::<_, User>(&sql)
             .bind(moment_id)
             .bind(limit + 1)
@@ -1301,6 +1321,7 @@ struct VcRow {
     password_hash: Option<String>,
     display_name: String,
     avatar_attachment_id: Option<Uuid>,
+    avatar_url: Option<String>,
     bio: String,
     is_virtual: bool,
     owner_id: Option<Uuid>,
@@ -1330,6 +1351,7 @@ fn vc_pair(r: VcRow) -> (User, VirtualContact) {
             password_hash: r.password_hash,
             display_name: r.display_name,
             avatar_attachment_id: r.avatar_attachment_id,
+            avatar_url: r.avatar_url,
             bio: r.bio,
             is_virtual: r.is_virtual,
             owner_id: r.owner_id,
@@ -1353,13 +1375,13 @@ fn vc_pair(r: VcRow) -> (User, VirtualContact) {
         },
     )
 }
-const VC_SELECT: &str = "SELECT u.id, u.rain_id, u.username, u.email, u.password_hash, u.display_name, u.avatar_attachment_id, u.bio, u.is_virtual, u.owner_id, u.is_elite, u.last_active_at, u.created_at, u.updated_at, u.deleted_at, v.persona AS vc_persona, v.distilled_persona, v.tagline, v.greeting, v.group_reply_mode, v.sandbox_image, v.network_allowlist, v.created_at AS vc_created_at, v.updated_at AS vc_updated_at FROM virtual_contacts v JOIN users u ON u.id=v.user_id";
+const VC_SELECT: &str = "SELECT u.id, u.rain_id, u.username, u.email, u.password_hash, u.display_name, u.avatar_attachment_id, u.avatar_url, u.bio, u.is_virtual, u.owner_id, u.is_elite, u.last_active_at, u.created_at, u.updated_at, u.deleted_at, v.persona AS vc_persona, v.distilled_persona, v.tagline, v.greeting, v.group_reply_mode, v.sandbox_image, v.network_allowlist, v.created_at AS vc_created_at, v.updated_at AS vc_updated_at FROM virtual_contacts v JOIN users u ON u.id=v.user_id";
 
 #[async_trait]
 impl VirtualContactRepo for PgVirtualContactRepo {
     async fn create_bundle(&self, b: NewVirtualContactBundle) -> AppResult<()> {
         let mut tx = self.pool.begin().await?;
-        let usql = "INSERT INTO users (id, rain_id, username, email, password_hash, display_name, avatar_attachment_id, bio, is_virtual, owner_id, is_elite, last_active_at, created_at, updated_at, deleted_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)".to_string();
+        let usql = "INSERT INTO users (id, rain_id, username, email, password_hash, display_name, avatar_attachment_id, avatar_url, bio, is_virtual, owner_id, is_elite, last_active_at, created_at, updated_at, deleted_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)".to_string();
         sqlx::query(&usql)
             .bind(b.user.id)
             .bind(&b.user.rain_id)
@@ -1368,6 +1390,7 @@ impl VirtualContactRepo for PgVirtualContactRepo {
             .bind(&b.user.password_hash)
             .bind(&b.user.display_name)
             .bind(b.user.avatar_attachment_id)
+            .bind(&b.user.avatar_url)
             .bind(&b.user.bio)
             .bind(b.user.is_virtual)
             .bind(b.user.owner_id)
@@ -2326,6 +2349,7 @@ impl GroupRepo for PgGroupRepo {
             password_hash: Option<String>,
             display_name: String,
             avatar_attachment_id: Option<Uuid>,
+            avatar_url: Option<String>,
             bio: String,
             is_virtual: bool,
             owner_id: Option<Uuid>,
@@ -2335,7 +2359,7 @@ impl GroupRepo for PgGroupRepo {
             updated_at_u: DateTime<Utc>,
             deleted_at: Option<DateTime<Utc>>,
         }
-        let sql = "SELECT m.group_id, m.user_id, m.role, m.group_nickname, m.invited_by, m.joined_at, m.left_at, m.muted_until, m.updated_at, u.id, u.rain_id, u.username, u.email, u.password_hash, u.display_name, u.avatar_attachment_id, u.bio, u.is_virtual, u.owner_id, u.is_elite, u.last_active_at, u.created_at, u.updated_at AS updated_at_u, u.deleted_at FROM group_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=$1 ORDER BY (m.left_at IS NOT NULL), CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, m.joined_at, u.id LIMIT $2 OFFSET $3";
+        let sql = "SELECT m.group_id, m.user_id, m.role, m.group_nickname, m.invited_by, m.joined_at, m.left_at, m.muted_until, m.updated_at, u.id, u.rain_id, u.username, u.email, u.password_hash, u.display_name, u.avatar_attachment_id, u.avatar_url, u.bio, u.is_virtual, u.owner_id, u.is_elite, u.last_active_at, u.created_at, u.updated_at AS updated_at_u, u.deleted_at FROM group_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=$1 ORDER BY (m.left_at IS NOT NULL), CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, m.joined_at, u.id LIMIT $2 OFFSET $3";
         let mut rows = sqlx::query_as::<_, Row>(sql)
             .bind(group_id)
             .bind(limit + 1)
@@ -2369,6 +2393,7 @@ impl GroupRepo for PgGroupRepo {
                             password_hash: r.password_hash,
                             display_name: r.display_name,
                             avatar_attachment_id: r.avatar_attachment_id,
+                            avatar_url: r.avatar_url,
                             bio: r.bio,
                             is_virtual: r.is_virtual,
                             owner_id: r.owner_id,

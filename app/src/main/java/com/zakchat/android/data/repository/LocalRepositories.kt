@@ -751,7 +751,7 @@ class LocalSettingsRepository(context: Context) : SettingsRepository {
             groupDnd = prefs.getBoolean(KEY_GROUP_DND, false),
             apiBaseUrl = prefs.getString(KEY_API_BASE_URL, null) ?: BuildConfig.ZAKCHAT_DEFAULT_API_BASE_URL,
             seedColorArgb = prefs.getLong(KEY_SEED_COLOR, 0xFF2B6A5AL),
-            liquidGlass = prefs.getBoolean(KEY_LIQUID_GLASS, false),
+            liquidGlass = prefs.getBoolean(KEY_LIQUID_GLASS, true),
         )
     }
 

@@ -26,7 +26,7 @@ data class AppSettings(
     val groupDnd: Boolean = false,
     val apiBaseUrl: String = "",
     val seedColorArgb: Long = 0xFF2B6A5AL,
-    val liquidGlass: Boolean = false,
+    val liquidGlass: Boolean = true,
 )
 
 data class Attachment(

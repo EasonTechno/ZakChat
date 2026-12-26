@@ -131,10 +131,10 @@ fun AppearanceScreen() {
             }
         }
         item(key = "appearance-material") {
-            MochiListSection(header = "材质", footer = "开启后顶栏、菜单、弹层与输入栏使用 AGSL 液态玻璃（需要支持 AGSL 的硬件 GPU，API 33+）；官方 demo 默认关闭，模拟器自动使用实色回退。") {
+            MochiListSection(header = "材质", footer = "默认开启 AGSL 液态玻璃（MochiGlassDefaults.Regular + MochiScrollEdge.Default，API 33+ 硬件 GPU）；模拟器 / 软件 GPU 运行时自动回退为实色，真机保持液态玻璃。") {
                 MochiListRow(
                     title = "液态玻璃（Liquid Glass）",
-                    subtitle = "AGSL 折射与模糊材质，默认关闭",
+                    subtitle = if (settings.liquidGlass) "默认开启 / 模拟器自动回退实色" else "已手动关闭",
                     leading = { MochiLucideIcon("sparkles") },
                     trailing = {
                         MochiSwitch(

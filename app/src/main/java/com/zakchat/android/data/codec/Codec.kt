@@ -120,7 +120,7 @@ fun JSONObject.toAppSettings(): AppSettings = AppSettings(
     groupDnd = bool("groupDnd", false),
     apiBaseUrl = str("apiBaseUrl"),
     seedColorArgb = lng("seedColorArgb", 0xFF2B6A5AL),
-    liquidGlass = bool("liquidGlass", false),
+    liquidGlass = bool("liquidGlass", true),
 )
 
 // ---------------------------------------------------------------- Conversation

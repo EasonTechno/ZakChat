@@ -7,28 +7,23 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.AppGraph
 import com.zakchat.android.data.model.Conversation
 import com.zakchat.android.data.model.ConversationKind
-import com.zakchat.android.ui.glue.LocalGraph
-import com.zakchat.android.ui.glue.LocalNav
 import com.zakchat.android.ui.glue.LocalToast
 import com.zakchat.android.ui.glue.MochiAvatarFor
 import com.zakchat.android.ui.glue.Routes
 import com.zakchat.android.ui.glue.formatChatTime
 import com.zakchat.android.ui.glue.initialsOf
-import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.launch
 import ui.feice.mochi.basic.MochiAvatarGroup
@@ -38,109 +33,70 @@ import ui.feice.mochi.basic.MochiButton
 import ui.feice.mochi.basic.MochiButtonStyle
 import ui.feice.mochi.basic.MochiEditMenuItem
 import ui.feice.mochi.basic.MochiEmptyState
-import ui.feice.mochi.basic.MochiSearchBar
 import ui.feice.mochi.basic.MochiSheet
 import ui.feice.mochi.basic.MochiSheetContent
 import ui.feice.mochi.basic.MochiSheetHeader
+import ui.feice.mochi.basic.MochiSheetState
 import ui.feice.mochi.basic.Text
 import ui.feice.mochi.basic.mochiEditMenu
-import ui.feice.mochi.basic.rememberMochiSheetState
 import ui.feice.mochi.icons.MochiLucideIcon
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.list.MochiListStatusChip
 import ui.feice.mochi.list.mochiListSection
 import ui.feice.mochi.list.rows
-import ui.feice.mochi.navigation.MochiLazyLargeTitleScaffold
 import ui.feice.mochi.navigation.MochiNavigator
 import ui.feice.mochi.theme.MochiTheme
 
+/** 合并页「消息」中的聊天页签内容（放到 MessagesTab 的 LazyListScope 中）。 */
+fun LazyListScope.chatListItems(
+    conversationsEmpty: Boolean,
+    filtered: List<Conversation>,
+    graph: AppGraph,
+    nav: MochiNavigator,
+    onStartChat: () -> Unit,
+) {
+    if (conversationsEmpty) {
+        item(key = "chats-empty") {
+            MochiEmptyState(
+                title = "还没有会话",
+                message = "创建虚拟联系人或添加好友后，从第一段对话开始。",
+                icon = { MochiLucideIcon("message-circle", size = 48.dp) },
+                action = {
+                    MochiButton(onClick = onStartChat) {
+                        Text("发起聊天")
+                    }
+                },
+            )
+        }
+    } else if (filtered.isEmpty()) {
+        item(key = "chats-no-result") {
+            MochiEmptyState(
+                title = "没有匹配的会话",
+                message = "换一个关键词试试。",
+                icon = { MochiLucideIcon("search", size = 48.dp) },
+            )
+        }
+    } else {
+        mochiListSection(key = "conversations") {
+            rows(filtered, key = { it.id }) { conversation ->
+                ConversationRow(conversation = conversation, graph = graph, nav = nav)
+            }
+        }
+    }
+}
+
 @Composable
-fun ChatsTab() {
-    val graph = LocalGraph.current
-    val nav = LocalNav.current
-    val toast = LocalToast.current
-    val conversations by graph.chat.conversations.collectAsState()
+fun ChatStartSheet(state: MochiSheetState, graph: AppGraph, nav: MochiNavigator) {
     val contacts by graph.contacts.contacts.collectAsState()
     val virtuals by graph.virtualContacts.virtualContacts.collectAsState()
-    val groups by graph.groups.groups.collectAsState()
-    var query by rememberSaveable { mutableStateOf("") }
-    val sheet = rememberMochiSheetState()
     val scope = rememberCoroutineScope()
 
-    val filtered = remember(conversations, query, contacts, virtuals, groups) {
-        val keyword = query.trim()
-        if (keyword.isEmpty()) {
-            conversations
-        } else {
-            conversations.filter { conversation ->
-                val peerName = when (conversation.kind) {
-                    ConversationKind.Group -> groups.firstOrNull { it.id == conversation.groupId }?.name
-                    ConversationKind.Virtual -> virtuals.firstOrNull { it.id == conversation.peerId }?.name
-                    ConversationKind.Direct -> contacts.firstOrNull { it.id == conversation.peerId }?.name
-                } ?: conversation.title
-                peerName.contains(keyword, ignoreCase = true) ||
-                    conversation.lastMessagePreview.orEmpty().contains(keyword, ignoreCase = true)
-            }
-        }
-    }
-
-    MochiLazyLargeTitleScaffold(
-        title = "聊天",
-        subtitle = if (conversations.isEmpty()) null else "${conversations.size} 个会话",
-        actions = {
-            MochiBarIconButton(onClick = { sheet.show() }) {
-                MochiLucideIcon("square-pen", contentDescription = "发起聊天")
-            }
-        },
-        searchBar = {
-            MochiSearchBar(
-                query = query,
-                onQueryChange = { query = it },
-                placeholder = "搜索会话或消息",
-            )
-        },
-        onRefresh = {
-            graph.chat.refresh().onFailure { error ->
-                toast.show("同步失败：${error.message ?: "未连接服务端"}")
-            }
-        },
-    ) {
-        if (conversations.isEmpty()) {
-            item(key = "empty") {
-                MochiEmptyState(
-                    title = "还没有会话",
-                    message = "创建虚拟联系人或添加好友后，从第一段对话开始。",
-                    icon = { MochiLucideIcon("message-circle", size = 48.dp) },
-                    action = {
-                        MochiButton(onClick = { sheet.show() }) {
-                            Text("发起聊天")
-                        }
-                    },
-                )
-            }
-        } else if (filtered.isEmpty()) {
-            item(key = "no-result") {
-                MochiEmptyState(
-                    title = "没有匹配的会话",
-                    message = "换一个关键词试试。",
-                    icon = { MochiLucideIcon("search", size = 48.dp) },
-                )
-            }
-        } else {
-            mochiListSection(key = "conversations") {
-                rows(filtered, key = { it.id }) { conversation ->
-                    ConversationRow(conversation = conversation, graph = graph, nav = nav)
-                }
-            }
-        }
-    }
-
-    MochiSheet(state = sheet) {
+    MochiSheet(state = state) {
         MochiSheetHeader(
             title = "发起聊天",
             navigationIcon = {
-                MochiBarIconButton(onClick = { sheet.hide() }) {
+                MochiBarIconButton(onClick = { state.hide() }) {
                     MochiLucideIcon("x", contentDescription = "关闭")
                 }
             },
@@ -159,7 +115,7 @@ fun ChatsTab() {
                     icon = { MochiLucideIcon("user-round-plus", size = 48.dp) },
                     action = {
                         MochiButton(onClick = {
-                            sheet.hide()
+                            state.hide()
                             nav.push(Routes.VIRTUAL_NEW)
                         }) {
                             Text("新建虚拟联系人")
@@ -175,7 +131,7 @@ fun ChatsTab() {
                             leading = { MochiAvatarFor(peer.name, peer.avatarPath, 36.dp) },
                             chevron = true,
                             onClick = {
-                                sheet.hide()
+                                state.hide()
                                 scope.launch {
                                     val conversation = graph.chat.ensureConversation(
                                         kind = peer.kind,
@@ -193,7 +149,7 @@ fun ChatsTab() {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     MochiButton(
                         onClick = {
-                            sheet.hide()
+                            state.hide()
                             nav.push(Routes.VIRTUAL_NEW)
                         },
                         style = MochiButtonStyle.Tonal,

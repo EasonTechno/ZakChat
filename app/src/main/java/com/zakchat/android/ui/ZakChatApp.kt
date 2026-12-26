@@ -9,13 +9,15 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.AppGraph
 import com.zakchat.android.data.model.Appearance
-import com.zakchat.android.data.model.FriendRequestStatus
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
 import com.zakchat.android.ui.glue.LocalToast
@@ -23,12 +25,13 @@ import com.zakchat.android.ui.glue.Routes
 import com.zakchat.android.ui.screens.AboutScreen
 import com.zakchat.android.ui.screens.AppearanceScreen
 import com.zakchat.android.ui.screens.ChatScreen
-import com.zakchat.android.ui.screens.ChatsTab
 import com.zakchat.android.ui.screens.ContactProfileScreen
-import com.zakchat.android.ui.screens.ContactsTab
 import com.zakchat.android.ui.screens.FriendRequestsScreen
 import com.zakchat.android.ui.screens.GroupCreateScreen
+import com.zakchat.android.ui.screens.HomeTab
+import com.zakchat.android.ui.screens.ImageEditorScreen
 import com.zakchat.android.ui.screens.MeTab
+import com.zakchat.android.ui.screens.MessagesTab
 import com.zakchat.android.ui.screens.MomentComposeScreen
 import com.zakchat.android.ui.screens.MomentsTab
 import com.zakchat.android.ui.screens.NotificationsScreen
@@ -79,8 +82,9 @@ fun ZakChatApp(graph: AppGraph) {
     LaunchedEffect(settings.seedColorArgb) {
         controller.keyColor = Color(settings.seedColorArgb)
     }
-    // 液态玻璃材质：官方 demo 默认关闭（实色 + 弹簧动效）；可在「我的 → 外观 → 材质」开启。
-    // 模拟器使用 SwiftShader 渲染 AGSL 会在 HWUI RenderThread 崩溃，因此模拟器上强制回退为实色材质。
+    // 液态玻璃材质：按官方 demo 用法默认启用 mochiGlassMaterials()（MochiGlassDefaults.Regular + MochiScrollEdge.Default）。
+    // 仅当运行在模拟器 / 软件 GPU（SwiftShader 下 AGSL 会在 HWUI RenderThread 触发 SIGSEGV）时运行时自动回退为实色材质；
+    // 真机硬件 GPU 始终按用户设置（默认开启）使用液态玻璃。
     val liquidGlass = settings.liquidGlass && !isSoftwareGpu()
     val materials = remember(liquidGlass) {
         if (liquidGlass) mochiGlassMaterials() else ui.feice.mochi.theme.MochiMaterials(scrollEdge = null)
@@ -143,6 +147,7 @@ private fun ZakChatRoute(route: String) {
         route == Routes.SETTINGS_ABOUT -> AboutScreen()
         route == Routes.SETTINGS_SERVER -> ServerConfigScreen()
         route == Routes.SHOWCASE -> ShowcaseScreen()
+        route == Routes.EDITOR -> ImageEditorScreen()
         else -> MochiLazyCompactTitleScaffold(title = "页面不存在", navigationIcon = { MochiBackButton() }) {
             item {
                 MochiEmptyState(
@@ -159,24 +164,21 @@ private fun ZakChatRoute(route: String) {
 fun MainTabsScreen() {
     val graph = LocalGraph.current
     val conversations by graph.chat.conversations.collectAsState()
-    val requests by graph.contacts.requests.collectAsState()
-    val virtuals by graph.virtualContacts.virtualContacts.collectAsState()
     val tabState = rememberMochiTabScaffoldState()
+    var messagesPage by rememberSaveable { mutableIntStateOf(0) }
     val unread = conversations.sumOf { it.unreadCount }
-    val pending = requests.count { it.status == FriendRequestStatus.Pending }
 
-    val tabs = remember(unread, pending, virtuals.size) {
+    val tabs = remember(unread) {
         persistentListOf(
             MochiTabItem(
-                label = "聊天",
+                label = "主页",
+                selectedIcon = { tint -> MochiLucideIcon("house", tint = tint, style = MochiIconStyle.Filled) },
+            ) { tint -> MochiLucideIcon("house", tint = tint) },
+            MochiTabItem(
+                label = "消息",
                 selectedIcon = { tint -> MochiLucideIcon("message-circle", tint = tint, style = MochiIconStyle.Filled) },
                 badge = if (unread > 0) unread.coerceAtMost(99).toString() else null,
             ) { tint -> MochiLucideIcon("message-circle", tint = tint) },
-            MochiTabItem(
-                label = "联系人",
-                selectedIcon = { tint -> MochiLucideIcon("users-round", tint = tint, style = MochiIconStyle.Filled) },
-                badge = if (pending > 0) pending.coerceAtMost(99).toString() else null,
-            ) { tint -> MochiLucideIcon("users-round", tint = tint) },
             MochiTabItem(
                 label = "朋友圈",
                 selectedIcon = { tint -> MochiLucideIcon("images", tint = tint, style = MochiIconStyle.Filled) },
@@ -190,8 +192,18 @@ fun MainTabsScreen() {
 
     MochiTabScaffold(items = tabs, state = tabState) { page ->
         when (page) {
-            0 -> ChatsTab()
-            1 -> ContactsTab()
+            0 -> HomeTab(
+                onOpenChats = {
+                    messagesPage = 0
+                    tabState.select(1)
+                },
+                onOpenContacts = {
+                    messagesPage = 1
+                    tabState.select(1)
+                },
+                onOpenMoments = { tabState.select(2) },
+            )
+            1 -> MessagesTab(page = messagesPage, onPageChange = { messagesPage = it })
             2 -> MomentsTab()
             else -> MeTab()
         }

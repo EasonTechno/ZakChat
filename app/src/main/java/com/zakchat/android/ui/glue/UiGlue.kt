@@ -9,6 +9,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -21,9 +22,11 @@ import com.zakchat.android.AppGraph
 import com.zakchat.android.data.model.Attachment
 import com.zakchat.android.data.model.Message
 import com.zakchat.android.data.model.MessageKind
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import ui.feice.mochi.basic.MochiAvatar
+import ui.feice.mochi.basic.MochiAvatarGroup
 import ui.feice.mochi.basic.MochiBrowserState
 import ui.feice.mochi.basic.MochiToastState
 import ui.feice.mochi.effect.content.MochiProgressiveImage
@@ -114,6 +117,7 @@ fun MediaImage(
     )
 }
 
+/** 所有头像统一为 mochi 圆形 MochiAvatar；有图片用图片，否则用姓名首字。 */
 @Composable
 fun MochiAvatarFor(
     name: String,
@@ -136,14 +140,54 @@ fun MochiAvatarFor(
     }
 }
 
+/**
+ * 群聊头像：多层圆形头像堆叠（MochiAvatarGroup）。
+ * 传入成员昵称（含群主/我）；成员较多时自动用「+N」收尾并适配 42dp 等列表头像槽位宽度。
+ */
+@Composable
+fun GroupAvatarFor(
+    memberNames: List<String>,
+    modifier: Modifier = Modifier,
+    size: Dp = 42.dp,
+    borderColor: Color? = null,
+) {
+    val names = memberNames.map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("群聊") }
+    val max = if (size >= 56.dp) 3 else 2
+    val avatarSize = when {
+        names.size <= 1 -> size
+        max == 2 -> size / 1.72f
+        else -> size / 2.42f
+    }
+    val initials = names.map { initialsOf(it) }.toImmutableList()
+    if (borderColor != null) {
+        MochiAvatarGroup(
+            initials = initials,
+            modifier = modifier,
+            size = avatarSize,
+            max = max,
+            borderColor = borderColor,
+        )
+    } else {
+        MochiAvatarGroup(
+            initials = initials,
+            modifier = modifier,
+            size = avatarSize,
+            max = max,
+        )
+    }
+}
+
 fun initialsOf(name: String): String {
     val trimmed = name.trim()
     if (trimmed.isEmpty()) return "?"
     val parts = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
     return if (parts.size >= 2) {
         (parts[0].take(1) + parts[1].take(1)).uppercase(Locale.getDefault())
-    } else {
+    } else if (trimmed.first().code <= 0x7F) {
         trimmed.take(2).uppercase(Locale.getDefault())
+    } else {
+        // 中文等非拉丁昵称取前两个字，与 mochi 官方头像组示例（「知夏」）一致
+        trimmed.take(2)
     }
 }
 

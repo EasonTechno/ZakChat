@@ -1,8 +1,7 @@
 package com.zakchat.android.ui.screens
 
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -10,21 +9,22 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
-import com.zakchat.android.ui.glue.MochiAvatarFor
+import com.zakchat.android.ui.glue.initialsOf
+import com.zakchat.android.ui.glue.rememberMediaBitmap
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import ui.feice.mochi.basic.MochiAvatar
+import ui.feice.mochi.basic.MochiAvatarButton
 import ui.feice.mochi.effect.content.mochiBounce
-import ui.feice.mochi.shape.MochiRoundedRectangle
 
 /**
- * 会话页顶部头像：普通联系人单击直接进资料页；虚拟联系人外观完全一致，
- * 额外支持 3 秒窗口内连续轻点 5 次（onFiveTap）进入全屏访问验证。
- * 每次被计入的点击都会触发一次轻微 mochiBounce 作为可发现性反馈。
+ * 会话页顶栏头像：使用 mochi 官方圆形 MochiAvatarButton（44dp 点击热区 + 外框圆环），
+ * 与返回按钮之间由父容器统一留出 10dp 间距。
+ * 普通联系人单击进入资料页；虚拟联系人额外支持 3 秒窗口内连续轻点 5 次进入全屏访问验证。
  */
 @Composable
 internal fun ChatHeaderAvatar(
@@ -33,11 +33,13 @@ internal fun ChatHeaderAvatar(
     enableFiveTap: Boolean,
     onTap: () -> Unit,
     onFiveTap: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
     var tapTimes by remember { mutableStateOf(listOf<Long>()) }
     var pulse by remember { mutableIntStateOf(0) }
     var pending by remember { mutableStateOf<Job?>(null) }
+    val bitmap = rememberMediaBitmap(avatarPath, 256)
 
     fun handleTap() {
         val now = System.currentTimeMillis()
@@ -65,14 +67,20 @@ internal fun ChatHeaderAvatar(
         }
     }
 
-    Box(
-        modifier = Modifier
-            .size(36.dp)
-            .clip(MochiRoundedRectangle(18.dp))
-            .mochiBounce(trigger = pulse.takeIf { it > 0 }, depth = 0.12f)
-            .clickable { handleTap() },
-        contentAlignment = Alignment.Center,
+    MochiAvatarButton(
+        onClick = { handleTap() },
+        modifier = modifier.mochiBounce(trigger = pulse.takeIf { it > 0 }, depth = 0.12f),
+        size = 44.dp,
     ) {
-        MochiAvatarFor(name = name, avatarPath = avatarPath, size = 32.dp)
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            MochiAvatar(initials = initialsOf(name), size = 38.dp)
+        }
     }
 }

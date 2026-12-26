@@ -19,14 +19,14 @@ import androidx.compose.ui.unit.dp
 import com.zakchat.android.AppGraph
 import com.zakchat.android.data.model.Conversation
 import com.zakchat.android.data.model.ConversationKind
+import com.zakchat.android.data.model.ME_ID
+import com.zakchat.android.ui.glue.GroupAvatarFor
 import com.zakchat.android.ui.glue.LocalToast
 import com.zakchat.android.ui.glue.MochiAvatarFor
 import com.zakchat.android.ui.glue.Routes
 import com.zakchat.android.ui.glue.formatChatTime
-import com.zakchat.android.ui.glue.initialsOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.launch
-import ui.feice.mochi.basic.MochiAvatarGroup
 import ui.feice.mochi.basic.MochiBadge
 import ui.feice.mochi.basic.MochiBarIconButton
 import ui.feice.mochi.basic.MochiButton
@@ -165,6 +165,7 @@ internal fun ConversationRow(conversation: Conversation, graph: AppGraph, nav: M
     val groups by graph.groups.groups.collectAsState()
     val virtuals by graph.virtualContacts.virtualContacts.collectAsState()
     val contacts by graph.contacts.contacts.collectAsState()
+    val profile by graph.auth.profile.collectAsState()
 
     val group = if (conversation.kind == ConversationKind.Group) groups.firstOrNull { it.id == conversation.groupId } else null
     val virtual = if (conversation.kind == ConversationKind.Virtual) virtuals.firstOrNull { it.id == conversation.peerId } else null
@@ -182,6 +183,14 @@ internal fun ConversationRow(conversation: Conversation, graph: AppGraph, nav: M
     val preview = conversation.draft.takeIf { it.isNotBlank() }?.let { "[草稿] $it" }
         ?: conversation.lastMessagePreview
         ?: "开始聊天"
+    val groupMemberNames = remember(group, contacts, virtuals, profile) {
+        if (group == null) emptyList() else (group.memberIds + group.ownerId).distinct().mapNotNull { id ->
+            when {
+                id == ME_ID -> profile.nickname.ifBlank { "我" }
+                else -> virtuals.firstOrNull { it.id == id }?.name ?: contacts.firstOrNull { it.id == id }?.name
+            }
+        }.ifEmpty { listOf(group.name) }
+    }
 
     val menuItems = remember(conversation.id, conversation.pinned, conversation.muted, conversation.unreadCount) {
         val list = mutableListOf<MochiEditMenuItem>()
@@ -224,14 +233,7 @@ internal fun ConversationRow(conversation: Conversation, graph: AppGraph, nav: M
         },
         leading = {
             if (conversation.kind == ConversationKind.Group) {
-                val initials = group?.memberIds.orEmpty().mapNotNull { id ->
-                    virtuals.firstOrNull { it.id == id }?.name ?: contacts.firstOrNull { it.id == id }?.name
-                }.map { initialsOf(it) }.toImmutableList()
-                if (initials.size > 1) {
-                    MochiAvatarGroup(initials = initials, max = 4, size = 30.dp)
-                } else {
-                    MochiAvatarFor(title, null, 42.dp)
-                }
+                GroupAvatarFor(memberNames = groupMemberNames, size = 42.dp)
             } else {
                 MochiAvatarFor(title, avatarPath, 42.dp)
             }

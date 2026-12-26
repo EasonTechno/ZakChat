@@ -56,6 +56,7 @@ import com.zakchat.android.data.model.VirtualContact
 import com.zakchat.android.ui.glue.LocalBrowser
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
+import com.zakchat.android.ui.glue.GroupAvatarFor
 import com.zakchat.android.ui.glue.LocalToast
 import com.zakchat.android.ui.glue.MediaImage
 import com.zakchat.android.ui.glue.MochiAvatarFor
@@ -125,6 +126,7 @@ import ui.feice.mochi.navigation.MochiLazyCompactTitleScaffold
 import ui.feice.mochi.navigation.MochiTitleBar
 import ui.feice.mochi.shape.MochiRoundedRectangle
 import ui.feice.mochi.theme.LocalContentColor
+import ui.feice.mochi.theme.MochiDefaults
 import ui.feice.mochi.theme.MochiTheme
 import ui.feice.mochi.theme.emphasized
 
@@ -214,8 +216,18 @@ fun ChatScreen(conversationId: String) {
         ConversationKind.Direct -> contact?.avatarPath ?: conversation.avatarPath
     }
     val subtitle = when (conversation.kind) {
-        ConversationKind.Group -> "${members.size + 1} 人 / 群聊"
+        ConversationKind.Group -> "${(group?.let { (it.memberIds + it.ownerId).distinct().size } ?: (members.size + 1))} 人 · 群聊"
         ConversationKind.Direct, ConversationKind.Virtual -> peerNote.ifBlank { "好友" }
+    }
+    val groupMemberNames = remember(group, contacts, virtuals, profile) {
+        group?.let { g ->
+            (g.memberIds + g.ownerId).distinct().mapNotNull { id ->
+                when {
+                    id == ME_ID -> profile.nickname.ifBlank { "我" }
+                    else -> virtuals.firstOrNull { it.id == id }?.name ?: contacts.firstOrNull { it.id == id }?.name
+                }
+            }.ifEmpty { listOf(g.name) }
+        } ?: emptyList()
     }
 
     var draft by rememberSaveable(conversationId) { mutableStateOf(conversation.draft) }
@@ -435,9 +447,26 @@ fun ChatScreen(conversationId: String) {
                     title = title,
                     subtitle = subtitle,
                     navigationIcon = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        // 圆形返回按钮与头像之间留 10dp 间距，头像统一使用圆形 MochiAvatar / 群聊 MochiAvatarGroup
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
                             MochiBackButton()
-                            if (conversation.kind != ConversationKind.Group) {
+                            if (conversation.kind == ConversationKind.Group) {
+                                MochiButton(
+                                    onClick = openPeerProfile,
+                                    style = MochiButtonStyle.Text,
+                                    minHeight = 44.dp,
+                                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 0.dp),
+                                ) {
+                                    GroupAvatarFor(
+                                        memberNames = groupMemberNames,
+                                        size = 36.dp,
+                                        borderColor = MochiDefaults.groupedBackground(),
+                                    )
+                                }
+                            } else {
                                 ChatHeaderAvatar(
                                     name = title,
                                     avatarPath = peerAvatar,

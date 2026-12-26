@@ -18,8 +18,12 @@ use zakchat_server::realtime::{
 };
 use zakchat_server::repos::Repos;
 use zakchat_server::routes::build_router;
-use zakchat_server::runtime::build_execution_runtime;
+use zakchat_server::runtime::build_execution_runtime_with;
 use zakchat_server::services::reply::ToolRegistry;
+use zakchat_server::services::sandbox::SandboxOrchestrator;
+use zakchat_server::services::sandbox_proxy::{
+    serve_worker_sandbox_http, ProxySandboxOrchestrator,
+};
 use zakchat_server::state::AppState;
 use zakchat_server::storage::{ObjectStorage, S3Presigner};
 use zakchat_server::workers::spawn_workers;
@@ -63,9 +67,30 @@ async fn main() -> Result<()> {
     }
     let realtime: Arc<dyn RealtimeTransport> = Arc::new(CompositeTransport::new(transports));
 
-    let runtime = build_execution_runtime(&config, &repos)?;
+    let role = std::env::var("APP_ROLE")
+        .ok()
+        .map(|r| r.trim().to_ascii_lowercase())
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| "all".to_string());
+    if !matches!(role.as_str(), "all" | "api" | "worker") {
+        anyhow::bail!("APP_ROLE must be all, api or worker (got {role})");
+    }
+    // API role without docker.sock forwards sandbox mutations to the worker's
+    // internal HTTP server (docs/architecture.md §6.3).
+    let sandbox_override: Option<Arc<dyn SandboxOrchestrator>> = if role == "api" {
+        config.sandbox_worker_url.as_ref().map(|url| {
+            Arc::new(ProxySandboxOrchestrator::new(
+                url.clone(),
+                config.internal_token.clone().unwrap_or_default(),
+            )) as Arc<dyn SandboxOrchestrator>
+        })
+    } else {
+        None
+    };
+    let runtime = build_execution_runtime_with(&config, &repos, sandbox_override)?;
     tracing::info!(
         runner = %config.sandbox_runner,
+        role = %role,
         redis = config.redis_url.is_some(),
         "execution runtime configured"
     );
@@ -83,20 +108,19 @@ async fn main() -> Result<()> {
         runtime.contact_lock,
         runtime.sandbox_jwt,
     ));
-    let role = std::env::var("APP_ROLE")
-        .ok()
-        .map(|r| r.trim().to_ascii_lowercase())
-        .filter(|r| !r.is_empty())
-        .unwrap_or_else(|| "all".to_string());
-    if !matches!(role.as_str(), "all" | "api" | "worker") {
-        anyhow::bail!("APP_ROLE must be all, api or worker (got {role})");
-    }
     let cancel = CancellationToken::new();
     let worker_handles = if matches!(role.as_str(), "all" | "worker") {
         spawn_workers(state.clone(), cancel.clone())
     } else {
         Vec::new()
     };
+    if role == "worker" {
+        tokio::spawn(serve_worker_sandbox_http(
+            state.clone(),
+            config.worker_internal_addr.clone(),
+            cancel.clone(),
+        ));
+    }
 
     let result: std::io::Result<()> = if matches!(role.as_str(), "all" | "api") {
         let app = build_router(state);

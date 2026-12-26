@@ -236,6 +236,12 @@ async fn sandbox_http_lifecycle_exec_logs_restart_and_delete_with_fake_docker() 
         Some((container.as_str(), true))
     );
     assert_eq!(backend.container_running(&container), None);
+    assert!(
+        backend
+            .removed_volumes()
+            .contains(&format!("vc-workspace-{contact_id}")),
+        "workspace volume must be removed on delete"
+    );
     let after_delete = app
         .get(&format!("{base}/sandbox"), Some(&owner.token))
         .await;

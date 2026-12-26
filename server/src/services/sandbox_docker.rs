@@ -170,6 +170,8 @@ pub trait DockerBackend: Send + Sync {
     async fn start_existing(&self, name: &str) -> AppResult<()>;
     async fn stop(&self, name: &str, timeout_secs: u64) -> AppResult<()>;
     async fn remove(&self, name: &str, remove_volumes: bool) -> AppResult<()>;
+    /// Removes a named workspace volume (no-op when absent).
+    async fn remove_volume(&self, name: &str) -> AppResult<()>;
     async fn exec(
         &self,
         name: &str,
@@ -345,6 +347,21 @@ impl DockerBackend for BollardDockerBackend {
         }
     }
 
+    async fn remove_volume(&self, name: &str) -> AppResult<()> {
+        use bollard::volume::RemoveVolumeOptions;
+        match self
+            .docker
+            .remove_volume(name, None::<RemoveVolumeOptions>)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_not_found(&err) => Ok(()),
+            Err(err) => Err(AppError::internal(anyhow::anyhow!(
+                "remove volume failed: {err}"
+            ))),
+        }
+    }
+
     async fn exec(
         &self,
         name: &str,
@@ -472,6 +489,7 @@ struct FakeInner {
     exec_calls: Vec<FakeExecCall>,
     stopped: Vec<(String, u64)>,
     removed: Vec<(String, bool)>,
+    removed_volumes: Vec<String>,
     started_existing: Vec<String>,
     fail_create: Option<String>,
     fail_exec: Option<String>,
@@ -562,6 +580,14 @@ impl FakeDockerBackend {
             .clone()
     }
 
+    pub fn removed_volumes(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .removed_volumes
+            .clone()
+    }
+
     pub fn container_running(&self, name: &str) -> Option<bool> {
         self.inner
             .lock()
@@ -641,6 +667,14 @@ impl DockerBackend for FakeDockerBackend {
         Ok(())
     }
 
+    async fn remove_volume(&self, name: &str) -> AppResult<()> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.removed_volumes.iter().any(|v| v == name) {
+            inner.removed_volumes.push(name.to_string());
+        }
+        Ok(())
+    }
+
     async fn exec(
         &self,
         name: &str,
@@ -680,6 +714,10 @@ pub struct DockerSandboxOrchestrator {
     backend: Arc<dyn DockerBackend>,
     repos: Repos,
     runtime: SandboxRuntimeConfig,
+    /// Per-contact async mutex so concurrent `start` (API + worker) is
+    /// serialized in-process; cross-process races are handled by the 409
+    /// attach fallback in `start_contact`.
+    locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl DockerSandboxOrchestrator {
@@ -692,79 +730,19 @@ impl DockerSandboxOrchestrator {
             backend,
             repos,
             runtime,
+            locks: Mutex::new(HashMap::new()),
         }
     }
 
-    fn container_name(contact_id: Uuid) -> String {
-        format!("zakchat-vc-{contact_id}")
+    fn contact_lock(&self, contact_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry(contact_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
-    async fn owner_id(&self, contact_id: Uuid) -> Option<Uuid> {
-        self.repos
-            .virtual_contacts
-            .find_virtual_contact(contact_id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|(u, _)| u.owner_id)
-    }
-
-    async fn audit(
-        &self,
-        contact_id: Uuid,
-        action: &str,
-        detail: serde_json::Value,
-        now: DateTime<Utc>,
-    ) {
-        let actor_id = self.owner_id(contact_id).await.unwrap_or(contact_id);
-        let _ = self
-            .repos
-            .virtual_contacts
-            .append_audit_log(NewAuditLog {
-                contact_id,
-                actor_id,
-                action: action.to_string(),
-                detail,
-                created_at: now,
-            })
-            .await;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn log(
-        &self,
-        contact_id: Uuid,
-        session_id: Option<Uuid>,
-        stream: SandboxLogStream,
-        content: String,
-        exit_code: Option<i32>,
-        exec_id: Option<Uuid>,
-        now: DateTime<Utc>,
-    ) {
-        let _ = self
-            .repos
-            .virtual_contacts
-            .append_sandbox_log(NewSandboxLog {
-                contact_id,
-                session_id,
-                run_id: None,
-                stream,
-                content,
-                exit_code,
-                exec_id,
-                created_at: now,
-            })
-            .await;
-    }
-
-    fn unavailable(message: impl Into<String>) -> AppError {
-        AppError::sandbox_unavailable(message)
-    }
-}
-
-#[async_trait]
-impl SandboxOrchestrator for DockerSandboxOrchestrator {
-    async fn start(&self, contact_id: Uuid, image: &str) -> AppResult<Uuid> {
+    async fn start_contact(&self, contact_id: Uuid, image: &str) -> AppResult<Uuid> {
         let now = Utc::now();
         // Only active (non-tombstoned) virtual contacts may start a sandbox.
         match self
@@ -899,8 +877,26 @@ impl SandboxOrchestrator for DockerSandboxOrchestrator {
                 Ok(None) => match self.backend.create_and_start(&spec).await {
                     Ok(id) => id,
                     Err(err) => {
-                        let mut s = session;
-                        return Err(self.fail_start(&mut s, &err.to_string(), now).await);
+                        // Another process may have created the container
+                        // concurrently (name conflict); attach if running.
+                        match self.backend.inspect(&name).await {
+                            Ok(Some(ContainerState::Running)) => name.clone(),
+                            Ok(Some(ContainerState::Stopped)) => {
+                                match self.backend.start_existing(&name).await {
+                                    Ok(()) => name.clone(),
+                                    Err(start_err) => {
+                                        let mut s = session;
+                                        return Err(self
+                                            .fail_start(&mut s, &start_err.to_string(), now)
+                                            .await);
+                                    }
+                                }
+                            }
+                            _ => {
+                                let mut s = session;
+                                return Err(self.fail_start(&mut s, &err.to_string(), now).await);
+                            }
+                        }
                     }
                 },
                 Err(err) => {
@@ -927,11 +923,88 @@ impl SandboxOrchestrator for DockerSandboxOrchestrator {
             )
             .await;
             self.audit(contact_id, "sandbox_start", serde_json::json!({"session_id": running.id, "container_id": container_id, "image": image}), now).await;
-            return Ok(running.id);
+            Ok(running.id)
         }
     }
 
+    fn container_name(contact_id: Uuid) -> String {
+        format!("zakchat-vc-{contact_id}")
+    }
+
+    async fn owner_id(&self, contact_id: Uuid) -> Option<Uuid> {
+        self.repos
+            .virtual_contacts
+            .find_virtual_contact(contact_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|(u, _)| u.owner_id)
+    }
+
+    async fn audit(
+        &self,
+        contact_id: Uuid,
+        action: &str,
+        detail: serde_json::Value,
+        now: DateTime<Utc>,
+    ) {
+        let actor_id = self.owner_id(contact_id).await.unwrap_or(contact_id);
+        let _ = self
+            .repos
+            .virtual_contacts
+            .append_audit_log(NewAuditLog {
+                contact_id,
+                actor_id,
+                action: action.to_string(),
+                detail,
+                created_at: now,
+            })
+            .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn log(
+        &self,
+        contact_id: Uuid,
+        session_id: Option<Uuid>,
+        stream: SandboxLogStream,
+        content: String,
+        exit_code: Option<i32>,
+        exec_id: Option<Uuid>,
+        now: DateTime<Utc>,
+    ) {
+        let _ = self
+            .repos
+            .virtual_contacts
+            .append_sandbox_log(NewSandboxLog {
+                contact_id,
+                session_id,
+                run_id: None,
+                stream,
+                content,
+                exit_code,
+                exec_id,
+                created_at: now,
+            })
+            .await;
+    }
+
+    fn unavailable(message: impl Into<String>) -> AppError {
+        AppError::sandbox_unavailable(message)
+    }
+}
+
+#[async_trait]
+impl SandboxOrchestrator for DockerSandboxOrchestrator {
+    async fn start(&self, contact_id: Uuid, image: &str) -> AppResult<Uuid> {
+        let lock = self.contact_lock(contact_id);
+        let _guard = lock.lock().await;
+        self.start_contact(contact_id, image).await
+    }
+
     async fn stop(&self, contact_id: Uuid, reason: SandboxStopReason) -> AppResult<()> {
+        let lock = self.contact_lock(contact_id);
+        let _guard = lock.lock().await;
         let now = Utc::now();
         let Some(mut session) = self
             .repos
@@ -997,6 +1070,8 @@ impl SandboxOrchestrator for DockerSandboxOrchestrator {
     }
 
     async fn restart(&self, contact_id: Uuid, image: &str) -> AppResult<Uuid> {
+        let lock = self.contact_lock(contact_id);
+        let _guard = lock.lock().await;
         let now = Utc::now();
         let name = Self::container_name(contact_id);
         if let Some(mut session) = self
@@ -1037,7 +1112,7 @@ impl SandboxOrchestrator for DockerSandboxOrchestrator {
                 .await;
             }
         }
-        let new_session = self.start(contact_id, image).await?;
+        let new_session = self.start_contact(contact_id, image).await?;
         self.audit(
             contact_id,
             "sandbox_restart",
@@ -1054,6 +1129,8 @@ impl SandboxOrchestrator for DockerSandboxOrchestrator {
         command: &str,
         timeout_ms: u64,
     ) -> AppResult<SandboxExecResult> {
+        let lock = self.contact_lock(contact_id);
+        let _guard = lock.lock().await;
         let now = Utc::now();
         match self
             .repos
@@ -1075,7 +1152,7 @@ impl SandboxOrchestrator for DockerSandboxOrchestrator {
         let session = match session {
             Some(s) => s,
             None => {
-                let session_id = self.start(contact_id, &image).await?;
+                let session_id = self.start_contact(contact_id, &image).await?;
                 self.repos
                     .virtual_contacts
                     .find_sandbox_session(contact_id, session_id)
@@ -1208,6 +1285,8 @@ impl SandboxOrchestrator for DockerSandboxOrchestrator {
     }
 
     async fn remove(&self, contact_id: Uuid) -> AppResult<()> {
+        let lock = self.contact_lock(contact_id);
+        let _guard = lock.lock().await;
         let now = Utc::now();
         let name = Self::container_name(contact_id);
         let mut ok = true;
@@ -1215,12 +1294,18 @@ impl SandboxOrchestrator for DockerSandboxOrchestrator {
             tracing::warn!(error = %err, contact_id = %contact_id, "failed to remove sandbox container");
             ok = false;
         }
-        let active = self
+        let volume = SandboxContainerSpec::workspace_volume(contact_id);
+        if let Err(err) = self.backend.remove_volume(&volume).await {
+            tracing::warn!(error = %err, contact_id = %contact_id, volume = %volume, "failed to remove sandbox workspace volume");
+            ok = false;
+        }
+        if let Some(mut session) = self
             .repos
             .virtual_contacts
-            .list_active_sandbox_sessions()
-            .await?;
-        for mut session in active.into_iter().filter(|s| s.contact_id == contact_id) {
+            .latest_sandbox_session(contact_id)
+            .await?
+            .filter(|s| s.status != SandboxSessionStatus::Removed)
+        {
             session.status = SandboxSessionStatus::Removed;
             session.stop_reason = Some(SandboxStopReason::ContactDeleted);
             session.stopped_at = Some(now);

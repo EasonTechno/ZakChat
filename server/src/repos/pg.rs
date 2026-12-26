@@ -1481,7 +1481,7 @@ impl VirtualContactRepo for PgVirtualContactRepo {
         }
         sqlx::query("UPDATE vc_triggers SET status='cancelled', error_code='virtual_contact_deleted', updated_at=$2 WHERE contact_id=$1 AND status IN ('queued','running')").bind(contact_id).bind(now).execute(&mut *tx).await?;
         sqlx::query("UPDATE vc_runs SET status='cancelled', error_code='virtual_contact_deleted', finished_at=$2 WHERE contact_id=$1 AND status IN ('pending','running')").bind(contact_id).bind(now).execute(&mut *tx).await?;
-        sqlx::query("UPDATE sandbox_sessions SET status='removed', stop_reason='contact_deleted', stopped_at=$2, updated_at=$2 WHERE contact_id=$1 AND status IN ('starting','running')").bind(contact_id).bind(now).execute(&mut *tx).await?;
+        sqlx::query("UPDATE sandbox_sessions SET status='removed', stop_reason='contact_deleted', stopped_at=$2, updated_at=$2 WHERE contact_id=$1 AND status <> 'removed'").bind(contact_id).bind(now).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(true)
     }

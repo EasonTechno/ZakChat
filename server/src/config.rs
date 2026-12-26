@@ -86,6 +86,12 @@ pub struct Config {
     pub sandbox_exec_timeout_ms: u64,
     pub sandbox_exec_max_output_bytes: usize,
     pub sandbox_max_active: usize,
+    /// Network address of the worker-only internal sandbox HTTP server
+    /// (`APP_ROLE=worker`, default `0.0.0.0:8091`).
+    pub worker_internal_addr: String,
+    /// API-role proxy target for sandbox mutations (`APP_ROLE=api`), e.g.
+    /// `http://worker:8091`; empty = call the local orchestrator.
+    pub sandbox_worker_url: Option<String>,
     /// `docker` (real sandbox), `local` (run agent CLI on host, dev/tests), `stub` (no AI runtime).
     pub sandbox_runner: String,
     pub pi_cli_command: String,
@@ -218,6 +224,9 @@ impl Config {
         let sandbox_exec_max_output_bytes =
             parse_or(vars, "SANDBOX_EXEC_MAX_OUTPUT_BYTES", 65_536usize)?;
         let sandbox_max_active = parse_or(vars, "SANDBOX_MAX_ACTIVE", 6usize)?;
+        let worker_internal_addr =
+            opt(vars, "WORKER_INTERNAL_ADDR").unwrap_or_else(|| "0.0.0.0:8091".into());
+        let sandbox_worker_url = opt(vars, "SANDBOX_WORKER_URL");
         let sandbox_runner = opt(vars, "SANDBOX_RUNNER").unwrap_or_else(|| "docker".into());
         if !matches!(sandbox_runner.as_str(), "docker" | "local" | "stub") {
             bail!("SANDBOX_RUNNER must be docker, local or stub");
@@ -306,6 +315,8 @@ impl Config {
             sandbox_exec_timeout_ms,
             sandbox_exec_max_output_bytes,
             sandbox_max_active,
+            worker_internal_addr,
+            sandbox_worker_url,
             sandbox_runner,
             pi_cli_command,
             pi_cli_args,

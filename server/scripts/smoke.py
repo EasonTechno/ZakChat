@@ -84,7 +84,13 @@ mem=req_json('GET',f'/api/v1/virtual-contacts/{vid}/memories',at,None,200); expe
 s,b,_=call('POST',f'/api/v1/virtual-contacts/{vid}/persona/distillations',at,{'mode':'preview'}); expect(s==422 and b['error']['details']['reason']=='insufficient_impersonation_samples','distill insufficient',(s,b))
 for txt in ['hello from owner','speaks quietly']:
     req_json('POST',f'/api/v1/virtual-contacts/{vid}/impersonate',at,{'client_msg_id':str(uuid.uuid4()),'conversation_id':gconv,'content_type':'text','content':txt},201)
-dis=req_json('POST',f'/api/v1/virtual-contacts/{vid}/persona/distillations',at,{'mode':'preview'},202); expect(dis['message_count']==3 and 'jasmine tea' in dis['result_persona'],'distill',dis)
+import time
+s,dis,_=call('POST',f'/api/v1/virtual-contacts/{vid}/persona/distillations',at,{'mode':'preview'}); expect(s==202 and dis['status']=='pending','distill queued pending',(s,dis))
+for _ in range(40):
+    s,dis,_=call('GET',f'/api/v1/virtual-contacts/{vid}/persona/distillations/{dis["id"]}',at)
+    if s==200 and dis.get('status') in ('succeeded','failed'): break
+    time.sleep(0.25)
+expect(s==200 and dis['status']=='succeeded' and dis['message_count']==3 and 'jasmine tea' in dis['result_persona'],'async distill succeeded',(s,dis))
 applied=req_json('POST',f'/api/v1/virtual-contacts/{vid}/persona/distillations/{dis["id"]}/apply',at,{'mode':'replace'},200); expect(applied['distilled_persona']==dis['result_persona'],'apply distill',applied)
 # non-owner 403 not_virtual_owner
 s,b,h=call('GET',f'/api/v1/virtual-contacts/{vid}/memories',bt); expect(s==403 and b['error']['code']=='not_virtual_owner' and b['error']['request_id'] and h.get('x-request-id')==b['error']['request_id'],'not_virtual_owner',(s,b))
@@ -95,16 +101,38 @@ req_json('POST',f'/api/v1/conversations/{bc}/messages',bt,{'client_msg_id':str(u
 bs=req_json('GET','/api/v1/sync/bootstrap',bt,None,200); cursor=bs['cursor']; expect(cursor>0 and bs['friends'] and bs['conversations'],'bootstrap',bs)
 s,b,_=call('GET','/api/v1/sync/events?cursor=0',bt); expect(s==409 and b['error']['code']=='cursor_expired','cursor expired',(s,b))
 ev=req_json('GET',f'/api/v1/sync/events?cursor=1&limit=200',bt,None,200); kinds={e['kind'] for e in ev['items']}; expect('message.new' in kinds and 'friend.accepted' in kinds and 'conversation.read' in kinds, 'sync events kinds', kinds)
-# sandbox placeholders
+# sandbox lifecycle: real Docker orchestrator when SANDBOX_RUNNER=docker,
+# otherwise the explicit 503 sandbox_unavailable placeholder
 s,b,_=call('GET',f'/api/v1/virtual-contacts/{vid}/sandbox',at); expect(s==200 and b['status']=='not_created','sandbox status',(s,b))
-s,b,_=call('POST',f'/api/v1/virtual-contacts/{vid}/sandbox/start',at); expect(s==503 and b['error']['code']=='sandbox_unavailable','sandbox start 503',(s,b))
+s,b,_=call('POST',f'/api/v1/virtual-contacts/{vid}/sandbox/start',at)
+sandbox_docker = s==200
+expect((s==200 and b['status']=='running') or (s==503 and b['error']['code']=='sandbox_unavailable'),'sandbox start',(s,b))
+if sandbox_docker:
+    container = b['container_name']
+    session = b['session_id']
+    print('PASS sandbox start', container)
+    s,ex,_=call('POST',f'/api/v1/virtual-contacts/{vid}/sandbox/exec',at,{'command':'id && pwd','timeout_ms':10000})
+    expect(s==200 and ex['exit_code']==0 and 'uid=10001' in ex['stdout'] and '/workspace' in ex['stdout'],'sandbox exec non-root workspace',(s,ex))
+    s,ro,_=call('POST',f'/api/v1/virtual-contacts/{vid}/sandbox/exec',at,{'command':'touch /etc/zakchat_should_fail','timeout_ms':10000})
+    expect(s==200 and ro['exit_code']!=0,'sandbox read-only rootfs',(s,ro))
+    s,wk,_=call('POST',f'/api/v1/virtual-contacts/{vid}/sandbox/exec',at,{'command':'echo smoke > /workspace/smoke.txt && cat /workspace/smoke.txt','timeout_ms':10000})
+    expect(s==200 and wk['exit_code']==0 and wk['stdout'].strip()=='smoke','sandbox writable workspace',(s,wk))
+    s,lg,_=call('GET',f'/api/v1/virtual-contacts/{vid}/sandbox/logs?stream=exec',at)
+    expect(s==200 and len(lg['items'])>0,'sandbox exec logs',(s,lg))
+    s,rs,_=call('POST',f'/api/v1/virtual-contacts/{vid}/sandbox/restart',at)
+    expect(s==200 and rs['status']=='running' and rs['session_id']!=session,'sandbox restart',(s,rs))
+    s,st,_=call('POST',f'/api/v1/virtual-contacts/{vid}/sandbox/stop',at)
+    expect(s==200 and st['status']=='stopped' and st['stop_reason']=='manual','sandbox stop',(s,st))
+    print('PASS sandbox exec/logs/restart/stop')
 # devices / refresh / reuse
 ref=req_json('POST','/api/v1/auth/refresh',None,{'refresh_token':bob['refresh_token'],'device_id':'device-smoke_bob-01'},200)
 s,b,_=call('POST','/api/v1/auth/refresh',None,{'refresh_token':bob['refresh_token'],'device_id':'device-smoke_bob-01'}); expect(s==401 and b['error']['code']=='refresh_token_reused','refresh reuse',(s,b))
 # group dissolve
 req_json('DELETE',f'/api/v1/groups/{grp["id"]}',at,None,204)
 s,b,_=call('POST',f'/api/v1/conversations/{gconv}/messages',at,{'client_msg_id':str(uuid.uuid4()),'content_type':'text','content':'x'}); expect(s==403 and b['error']['code']=='group_dissolved','group dissolved',(s,b))
-# delete virtual tombstone
+# delete virtual tombstone (removes sandbox container + workspace volume)
 req_json('DELETE',f'/api/v1/virtual-contacts/{vid}',at,None,204)
+if sandbox_docker:
+    s,b,_=call('GET',f'/api/v1/virtual-contacts/{vid}/sandbox',at); expect(s==200 and b['status']=='removed','sandbox removed on delete',(s,b))
 s,b,_=call('POST',f'/api/v1/conversations/{bc}/messages',bt,{'client_msg_id':str(uuid.uuid4()),'content_type':'text','content':'hello?'}); expect(s==409 and b['error']['code']=='virtual_contact_deleted','virtual tombstone send',(s,b))
 print('ALL PG+MINIO SMOKE CHECKS PASSED')

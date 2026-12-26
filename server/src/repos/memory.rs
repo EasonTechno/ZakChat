@@ -1539,13 +1539,11 @@ impl VirtualContactRepo for MemoryVirtualContactRepo {
                 r.error_code = Some("virtual_contact_deleted".into());
                 r.finished_at = Some(now);
             }
-            for s in db.sandbox_sessions.iter_mut().filter(|s| {
-                s.contact_id == contact_id
-                    && matches!(
-                        s.status,
-                        SandboxSessionStatus::Starting | SandboxSessionStatus::Running
-                    )
-            }) {
+            for s in db
+                .sandbox_sessions
+                .iter_mut()
+                .filter(|s| s.contact_id == contact_id && s.status != SandboxSessionStatus::Removed)
+            {
                 s.status = SandboxSessionStatus::Removed;
                 s.stop_reason = Some(SandboxStopReason::ContactDeleted);
                 s.stopped_at = Some(now);

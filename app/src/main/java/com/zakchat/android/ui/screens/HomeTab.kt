@@ -57,6 +57,8 @@ import ui.feice.mochi.icons.MochiLucideIcon
 import ui.feice.mochi.list.MochiListCard
 import ui.feice.mochi.list.MochiListDefaults
 import ui.feice.mochi.list.MochiListIconTile
+import ui.feice.mochi.list.MochiListRow
+import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.list.MochiListStatusChip
 import ui.feice.mochi.navigation.MochiGuideHost
 import ui.feice.mochi.navigation.MochiGuideStep
@@ -459,6 +461,38 @@ fun HomeTab(
                             }
                         }
                     }
+                }
+
+                // 快捷入口：用真实计数把首页下半屏空间利用起来，并直达消息 / 联系人 / 朋友圈 / 外观
+                MochiListSection(header = "快捷入口") {
+                    MochiListRow(
+                        title = "消息",
+                        subtitle = if (conversations.isEmpty()) "还没有会话" else "${conversations.size} 个会话 · $totalUnread 条未读",
+                        leading = { MochiLucideIcon("message-circle", tint = MochiTheme.colorScheme.primary) },
+                        chevron = true,
+                        onClick = onOpenChats,
+                    )
+                    MochiListRow(
+                        title = "联系人与群聊",
+                        subtitle = "${contacts.size + virtuals.size} 位好友 · ${groups.size} 个群聊",
+                        leading = { MochiLucideIcon("users-round", tint = MochiTheme.colorScheme.secondary) },
+                        chevron = true,
+                        onClick = onOpenContacts,
+                    )
+                    MochiListRow(
+                        title = "朋友圈",
+                        subtitle = if (moments.isEmpty()) "还没有动态" else "${moments.size} 条动态 · 今天 $todayMoments 条",
+                        leading = { MochiLucideIcon("images", tint = MochiTheme.colorScheme.tertiary) },
+                        chevron = true,
+                        onClick = onOpenMoments,
+                    )
+                    MochiListRow(
+                        title = "外观与通知",
+                        subtitle = "当前外观：${settings.appearance.label} · 通知${if (settings.notifyMessages) "开启" else "关闭"}",
+                        leading = { MochiLucideIcon("palette", tint = MochiTheme.colorScheme.onSurfaceVariant) },
+                        chevron = true,
+                        onClick = { nav.push(Routes.SETTINGS_APPEARANCE) },
+                    )
                 }
             }
         }

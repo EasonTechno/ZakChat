@@ -78,10 +78,13 @@ internal fun authErrorMessage(error: Throwable?): String {
             "invalid_credentials" -> "邮箱或密码错误"
             "virtual_login_forbidden" -> "虚拟联系人账号不能登录"
             "account_disabled" -> "账号已注销或禁用"
+            "code_required" -> "请先获取邮箱验证码"
             "code_invalid" -> "验证码错误，请检查后重试"
             "code_expired" -> "验证码已过期，请重新获取"
             "code_too_many_attempts" -> "验证码尝试次数过多，请重新获取"
-            "rate_limited", "too_many_requests" -> "操作过于频繁，请稍后再试"
+            "rate_limited", "too_many_requests" -> "操作过于频繁，请稍后再试（重发需等待 60 秒冷却）"
+            "mail_disabled", "mail_not_configured" -> "服务端未启用邮箱验证码服务（MAIL_ENABLED=false）"
+            "email_send_failed" -> "验证码邮件发送失败，请稍后重试"
             "validation_error" -> error.message.ifBlank { "输入内容不合法" }
             else -> when {
                 error.status == 429 -> "操作过于频繁，请稍后再试"
@@ -96,7 +99,10 @@ internal fun authErrorMessage(error: Throwable?): String {
 private fun normalizeEmailInput(raw: String): String = raw.trim().lowercase(Locale.ROOT)
 
 private fun isCodeEndpointMissing(error: Throwable?): Boolean =
-    error is ApiException && (error.status == 404 || error.status == 405 || error.code == "not_found")
+    error is ApiException && (
+        error.status == 404 || error.status == 405 || error.status == 503 ||
+            error.code in setOf("not_found", "mail_disabled", "mail_not_configured", "email_send_failed")
+        )
 
 /** 验证码倒计时：每秒减一。 */
 @Composable
@@ -439,7 +445,7 @@ private fun RegisterWizard(onLogin: () -> Unit) {
                                 if (verificationUnavailable) {
                                     MochiListSection(
                                         header = "邮箱验证码",
-                                        footer = "当前服务端暂未启用 /auth/email-code；可直接下一步。服务端同步上线后将强制校验 6 位验证码（10 分钟有效，60 秒重发冷却）。",
+                                        footer = "当前服务端暂未启用邮箱验证码（/auth/email-code 不可用或 MAIL_ENABLED=false）；可直接下一步。服务端启用邮件后将强制校验 6 位验证码（10 分钟有效，60 秒重发冷却）。",
                                     ) {
                                         MochiListRow(
                                             title = "无需验证码",
@@ -622,7 +628,7 @@ private fun ForgotPasswordWizard(onBack: () -> Unit, onDone: (String) -> Unit) {
                 if (resend) toast.show("验证码已重新发送")
             }.onFailure { err ->
                 error = if (isCodeEndpointMissing(err)) {
-                    "找回密码服务暂不可用（服务端尚未启用 /auth/email-code 或 /auth/password/forgot）"
+                    "找回密码服务暂不可用：服务端未启用邮件（MAIL_ENABLED=false）或尚未上线 /auth/email-code"
                 } else {
                     authErrorMessage(err)
                 }

@@ -30,6 +30,29 @@ pub const GROUP_MAX_MEMBERS: i32 = 1_000;
 pub const FILE_NAME_MAX: usize = 255;
 pub const DEVICE_ID_MIN: usize = 8;
 pub const DEVICE_ID_MAX: usize = 64;
+pub const EMAIL_MAX: usize = 254;
+pub const AVATAR_URL_MAX: usize = 2048;
+
+/// Owner-approved mainstream email domains (can be overridden/extended via
+/// `AUTH_EMAIL_DOMAINS`). Stored lowercase; matching is exact-domain.
+pub const DEFAULT_EMAIL_DOMAINS: &[&str] = &[
+    "qq.com",
+    "foxmail.com",
+    "163.com",
+    "126.com",
+    "yeah.net",
+    "gmail.com",
+    "outlook.com",
+    "hotmail.com",
+    "live.com",
+    "icloud.com",
+    "me.com",
+    "yahoo.com",
+    "sina.com",
+    "sohu.com",
+    "139.com",
+    "189.cn",
+];
 
 fn char_len(s: &str) -> usize {
     s.chars().count()
@@ -49,6 +72,85 @@ pub fn validate_username(username: &str) -> AppResult<String> {
         ));
     }
     Ok(lower)
+}
+
+/// Validates email syntax and returns the normalized lowercase form.
+/// Domain allow-list errors are reported separately (`email_domain_not_allowed`).
+pub fn normalize_email(email: &str) -> AppResult<String> {
+    let normalized = email.trim().to_ascii_lowercase();
+    let invalid = || {
+        AppError::validation(
+            "email",
+            "邮箱格式不正确（示例：name@example.com）".to_string(),
+        )
+    };
+    if normalized.is_empty()
+        || normalized.len() > EMAIL_MAX
+        || normalized.contains(char::is_whitespace)
+    {
+        return Err(invalid());
+    }
+    let mut parts = normalized.split('@');
+    let Some(local) = parts.next() else {
+        return Err(invalid());
+    };
+    let Some(domain) = parts.next() else {
+        return Err(invalid());
+    };
+    if parts.next().is_some() || local.is_empty() || domain.is_empty() {
+        return Err(invalid());
+    }
+    if local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || ".!#$%&'*+/=?^_`{|}~-".contains(c)
+        })
+    {
+        return Err(invalid());
+    }
+    if domain.len() < 3 || domain.len() > 253 || !domain.contains('.') {
+        return Err(invalid());
+    }
+    if !domain.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    }) {
+        return Err(invalid());
+    }
+    Ok(normalized)
+}
+
+/// Domain part of an already-normalized email.
+pub fn email_domain(email: &str) -> &str {
+    email.rsplit_once('@').map(|(_, d)| d).unwrap_or_default()
+}
+
+pub fn validate_avatar_url(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().count() > AVATAR_URL_MAX {
+        return Err(AppError::validation(
+            "avatar_url",
+            format!("avatar_url 不能超过 {AVATAR_URL_MAX} 字符"),
+        ));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| AppError::validation("avatar_url", "avatar_url 必须是合法 URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(AppError::validation(
+            "avatar_url",
+            "avatar_url 仅支持 http/https URL",
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 pub fn validate_password(password: &str) -> AppResult<()> {

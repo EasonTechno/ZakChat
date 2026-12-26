@@ -46,6 +46,9 @@ pub struct User {
     pub password_hash: Option<String>,
     pub display_name: String,
     pub avatar_attachment_id: Option<Uuid>,
+    /// Optional directly-set avatar URL (`PATCH /me avatar_url`); the signed
+    /// attachment URL takes precedence when an avatar attachment is set.
+    pub avatar_url: Option<String>,
     pub bio: String,
     pub is_virtual: bool,
     pub owner_id: Option<Uuid>,
@@ -139,10 +142,22 @@ pub struct UserView {
     pub created_at: DateTime<Utc>,
 }
 
+/// Self/owner view returned by `/auth/register`, `/auth/login`,
+/// `/auth/refresh` and `/me` — adds private `email` and `profile_completed`
+/// without exposing them on public user endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfUserView {
+    #[serde(flatten)]
+    pub user: UserView,
+    pub email: Option<String>,
+    /// `display_name` non-empty AND effective `avatar_url` non-empty.
+    pub profile_completed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeView {
     #[serde(flatten)]
-    pub user: UserView,
+    pub user: SelfUserView,
     pub unread_total: i64,
 }
 

@@ -10,6 +10,8 @@ info:
     - 错误统一结构 `ErrorEnvelope`：`{"error":{"code":"...","message":"...","details":{},"request_id":"..."}}`；HTTP 状态见各响应，`error.code` 为稳定契约值。
     - **虚拟联系人控制面**（编辑/删除/策略/代发/记忆/蒸馏/Runs/沙箱）仅创建者（owner）可访问；其他已登录用户一律返回 **403 `not_virtual_owner`**（响应体示例见 `components/responses/NotVirtualOwner`）。
     - 虚拟联系人账号不可登录：`POST /auth/login` 命中虚拟账号返回 403 `virtual_login_forbidden`；`/auth/refresh` 同理拒绝。
+    - 邮箱注册/登录：`POST /auth/register` 接受 `email`（主流邮箱域名白名单，trim + 小写归一化；非白名单域名返回 400 `email_domain_not_allowed`，重复返回 409 `email_taken`）与 `password`，`display_name` 可选；兼容旧 `username` 注册。`POST /auth/login` 接受 `email`/`identifier`/`username`（邮箱大小写不敏感）或既有 username/rain_id；错误统一 401 `invalid_credentials`。
+    - 资料完成度：`profile_completed = display_name 非空且最终 avatar_url 非空`，仅 `register/login/refresh` 的 `user` 与 `/me`（SelfUser）返回 `email` / `profile_completed`；公开用户资料不返回 email。
     - 列表分页：`cursor`（不透明）+ `limit`；消息历史使用 `before_seq`/`after_seq` + `limit`，结果按 `seq DESC` 返回。
     - 幂等：发送消息以 `(sender_id, client_msg_id)` 幂等；重复提交返回 200（首次 201）。加好友对虚拟联系人自动通过并返回 200。
     - 媒体：先 `POST /media/uploads` 获取预签名 PUT，直传对象存储后调用 `POST /media/uploads/{attachment_id}/complete`；附件在消息/动态 DTO 中带短时签名 `url`。
@@ -51,7 +53,12 @@ paths:
     post:
       tags: [Auth]
       operationId: register
-      summary: 注册真人账号并登录
+      summary: 注册真人账号并登录（邮箱优先，兼容用户名）
+      description: |
+        主流邮箱注册：`email` 必须符合邮箱格式且在域名白名单（默认 qq.com、foxmail.com、163.com、126.com、yeah.net、
+        gmail.com、outlook.com、hotmail.com、live.com、icloud.com、me.com、yahoo.com、sina.com、sohu.com、139.com、189.cn，
+        可通过服务端 `AUTH_EMAIL_DOMAINS` 配置）；服务端 trim 并转小写。`display_name` 省略时为空串（`profile_completed=false`）。
+        旧客户端仍可仅传 `username` + `display_name`。密码、邮箱/用户名冲突分别返回对应错误。
       security: []
       requestBody:
         required: true
@@ -60,12 +67,23 @@ paths:
             schema: {$ref: '#/components/schemas/RegisterRequest'}
       responses:
         '201':
-          description: 注册成功，返回令牌与设备登记
+          description: 注册成功，返回令牌、设备登记与 SelfUser（含 `email`、`profile_completed`）
           content:
             application/json:
               schema: {$ref: '#/components/schemas/TokenPair'}
+        '400':
+          description: 邮箱域名不在主流邮箱白名单（`email_domain_not_allowed`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+              example:
+                error:
+                  code: email_domain_not_allowed
+                  message: '仅支持主流邮箱域名（qq.com、foxmail.com、163.com、126.com、yeah.net、gmail.com、outlook.com、hotmail.com、live.com、icloud.com、me.com、yahoo.com、sina.com、sohu.com、139.com、189.cn）'
+                  details: {}
+                  request_id: req_email_domain
         '409':
-          description: 用户名冲突（`username_taken`）
+          description: 邮箱已注册（`email_taken`）或用户名/rain_id 冲突（`username_taken` / `rain_id_taken`）
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorEnvelope'}
@@ -75,8 +93,8 @@ paths:
     post:
       tags: [Auth]
       operationId: login
-      summary: 登录（虚拟联系人账号不可登录）
-      description: '`identifier` 可为 `username` 或 `rain_id`。命中 `is_virtual=true` 的用户返回 403 `virtual_login_forbidden`。'
+      summary: 登录（邮箱 / 既有用户名 / rain_id；虚拟联系人账号不可登录）
+      description: '`email`、`identifier` 或 `username` 任一提供：邮箱（大小写不敏感，归一化后匹配）或既有 `username`/`rain_id`。所有账号不存在/密码错误统一 401 `invalid_credentials`。命中 `is_virtual=true` 的用户返回 403 `virtual_login_forbidden`。'
       security: []
       requestBody:
         required: true
@@ -124,7 +142,7 @@ paths:
             schema: {$ref: '#/components/schemas/RefreshRequest'}
       responses:
         '200':
-          description: 新令牌对
+          description: 新令牌对（`user` 为 SelfUser，含 `email`、`profile_completed`）
           content:
             application/json:
               schema: {$ref: '#/components/schemas/TokenPair'}
@@ -171,10 +189,10 @@ paths:
     get:
       tags: [Me]
       operationId: getMe
-      summary: 当前用户信息
+      summary: 当前用户信息（含 email、profile_completed）
       responses:
         '200':
-          description: 当前用户
+          description: 当前用户（Me = SelfUser + unread_total）
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Me'}
@@ -182,7 +200,7 @@ paths:
     patch:
       tags: [Me]
       operationId: updateMe
-      summary: 修改当前用户资料
+      summary: 修改当前用户资料（display_name / bio / avatar_attachment_id 或 avatar_url）
       requestBody:
         required: true
         content:
@@ -190,7 +208,7 @@ paths:
             schema: {$ref: '#/components/schemas/UpdateMeRequest'}
       responses:
         '200':
-          description: 更新后的用户
+          description: 更新后的用户（含重新计算的 profile_completed）
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Me'}
@@ -2027,6 +2045,8 @@ components:
         - not_found
         - conflict
         - username_taken
+        - email_taken
+        - email_domain_not_allowed
         - rain_id_taken
         - already_friends
         - friend_request_exists
@@ -2099,6 +2119,15 @@ components:
               enum: [none, friend, pending_in, pending_out, self]
               description: 当前登录用户与目标用户的关系
             created_at: {type: string, format: date-time}
+    SelfUser:
+      description: 仅 self 场景（register/login/refresh 的 user、/me）；公开用户资料不返回 email/profile_completed。
+      allOf:
+        - $ref: '#/components/schemas/User'
+        - type: object
+          required: [email, profile_completed]
+          properties:
+            email: {type: [string, 'null'], format: email, description: '归一化小写邮箱（旧 username 账号/虚拟联系人可为 null）'}
+            profile_completed: {type: boolean, description: 'display_name 非空且最终 avatar_url 非空'}
     UserListResponse:
       type: object
       required: [items, has_more]
@@ -2112,21 +2141,33 @@ components:
     # ───────────── Auth / Me ─────────────
     RegisterRequest:
       type: object
-      required: [username, password, display_name, device]
+      description: '`email` 与 legacy `username` 至少提供其一；`email` 为主流邮箱（大小写归一化为小写）。'
+      required: [password, device]
+      anyOf:
+        - required: [email]
+        - required: [username]
       properties:
-        username: {type: string, pattern: '^[a-z0-9_]{3,32}$'}
+        email: {type: string, format: email, maxLength: 254, description: 主流邮箱域名白名单；trim + 小写归一化}
+        username: {type: string, pattern: '^[a-z0-9_]{3,32}$', deprecated: true, description: 兼容旧客户端（可选）}
         password: {type: string, minLength: 8, maxLength: 72}
-        display_name: {type: string, minLength: 1, maxLength: 32}
+        display_name: {type: string, minLength: 1, maxLength: 32, description: 可选；省略或空白（仅 email 注册）时为空串且 profile_completed=false；仅 username 旧路径必填}
         device: {$ref: '#/components/schemas/DeviceInput'}
     LoginRequest:
       type: object
-      required: [identifier, password, device]
+      description: '`identifier` / `email` / `username` 任一提供；邮箱大小写不敏感，兼容既有 username 与 rain_id。'
+      required: [password, device]
+      anyOf:
+        - required: [identifier]
+        - required: [email]
+        - required: [username]
       properties:
         identifier:
           type: string
-          description: username 或 rain_id
-          minLength: 3
-          maxLength: 64
+          description: 邮箱、username 或 rain_id（兼容旧字段）
+          minLength: 1
+          maxLength: 254
+        email: {type: string, format: email, description: 邮箱登录简写（大小写不敏感）}
+        username: {type: string, description: 用户名或邮箱登录简写（兼容）}
         password: {type: string, minLength: 8, maxLength: 72}
         device: {$ref: '#/components/schemas/DeviceInput'}
     RefreshRequest:
@@ -2163,21 +2204,23 @@ components:
         token_type: {type: string, const: Bearer}
         expires_in: {type: integer, description: access_token 有效秒数（900）}
         refresh_expires_in: {type: integer, description: refresh_token 有效秒数（2592000）}
-        user: {$ref: '#/components/schemas/User'}
+        user: {$ref: '#/components/schemas/SelfUser'}
         im: {$ref: '#/components/schemas/ImCredentials'}
         device: {$ref: '#/components/schemas/Device'}
     Me:
       allOf:
-        - $ref: '#/components/schemas/User'
+        - $ref: '#/components/schemas/SelfUser'
         - type: object
           required: [unread_total]
           properties:
             unread_total: {type: integer, minimum: 0}
     UpdateMeRequest:
       type: object
+      description: '`avatar_attachment_id` 与 `avatar_url` 互斥（同时提供 422 validation_error）；`avatar_url=null` 或 `avatar_attachment_id=null` 清除头像。更新后按 display_name 非空且最终 avatar_url 非空重新计算 profile_completed。'
       properties:
         display_name: {type: string, minLength: 1, maxLength: 32}
-        avatar_attachment_id: {type: [string, 'null'], format: uuid}
+        avatar_attachment_id: {type: [string, 'null'], format: uuid, description: 本人已上传完成的 avatar 附件（返回签名 URL，优先于自定义 URL）}
+        avatar_url: {type: [string, 'null'], format: uri, maxLength: 2048, description: '直接设置头像 URL（仅 http/https）；传 null 清除头像及附件绑定'}
         bio: {type: string, maxLength: 200}
     ChangePasswordRequest:
       type: object

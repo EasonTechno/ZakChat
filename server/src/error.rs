@@ -44,6 +44,11 @@ pub enum AppError {
     BadRequest {
         message: String,
     },
+    /// HTTP 400 with a stable contract error code (e.g. `email_domain_not_allowed`).
+    BadRequestCode {
+        code: &'static str,
+        message: String,
+    },
     Validation {
         message: String,
         details: Map<String, Value>,
@@ -79,6 +84,13 @@ pub enum AppError {
 impl AppError {
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::BadRequest {
+            message: message.into(),
+        }
+    }
+
+    pub fn bad_request_code(code: &'static str, message: impl Into<String>) -> Self {
+        Self::BadRequestCode {
+            code,
             message: message.into(),
         }
     }
@@ -202,7 +214,9 @@ impl AppError {
 
     pub fn status(&self) -> StatusCode {
         match self {
-            AppError::BadRequest { .. } => StatusCode::BAD_REQUEST,
+            AppError::BadRequest { .. } | AppError::BadRequestCode { .. } => {
+                StatusCode::BAD_REQUEST
+            }
             AppError::Validation { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::Unauthorized { .. } => StatusCode::UNAUTHORIZED,
             AppError::Forbidden { .. } => StatusCode::FORBIDDEN,
@@ -217,6 +231,7 @@ impl AppError {
     pub fn code(&self) -> &'static str {
         match self {
             AppError::BadRequest { .. } => "bad_request",
+            AppError::BadRequestCode { code, .. } => code,
             AppError::Validation { .. } => "validation_error",
             AppError::Unauthorized { code, .. } => code,
             AppError::Forbidden { code, .. } => code,
@@ -231,6 +246,7 @@ impl AppError {
     pub fn body(&self, request_id: String) -> ErrorEnvelope {
         let (code, message, details) = match self {
             AppError::BadRequest { message } => ("bad_request".to_string(), message.clone(), None),
+            AppError::BadRequestCode { code, message } => (code.to_string(), message.clone(), None),
             AppError::Validation { message, details } => (
                 "validation_error".to_string(),
                 message.clone(),

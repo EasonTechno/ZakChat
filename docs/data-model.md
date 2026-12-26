@@ -95,6 +95,7 @@ CREATE TABLE users (
   password_hash        text,                       -- Argon2id PHC 串；虚拟联系人为 NULL
   display_name         text NOT NULL,
   avatar_attachment_id uuid,                       -- FK 在 attachments 创建后补充
+  avatar_url           text,                       -- P2：PATCH /me avatar_url 直接设置（http/https；null 清除）
   bio                  text NOT NULL DEFAULT '',
   is_virtual           boolean NOT NULL DEFAULT false,
   owner_id             uuid REFERENCES users(id),  -- 仅虚拟联系人：创建者
@@ -105,11 +106,17 @@ CREATE TABLE users (
   deleted_at           timestamptz,                -- 软删墓碑（虚拟联系人/真人注销）
   CONSTRAINT users_rain_id_format CHECK (rain_id ~ '^[a-z0-9_]{4,24}$'),
   CONSTRAINT users_shape CHECK (
-    (is_virtual = false AND owner_id IS NULL AND username IS NOT NULL AND password_hash IS NOT NULL)
+    (is_virtual = false AND owner_id IS NULL AND (username IS NOT NULL OR email IS NOT NULL) AND password_hash IS NOT NULL)
     OR
     (is_virtual = true  AND owner_id IS NOT NULL AND username IS NULL AND password_hash IS NULL AND email IS NULL AND is_elite = false)
   ),
-  CONSTRAINT users_owner_not_self CHECK (owner_id IS NULL OR owner_id <> id)
+  CONSTRAINT users_owner_not_self CHECK (owner_id IS NULL OR owner_id <> id),
+  CONSTRAINT users_email_lowercase CHECK (
+    email IS NULL OR (email = lower(btrim(email)) AND char_length(email) BETWEEN 3 AND 254)
+  ),
+  CONSTRAINT users_avatar_url_len CHECK (
+    avatar_url IS NULL OR char_length(avatar_url) BETWEEN 1 AND 2048
+  )
 );
 CREATE UNIQUE INDEX users_rain_id_key   ON users (rain_id);
 CREATE UNIQUE INDEX users_username_key  ON users (lower(username)) WHERE username IS NOT NULL;
@@ -119,6 +126,18 @@ CREATE INDEX users_owner_idx            ON users (owner_id) WHERE is_virtual = t
 
 -- 3.1.2 attachments 定义见 3.7；建表后补充：
 -- ALTER TABLE users ADD CONSTRAINT users_avatar_fk FOREIGN KEY (avatar_attachment_id) REFERENCES attachments(id) ON DELETE SET NULL;
+
+**邮箱注册/登录与资料完成度（P2）**：`email` 列与 `users_email_key` 已在 `20261226000001_init.sql` 中定义；
+`migration 20261226000003_email_auth.sql` 用 `ADD COLUMN IF NOT EXISTS`（email/avatar_url）、小写归一化回填、
+`CREATE UNIQUE INDEX IF NOT EXISTS users_email_key`、`users_email_lowercase` / `users_avatar_url_len` 并重建
+`users_shape`（真人账号允许 `username IS NULL` + `email IS NOT NULL`），同时兼容全新库与已初始化库。
+- 注册：`POST /api/v1/auth/register` 同时接受 `email`（必填其一；trim + 小写；服务层校验主流邮箱域名白名单
+  `AUTH_EMAIL_DOMAINS`，非白名单返回 400 `email_domain_not_allowed`；重复 409 `email_taken`）与旧 `username`；
+  `display_name` 仅 email 路径可选（省略为空串）。
+- 登录：`POST /api/v1/auth/login` 支持 `email`（大小写不敏感，按 `lower(email)` 查）、既有 `username`/`rain_id`；账号统一错误 401 `invalid_credentials`。
+- 资料：`PATCH /api/v1/me` 支持 `display_name`、`bio`、`avatar_attachment_id` 与 `avatar_url`（附件与 URL 互斥，
+  URL 仅 http/https ≤ 2048；`null` 清除头像）。`profile_completed = display_name 非空 AND 最终 avatar_url 非空` 为响应派生字段，
+  不落库；仅 `register/login/refresh` 的 `user` 与 `/me`（SelfUser）返回 `email`/`profile_completed`，公开用户资料不返回。
 
 -- 3.1.3 devices：每台已登录设备；im_user_id 供实时通道路由
 CREATE TABLE devices (
@@ -162,7 +181,7 @@ CREATE INDEX sessions_user_device_idx ON sessions (user_id, device_id, issued_at
 CREATE INDEX sessions_family_idx      ON sessions (family_id);
 ```
 
-**虚拟账号不可登录的实现不变量**：`users_shape` 约束保证 `is_virtual=true` 时 `username`、`password_hash` 为 `NULL`；登录查询按 `lower(username)` 或 `rain_id` 命中后先判 `is_virtual` → 直接 403 `virtual_login_forbidden`；`POST /auth/refresh` 校验 session 所属用户 `is_virtual`（理论不可达，双保险）。
+**虚拟账号不可登录的实现不变量**：`users_shape` 约束保证 `is_virtual=true` 时 `username`、`email`、`password_hash` 为 `NULL`；登录查询按 `lower(email)`（含 `@`）、`lower(username)` 或 `rain_id` 命中后先判 `is_virtual` → 直接 403 `virtual_login_forbidden`；`POST /auth/refresh` 校验 session 所属用户 `is_virtual`（理论不可达，双保险）。
 
 ### 3.2 好友与群组
 
@@ -705,6 +724,7 @@ ALTER TABLE users
 ## 7. 迁移与容量
 
 - 迁移文件命名：`server/migrations/0001_init.sql`（本文件 §2–§3 全量 DDL，按 §3.7 末尾顺序建表）、后续按功能 `NNNN_<slug>.sql`；CI 在空库重放全部迁移并跑 `sqlx prepare` 校验。
+- 现有迁移：`20261226000001_init.sql`（26 表/20 ENUM）、`20261226000002_p2_runtime.sql`（`vc_triggers.available_at` 与索引）、`20261226000003_email_auth.sql`（email/avatar_url 兼容、约束与索引修复）；均已包含在本仓库，空库按版本顺序执行。
 - 分区评估：`sync_events`、`sandbox_logs`、`vc_run_events` 增长最快；P3 前单表 + 清理任务足够（预估 100 DAU、50 条消息/人/日 → `sync_events` 约 1.5 万行/日，30 天约 45 万行）；超过 5000 万行时按 `created_at` 月度分区。
 - `memories.embedding` 维度：当前 `VECTOR(1536)`；若供应商 embedding 维度不同（1024/3072 等），在 P2 开工前按选定模型调整迁移，并增加 `embedding_model text` 记录维度来源，检索时按当前模型过滤。**待 owner 确认模型后定稿**。
 - `pg_trgm` 仅用于 `users.display_name` 模糊搜索；消息/朋友圈全文检索不在 P0–P3 范围。

@@ -9,9 +9,10 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
 - `src/main.rs` / `src/lib.rs` / `src/runtime.rs`：`zakchat-server` 主二进制（`APP_ROLE=all|api|worker`）+ 运行时装配
   （`SANDBOX_RUNNER=docker|local|stub`）
 - `src/bin/zakchat_gateway.rs`：`zakchat-gateway` 二进制（宿主 `sandbox-gateway`：HTTP :8090 + 正向代理 :3128）
-- `config`、`error`（统一 `ErrorEnvelope` + `request_id`）、`auth`（Argon2id、access JWT、refresh 轮换/重用检测、设备级 `typ=im` JWT 且校验 `sub == u<uid>d<sha256(did)[..12]>`）、`validation`、`cursor`
+- `config`、`error`（统一 `ErrorEnvelope` + `request_id`，含 `BadRequestCode` 400 稳定错误码）、`auth`（Argon2id、access JWT、refresh 轮换/重用检测、设备级 `typ=im` JWT 且校验 `sub == u<uid>d<sha256(did)[..12]>`、邮箱注册/登录）、`validation`（邮箱格式/域名白名单/avatar_url）、`cursor`
 - `migrations/20261226000001_init.sql`：与 `docs/data-model.md` 对齐的 **26 张表 + 20 个 ENUM**（pgvector / pg_trgm）
 - `migrations/20261226000002_p2_runtime.sql`：P2 内部增量（`vc_triggers.available_at` 重试/退避调度与索引；不改变文档表结构）
+- `migrations/20261226000003_email_auth.sql`：邮箱注册/登录与资料完成度（`email`/`avatar_url` 兼容列、`IF NOT EXISTS` 安全补列、邮箱小写回填与唯一索引、放宽 `users_shape` 允许 `username=NULL` + `email` 真人账号、`users_email_lowercase`/`users_avatar_url_len` 约束）
 - `models/`、`repos/`（`traits.rs` + `pg.rs` + `memory.rs`：生产 PostgreSQL，测试同构内存实现）
 - `services/`：auth/user/friend/conversation/message/group/moment/media/virtual_contact/sync/reply/pi/pi_cli/sandbox/sandbox_docker/sandbox_proxy/sandbox_token/vc_queue
 - `gateway/`：宿主 `sandbox-gateway`（`mod.rs` HTTP 端点 + `proxy.rs` 白名单正向代理）
@@ -47,6 +48,26 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
 6. **异步人格蒸馏**：`POST .../persona/distillations` 写 `pending` 并入队 `zakchat:vc:distill`；`DistillationWorker` 领取并只读取
    创建者 `source='impersonation'`、`actor_id=owner` 的文本消息，样本 <3 仍 422；`mode=apply` 完成后写
    `virtual_contacts.distilled_persona` + 审计 + sync/实时。
+
+## 邮箱注册/登录与资料完成度（P2 增量）
+
+- **注册** `POST /api/v1/auth/register`：接受 `email` + `password` + 可选 `display_name` + `device`（兼容旧 `username` + `display_name`）。
+  - `email` 去除首尾空白并转小写归一化；格式错误返回 422 `validation_error`（`details.field="email"`）。
+  - 域名白名单默认：`qq.com`、`foxmail.com`、`163.com`、`126.com`、`yeah.net`、`gmail.com`、`outlook.com`、`hotmail.com`、
+    `live.com`、`icloud.com`、`me.com`、`yahoo.com`、`sina.com`、`sohu.com`、`139.com`、`189.cn`；可通过
+    `AUTH_EMAIL_DOMAINS`（逗号分隔）覆盖/扩展。非白名单域名返回 **400 `email_domain_not_allowed`**。
+  - 重复邮箱（忽略大小写）返回 **409 `email_taken`**；旧 `username` 冲突仍为 409 `username_taken`。
+  - 仅 email 路径允许省略 `display_name`（存空串）；`rain_id` 优先取 username/邮箱 local part 清洗后 4–24 位，否则生成 `u_<10hex>`。
+  - 返回 `TokenPair`：`access_token`/`refresh_token`/`im`/`device` + `user`（`SelfUser`：含 `email`、`profile_completed`，缺昵称或头像时为 `false`）。
+- **登录** `POST /api/v1/auth/login`：`identifier`、`email` 或 `username` 任一提供；邮箱（大小写不敏感）、既有 username、rain_id 均可登录；
+  账号/密码错误统一 401 `invalid_credentials`；虚拟联系人命中返回 403 `virtual_login_forbidden`；refresh/me 同样返回 `email` 与 `profile_completed`。
+- **资料更新** `PATCH /api/v1/me`：支持 `display_name`、`bio`、`avatar_attachment_id`（本人已上传完成的 avatar 附件）与
+  `avatar_url`（http/https，≤2048 字符；`null` 清除头像）；两者同时提供返回 422。返回 `email`、`profile_completed`；
+  `profile_completed = display_name 非空且最终 avatar_url 非空`（附件签名 URL 优先，否则使用自定义 `avatar_url`）。
+- **隐私**：`email`/`profile_completed` 仅出现在 `register/login/refresh` 的 `user` 与 `/me`；`/users/{id}`、好友/群成员列表使用
+  公开 `User`/`UserSummary`，不返回邮箱。
+- **迁移兼容**：`init` 已含 `users.email` + `users_email_key`；`20261226000003_email_auth.sql` 使用 `IF NOT EXISTS` 补列/索引并可重复应用在
+  已有库，新增 `users.avatar_url`，回填小写邮箱并重建 `users_shape`（允许 email-only 真人账号），虚拟联系人约束保持 `username/email/password_hash` 全 NULL。
 
 ## 快速开始
 
@@ -100,6 +121,9 @@ cargo build --bins             # zakchat-server + zakchat-gateway
 
 测试覆盖（在 P1 85 路由/鉴权/好友/会话/媒体/朋友圈/群/同步基础上新增 P2）：
 
+- `email_auth_flow.rs`：邮箱注册归一化（大小写/空白）、全部主流域名白名单、非白名单 400 `domain_not_allowed`、重复邮箱 409
+  `email_taken`、格式 422、兼容 username、邮箱/identifier/username 登录与统一错误、refresh/me 返回 `email`/`profile_completed`、
+  `/users/{id}` 不泄邮箱、`PATCH /me` 设置/清除 `avatar_url` 与 `avatar_attachment_id`、`profile_completed` 全流程、虚拟联系人不可登录。
 - `p2_runtime.rs`：防抖 3 条消息合并为 1 Run/1 回复（上下文含 3 条、`trigger_message_ids` 全记录）；
   Run 期间撤回/关闭 autoReply/删除联系人 → Run `cancelled` 且不写消息；`memory_save` 仅 `allow_tools=true` 落 `source='ai'`；
   Redis 队列入队（Trigger/Distill）、异步蒸馏 `pending → succeeded` + apply；本地 fake agent CLI 端到端 NDJSON 流
@@ -128,6 +152,7 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
 | --- | --- |
 | `DATABASE_URL` / `DATABASE_AUTO_MIGRATE` / `DATABASE_MAX_CONNECTIONS` | PostgreSQL（pgvector + pg_trgm） |
 | `JWT_SECRET`（≥32） / `ACCESS_TOKEN_TTL_SECS` / `REFRESH_TOKEN_TTL_DAYS` | access JWT；refresh 轮换 + family 重用吊销 |
+| `AUTH_EMAIL_DOMAINS` | 邮箱注册域名白名单（逗号分隔；默认 16 个主流邮箱域名） |
 | `IM_JWT_SECRET`（≥32） / `IM_HOST` / `IM_TCP_PORT` / `IM_USE_TLS` | 设备级 `im_user_id` + `typ=im` JWT 24h |
 | `IM_SIDECAR_URL` / `INTERNAL_TOKEN` / `SIDECAR_RETRY_ATTEMPTS` / `SIDECAR_RETRY_BASE_MS` | MobileIMSDK sidecar 桥 + 重试 |
 | `REDIS_URL`（可选） / `VC_TRIGGER_STREAM` / `VC_DISTILL_STREAM` / `VC_CONTACT_LOCK_TTL_SECS` | P2 队列/锁；未设时 DB 轮询 + 进程内锁兜底 |
@@ -152,7 +177,7 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
 `attachments`、`moments`、`moments_media`、`moment_likes`、`moment_comments`、`virtual_contacts`、
 `virtual_contact_policies`、`memories`、`persona_distillations`、`vc_runs`、`vc_triggers`、`vc_run_events`、
 `vc_audit_logs`、`sandbox_sessions`、`sandbox_logs`、`sync_events`。
-（P2 迁移仅新增 `vc_triggers.available_at` 及查询索引，不改文档表/列语义。）
+（P2 迁移仅新增 `vc_triggers.available_at` 及查询索引；`20261226000003_email_auth.sql` 在 `users` 上补充 `email`/`avatar_url` 兼容列与约束、放宽 `users_shape` 允许 email-only 真人账号，均不改 26 张业务表集合。）
 
 ## 错误与约定
 
@@ -160,6 +185,8 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
   `details.contact_id`）等契约错误码保持 P1 行为；P2 新增内部网关错误 `tool_not_allowed`、`domain_not_allowed`、
   `ssrf_blocked`、`quota_exceeded`、`llm_timeout`、`llm_rate_limited`、`llm_error`、`llm_not_configured`、
   `invalid_internal_token`、`internal_auth_not_configured`。
+- 邮箱/资料：`email_domain_not_allowed`（400）、`email_taken`（409，忽略大小写重复）、`validation_error`（422，邮箱格式/avatar_url 等）、
+  登录统一 `invalid_credentials`（401）、虚拟账号 `virtual_login_forbidden`（403）。
 - `ReplyWorker` 失败错误码分类：`sandbox_unavailable` / `llm_timeout` / `llm_rate_limited` / `llm_error`。
 
 ## 实时通道与 MobileIMSDK sidecar（方案 A）

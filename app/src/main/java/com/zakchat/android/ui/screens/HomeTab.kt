@@ -88,14 +88,14 @@ private fun startOfTodayMillis(): Long {
 }
 
 @Composable
-private fun homeCardColors(type: HomeCardType): Pair<Color, Color> {
+private fun homeCardAccent(type: HomeCardType): Color {
     val cs = MochiTheme.colorScheme
     return when (type) {
-        HomeCardType.Schedule -> cs.primaryContainer to cs.onPrimaryContainer
-        HomeCardType.Reply -> cs.tertiaryContainer to cs.onTertiaryContainer
-        HomeCardType.Summary -> cs.secondaryContainer to cs.onSecondaryContainer
-        HomeCardType.Advice -> cs.surfaceContainerHigh to cs.onSurface
-        HomeCardType.Control -> cs.surfaceContainerHighest to cs.onSurface
+        HomeCardType.Schedule -> cs.primary
+        HomeCardType.Reply -> cs.tertiary
+        HomeCardType.Summary -> cs.secondary
+        HomeCardType.Advice -> cs.primary
+        HomeCardType.Control -> cs.onSurfaceVariant
     }
 }
 
@@ -361,7 +361,7 @@ fun HomeTab(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 32.dp, bottom = 32.dp)
+                            .padding(top = 28.dp, bottom = 28.dp)
                             .mochiGuideAnchor("home-focus"),
                     ) {
                         MochiBlurCrossfade(
@@ -478,7 +478,11 @@ private fun HomePill(
     onClick: () -> Unit,
 ) {
     val type = HomeCardType.entries[index]
-    val (container, content) = homeCardColors(type)
+    val cs = MochiTheme.colorScheme
+    val accent = homeCardAccent(type)
+    // 中性玻璃底：真机为 MochiGlass 液态玻璃（白/深灰染色的通透材质），模拟器回退为中性实色，避免主题容器色在 Monet 下偏紫
+    val container = cs.surfaceContainerHigh
+    val content = cs.onSurface
     val shape = remember { MochiRoundedRectangle(24.dp) }
     // 浮动玻璃胶囊：mochi 官方 ProminentGlass 按钮（MochiGlass 液态玻璃材质 + 折射高光 + 按压反馈），
     // 叠加阴影与压在主卡边缘上的层次；模拟器 SwiftShader 回退时自动变为实色。
@@ -492,9 +496,9 @@ private fun HomePill(
                 glow = Color.White.copy(alpha = 0.28f),
             ),
             cornerRadius = 24.dp,
-            minHeight = 70.dp,
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-            modifier = Modifier.fillMaxWidth().height(70.dp),
+            minHeight = 64.dp,
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth().height(64.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -502,12 +506,12 @@ private fun HomePill(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 MochiListIconTile(
-                    containerColor = content.copy(alpha = 0.14f),
-                    contentColor = content,
-                    size = 32.dp,
-                    cornerRadius = 12.dp,
+                    containerColor = accent.copy(alpha = 0.14f),
+                    contentColor = accent,
+                    size = 30.dp,
+                    cornerRadius = 11.dp,
                 ) {
-                    MochiLucideIcon(type.icon, size = 17.dp, tint = content)
+                    MochiLucideIcon(type.icon, size = 16.dp, tint = accent)
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
@@ -520,7 +524,7 @@ private fun HomePill(
                     Text(
                         text = summary,
                         style = MochiTheme.textStyles.footnote,
-                        color = content.copy(alpha = 0.76f),
+                        color = content.copy(alpha = 0.66f),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -556,8 +560,9 @@ private fun HomeFocusCard(
     onGroupDnd: (Boolean) -> Unit,
     onAdviceClick: (Int) -> Unit,
 ) {
-    val (container, content) = homeCardColors(type)
     val cs = MochiTheme.colorScheme
+    val accent = homeCardAccent(type)
+    val content = cs.onSurface
     val empty = when (type) {
         HomeCardType.Schedule -> activityRows.isEmpty() && todayMomentCount == 0
         HomeCardType.Reply -> replyRows.isEmpty() && pendingRequests == 0
@@ -565,21 +570,12 @@ private fun HomeFocusCard(
         HomeCardType.Advice -> advice.isEmpty()
         HomeCardType.Control -> false
     }
+    // 官方默认分组卡片（中性表面色），不再整张铺主题容器色；强调色只用在图标 / 状态小区域
     MochiListCard(
-        colors = MochiListDefaults.colors(
-            container = container,
-            content = content,
-            secondary = content.copy(alpha = 0.72f),
-            divider = content.copy(alpha = 0.12f),
-            highlight = content.copy(alpha = 0.08f),
-            accent = content,
-            destructive = content,
-            chevron = content.copy(alpha = 0.6f),
-        ),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 48.dp, bottom = 48.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 44.dp, bottom = 44.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
@@ -588,12 +584,12 @@ private fun HomeFocusCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 MochiListIconTile(
-                    containerColor = content.copy(alpha = 0.14f),
-                    contentColor = content,
-                    size = 36.dp,
-                    cornerRadius = 13.dp,
+                    containerColor = accent.copy(alpha = 0.14f),
+                    contentColor = accent,
+                    size = 34.dp,
+                    cornerRadius = 12.dp,
                 ) {
-                    MochiLucideIcon(type.icon, size = 20.dp, tint = content)
+                    MochiLucideIcon(type.icon, size = 19.dp, tint = accent)
                 }
                 Column(Modifier.weight(1f)) {
                     Text(
@@ -606,15 +602,15 @@ private fun HomeFocusCard(
                     Text(
                         text = type.subtitle,
                         style = MochiTheme.textStyles.footnote,
-                        color = content.copy(alpha = 0.72f),
+                        color = cs.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
                 MochiListStatusChip(
                     text = positionLabel,
-                    containerColor = content.copy(alpha = 0.12f),
-                    contentColor = content,
+                    containerColor = cs.surfaceContainerHigh,
+                    contentColor = cs.onSurfaceVariant,
                 )
             }
 
@@ -697,7 +693,6 @@ private fun ScheduleBody(
         MochiEmptyState(
             title = "今日暂无日程",
             message = "今天的聊天、群聊与动态会汇总在这里。",
-            icon = { MochiLucideIcon("calendar", size = 36.dp, tint = content) },
         )
         return
     }
@@ -740,7 +735,6 @@ private fun ReplyBody(
         MochiEmptyState(
             title = "没有待处理消息",
             message = "所有会话都已读，新的未读消息与好友申请会出现在这里。",
-            icon = { MochiLucideIcon("inbox", size = 36.dp, tint = content) },
         )
         return
     }
@@ -789,7 +783,6 @@ private fun SummaryBody(
         MochiEmptyState(
             title = "今天还没有记录",
             message = "发送消息、发布动态或新增联系人后，这里会生成今日总结。",
-            icon = { MochiLucideIcon("book-open", size = 36.dp, tint = content) },
         )
         return
     }
@@ -825,7 +818,6 @@ private fun AdviceBody(
         MochiEmptyState(
             title = "暂时没有建议",
             message = "当前状态良好，有新的建议时会出现在这里。",
-            icon = { MochiLucideIcon("lightbulb", size = 36.dp, tint = content) },
         )
         return
     }

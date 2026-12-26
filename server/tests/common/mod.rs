@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use zakchat_server::config::Config;
-use zakchat_server::realtime::{HubTransport, RealtimeTransport, WsHub};
+use zakchat_server::realtime::{CompositeTransport, HubTransport, RealtimeTransport, WsHub};
 use zakchat_server::repos::Repos;
 use zakchat_server::routes::build_router;
 use zakchat_server::runtime::build_execution_runtime_with;
@@ -64,6 +64,37 @@ pub async fn test_app_with_parts(
     queue: Option<Arc<dyn VcQueue>>,
 ) -> TestApp {
     build_test_app_with(Config::for_tests(), engine, orchestrator, queue).await
+}
+
+/// Test app with an extra realtime transport (e.g. a recording sidecar mock).
+pub async fn build_test_app_with_transport(
+    config: Config,
+    engine: Arc<dyn ReplyEngine>,
+    extra: Arc<dyn RealtimeTransport>,
+) -> TestApp {
+    let repos = Repos::memory();
+    let runtime = build_execution_runtime_with(&config, &repos, None).expect("test runtime");
+    let ws_hub = Arc::new(WsHub::new());
+    let transports: Vec<Arc<dyn RealtimeTransport>> =
+        vec![Arc::new(HubTransport::new(ws_hub.clone())), extra];
+    let realtime: Arc<dyn RealtimeTransport> = Arc::new(CompositeTransport::new(transports));
+    let storage = Arc::new(S3Presigner::from_config(&config.s3).expect("valid s3 config"));
+    let state = Arc::new(AppState::new(
+        config,
+        repos,
+        None,
+        storage,
+        realtime,
+        ws_hub,
+        engine,
+        Arc::new(ToolRegistry::default()),
+        runtime.sandbox_orchestrator,
+        runtime.vc_queue,
+        runtime.contact_lock,
+        runtime.sandbox_jwt,
+    ));
+    let router = build_router(state.clone());
+    TestApp { state, router }
 }
 
 pub async fn build_test_app_with(

@@ -136,11 +136,24 @@ pub async fn change_password(
         .users
         .update_password_hash(caller.id, new_hash, now)
         .await?;
+    let devices = state.repos.users.list_devices(caller.id, true).await?;
     state
         .repos
         .users
         .revoke_other_device_sessions(caller.id, device_id, "password_changed", now)
         .await?;
+    // Kick other devices offline at the MobileIMSDK sidecar (best-effort;
+    // session revocation already makes REST tokens unusable).
+    for device in devices {
+        if device.device_id == device_id || device.revoked_at.is_some() {
+            continue;
+        }
+        if let Some(im_user_id) = device.im_user_id.as_deref() {
+            if let Err(err) = state.realtime.kick(im_user_id, 2).await {
+                tracing::warn!(error = %err, im_user_id = %im_user_id, "failed to kick device after password change");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -205,7 +218,7 @@ pub async fn update_device(
 }
 
 pub async fn delete_device(state: &AppState, caller: &User, device_id: &str) -> AppResult<()> {
-    let Some(_device) = state.repos.users.find_device(caller.id, device_id).await? else {
+    let Some(device) = state.repos.users.find_device(caller.id, device_id).await? else {
         return Err(AppError::not_found());
     };
     let now = Utc::now();
@@ -219,6 +232,11 @@ pub async fn delete_device(state: &AppState, caller: &User, device_id: &str) -> 
         .users
         .revoke_device(caller.id, device_id, now)
         .await?;
+    if let Some(im_user_id) = device.im_user_id.as_deref() {
+        if let Err(err) = state.realtime.kick(im_user_id, 2).await {
+            tracing::warn!(error = %err, im_user_id = %im_user_id, "failed to kick removed device at sidecar");
+        }
+    }
     Ok(())
 }
 

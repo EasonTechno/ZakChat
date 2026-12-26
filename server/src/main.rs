@@ -10,7 +10,8 @@ use tokio_util::sync::CancellationToken;
 use zakchat_server::config::{ensure_valid_config, Config};
 use zakchat_server::db;
 use zakchat_server::realtime::{
-    CompositeTransport, HubTransport, RealtimeTransport, SidecarTransport, WsHub,
+    CompositeTransport, HubTransport, ImTargetDirectory, RealtimeTransport, RepoImTargetDirectory,
+    SidecarTransport, WsHub,
 };
 use zakchat_server::repos::Repos;
 use zakchat_server::routes::build_router;
@@ -45,7 +46,12 @@ async fn main() -> Result<()> {
     let mut transports: Vec<Arc<dyn RealtimeTransport>> =
         vec![Arc::new(HubTransport::new(ws_hub.clone()))];
     if let (Some(url), Some(token)) = (&config.im_sidecar_url, &config.internal_token) {
-        transports.push(Arc::new(SidecarTransport::new(url.clone(), token.clone())));
+        let directory: Arc<dyn ImTargetDirectory> =
+            Arc::new(RepoImTargetDirectory::new(repos.clone()));
+        transports.push(Arc::new(
+            SidecarTransport::new(url.clone(), token.clone(), directory)
+                .with_retry(config.sidecar_retry_attempts, config.sidecar_retry_base_ms),
+        ));
         tracing::info!(sidecar = %url, "realtime transport: hub + MobileIMSDK sidecar bridge");
     } else {
         tracing::info!(

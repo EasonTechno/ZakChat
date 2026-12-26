@@ -1,5 +1,9 @@
 package com.zakchat.android.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -45,6 +50,7 @@ import ui.feice.mochi.basic.MochiButton
 import ui.feice.mochi.basic.MochiButtonStyle
 import ui.feice.mochi.basic.MochiChip
 import ui.feice.mochi.basic.MochiChipGroup
+import ui.feice.mochi.basic.MochiContextMenu
 import ui.feice.mochi.basic.MochiEditMenuItem
 import ui.feice.mochi.basic.MochiEmptyState
 import ui.feice.mochi.basic.MochiIconButton
@@ -80,11 +86,27 @@ fun MomentsTab() {
     val scope = rememberCoroutineScope()
     val profile by graph.auth.profile.collectAsState()
     val moments by graph.moments.moments.collectAsState()
+    val settings by graph.settings.settings.collectAsState()
+    val cs = MochiTheme.colorScheme
     val backdrop = rememberMochiBackdrop()
     val lightbox = rememberMochiLightboxState()
     val shareSheet = rememberMochiSheetState()
     var sharingMoment by remember { mutableStateOf<Moment?>(null) }
     val clipboard = LocalClipboardManager.current
+
+    val coverPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val imported = graph.media.importImage(uri, 1600)
+                if (imported != null) {
+                    graph.settings.setMomentsCover(imported.path)
+                    toast.show("封面已更新")
+                } else {
+                    toast.show("封面读取失败")
+                }
+            }
+        }
+    }
 
     val authorName = profile.nickname.ifBlank { "我" }
     val captionMap = remember(moments) {
@@ -110,14 +132,70 @@ fun MomentsTab() {
             },
         ) {
             item(key = "moments-cover") {
+                val coverPath = settings.momentsCoverPath
                 Column(Modifier.fillMaxWidth()) {
                     Box(
                         Modifier
                             .fillMaxWidth()
-                            .height(104.dp)
+                            .height(156.dp)
                             .clip(ui.feice.mochi.shape.MochiRoundedRectangle(24.dp))
-                            .background(MochiTheme.colorScheme.primaryContainer),
-                    )
+                            .background(
+                                if (coverPath == null) {
+                                    Brush.linearGradient(listOf(cs.primaryContainer, cs.tertiaryContainer))
+                                } else {
+                                    Brush.linearGradient(listOf(cs.surfaceContainerHigh, cs.surfaceContainerHigh))
+                                },
+                            ),
+                    ) {
+                        if (coverPath != null) {
+                            MediaImage(
+                                path = coverPath,
+                                modifier = Modifier.fillMaxSize(),
+                                contentDescription = "朋友圈封面",
+                                contentScale = ContentScale.Crop,
+                                maxSize = 1200,
+                            )
+                        } else {
+                            Column(
+                                modifier = Modifier.align(Alignment.Center),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                MochiLucideIcon("images", size = 30.dp, tint = cs.onPrimaryContainer.copy(alpha = 0.78f))
+                                Text(
+                                    text = "还没有封面背景",
+                                    style = MochiTheme.textStyles.footnote.emphasized(),
+                                    color = cs.onPrimaryContainer.copy(alpha = 0.78f),
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            MochiButton(
+                                onClick = {
+                                    coverPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                },
+                                style = MochiButtonStyle.Tonal,
+                            ) {
+                                Text(if (coverPath == null) "设置封面" else "更换封面")
+                            }
+                            if (coverPath != null) {
+                                MochiIconButton(
+                                    onClick = {
+                                        graph.settings.setMomentsCover(null)
+                                        toast.show("已恢复默认封面")
+                                    },
+                                    style = MochiButtonStyle.Tonal,
+                                    size = 40.dp,
+                                ) {
+                                    MochiLucideIcon("rotate-ccw", contentDescription = "恢复默认封面")
+                                }
+                            }
+                        }
+                    }
                     Row(
                         Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -335,20 +413,51 @@ private fun MomentCard(
             if (moment.images.isNotEmpty()) {
                 if (moment.images.size == 1) {
                     val att = moment.images.first()
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(190.dp)
-                            .mochiLightboxSource(lightbox, key = att.path, cornerRadius = 20.dp)
-                            .clip(ui.feice.mochi.shape.MochiRoundedRectangle(20.dp))
-                            .clickable { lightbox.open(att.path) },
+                    MochiContextMenu(
+                        items = persistentListOf(
+                            MochiItem(
+                                label = "查看大图",
+                                icon = { tint -> MochiLucideIcon("image", tint = tint) },
+                                onClick = { lightbox.open(att.path) },
+                            ),
+                        ),
+                        shape = ui.feice.mochi.shape.MochiRoundedRectangle(20.dp),
+                        cornerRadius = 20.dp,
+                        previewCornerRadius = 20.dp,
+                        onPreviewClick = { lightbox.open(att.path) },
+                        preview = {
+                            Box(
+                                modifier = Modifier
+                                    .width(300.dp)
+                                    .height(240.dp)
+                                    .clip(ui.feice.mochi.shape.MochiRoundedRectangle(20.dp))
+                                    .background(MochiTheme.colorScheme.surfaceContainerHighest),
+                            ) {
+                                MediaImage(
+                                    path = att.path,
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentDescription = "图片预览",
+                                    contentScale = ContentScale.Fit,
+                                    maxSize = 1024,
+                                )
+                            }
+                        },
                     ) {
-                        MediaImage(
-                            path = att.path,
-                            modifier = Modifier.fillMaxSize(),
-                            contentDescription = "动态图片",
-                            maxSize = 768,
-                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(190.dp)
+                                .mochiLightboxSource(lightbox, key = att.path, cornerRadius = 20.dp)
+                                .clip(ui.feice.mochi.shape.MochiRoundedRectangle(20.dp))
+                                .clickable { lightbox.open(att.path) },
+                        ) {
+                            MediaImage(
+                                path = att.path,
+                                modifier = Modifier.fillMaxSize(),
+                                contentDescription = "动态图片",
+                                maxSize = 768,
+                            )
+                        }
                     }
                 } else {
                     MochiEditableGrid(
@@ -361,17 +470,48 @@ private fun MomentCard(
                         rowHeight = 96.dp,
                         spacing = 6.dp,
                     ) { att, _ ->
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .mochiLightboxSource(lightbox, key = att.path, cornerRadius = 26.dp),
+                        MochiContextMenu(
+                            items = persistentListOf(
+                                MochiItem(
+                                    label = "查看大图",
+                                    icon = { tint -> MochiLucideIcon("image", tint = tint) },
+                                    onClick = { lightbox.open(att.path) },
+                                ),
+                            ),
+                            shape = ui.feice.mochi.shape.MochiRoundedRectangle(26.dp),
+                            cornerRadius = 26.dp,
+                            previewCornerRadius = 26.dp,
+                            onPreviewClick = { lightbox.open(att.path) },
+                            preview = {
+                                Box(
+                                    modifier = Modifier
+                                        .width(300.dp)
+                                        .height(240.dp)
+                                        .clip(ui.feice.mochi.shape.MochiRoundedRectangle(24.dp))
+                                        .background(MochiTheme.colorScheme.surfaceContainerHighest),
+                                ) {
+                                    MediaImage(
+                                        path = att.path,
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentDescription = "图片预览",
+                                        contentScale = ContentScale.Fit,
+                                        maxSize = 1024,
+                                    )
+                                }
+                            },
                         ) {
-                            MediaImage(
-                                path = att.path,
-                                modifier = Modifier.fillMaxSize(),
-                                contentDescription = "动态图片",
-                                maxSize = 512,
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .mochiLightboxSource(lightbox, key = att.path, cornerRadius = 26.dp),
+                            ) {
+                                MediaImage(
+                                    path = att.path,
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentDescription = "动态图片",
+                                    maxSize = 512,
+                                )
+                            }
                         }
                     }
                 }

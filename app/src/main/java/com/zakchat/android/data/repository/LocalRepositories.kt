@@ -140,9 +140,27 @@ class LocalAuthRepository(
         completeAuth(result)
     }
 
-    override suspend fun register(email: String, displayName: String, password: String): Result<Unit> = runCatching {
-        val result = api.register(email.trim().lowercase(), password, displayName.trim().takeIf { it.isNotEmpty() }, session.deviceId)
+    override suspend fun register(email: String, displayName: String, password: String, code: String): Result<Unit> = runCatching {
+        val result = api.register(
+            email = email.trim().lowercase(),
+            password = password,
+            displayName = displayName.trim().takeIf { it.isNotEmpty() },
+            deviceId = session.deviceId,
+            code = code.trim().takeIf { it.isNotEmpty() },
+        )
         completeAuth(result)
+    }
+
+    override suspend fun requestEmailCode(email: String, purpose: String): Result<com.zakchat.android.data.model.EmailCodeResult> = runCatching {
+        api.requestEmailCode(email.trim().lowercase(), purpose)
+    }
+
+    override suspend fun forgotPassword(email: String): Result<Unit> = runCatching {
+        api.forgotPassword(email.trim().lowercase())
+    }
+
+    override suspend fun resetPassword(email: String, code: String, newPassword: String): Result<Unit> = runCatching {
+        api.resetPassword(email.trim().lowercase(), code.trim(), newPassword)
     }
 
     private suspend fun completeAuth(auth: com.zakchat.android.data.model.AuthSession) {

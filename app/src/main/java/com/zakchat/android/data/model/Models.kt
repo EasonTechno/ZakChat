@@ -463,6 +463,13 @@ data class AuthSession(
     val deviceId: String,
 )
 
+/** POST /api/v1/auth/email-code 响应：{sent, expires_in, resend_after}。 */
+data class EmailCodeResult(
+    val sent: Boolean = true,
+    val expiresIn: Long = 600,
+    val resendAfter: Long = 60,
+)
+
 data class MessagePage(
     val items: List<Message>,
     val nextBeforeSeq: Long? = null,

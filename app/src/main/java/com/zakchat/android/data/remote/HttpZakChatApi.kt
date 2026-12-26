@@ -4,6 +4,7 @@ import com.zakchat.android.data.model.AuthSession
 import com.zakchat.android.data.model.BootstrapSnapshot
 import com.zakchat.android.data.model.Conversation
 import com.zakchat.android.data.model.Distillation
+import com.zakchat.android.data.model.EmailCodeResult
 import com.zakchat.android.data.model.FriendItem
 import com.zakchat.android.data.model.Friendship
 import com.zakchat.android.data.model.Group
@@ -255,14 +256,54 @@ class HttpZakChatApi(
 
     // ---------------------------------------------------------------- auth
 
-    override suspend fun register(email: String, password: String, displayName: String?, deviceId: String): AuthSession = withContext(Dispatchers.IO) {
+    override suspend fun requestEmailCode(email: String, purpose: String): EmailCodeResult = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("email", email.trim().lowercase())
+            put("purpose", purpose)
+        }
+        val json = execute("POST", "/api/v1/auth/email-code", body = body, auth = false)
+        EmailCodeResult(
+            sent = if (json.has("sent")) json.optBoolean("sent", true) else true,
+            expiresIn = json.optLong("expires_in", 600),
+            resendAfter = json.optLong("resend_after", 60),
+        )
+    }
+
+    override suspend fun register(email: String, password: String, displayName: String?, deviceId: String, code: String?): AuthSession = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
             put("email", email)
             put("password", password)
             if (!displayName.isNullOrBlank()) put("display_name", displayName.trim())
+            if (!code.isNullOrBlank()) put("code", code.trim())
             put("device", deviceBody(deviceId))
         }
         parseTokenPair(execute("POST", "/api/v1/auth/register", body = body, auth = false), deviceId)
+    }
+
+    override suspend fun forgotPassword(email: String) {
+        withContext(Dispatchers.IO) {
+            executeEmpty(
+                "POST",
+                "/api/v1/auth/password/forgot",
+                body = JSONObject().apply { put("email", email.trim().lowercase()) },
+                auth = false,
+            )
+        }
+    }
+
+    override suspend fun resetPassword(email: String, code: String, newPassword: String) {
+        withContext(Dispatchers.IO) {
+            executeEmpty(
+                "POST",
+                "/api/v1/auth/password/reset",
+                body = JSONObject().apply {
+                    put("email", email.trim().lowercase())
+                    put("code", code.trim())
+                    put("new_password", newPassword)
+                },
+                auth = false,
+            )
+        }
     }
 
     override suspend fun login(identifier: String, password: String, deviceId: String): AuthSession = withContext(Dispatchers.IO) {

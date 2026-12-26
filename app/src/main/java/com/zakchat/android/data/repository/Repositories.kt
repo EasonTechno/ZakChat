@@ -9,6 +9,7 @@ import com.zakchat.android.data.model.Contact
 import com.zakchat.android.data.model.Conversation
 import com.zakchat.android.data.model.ConversationKind
 import com.zakchat.android.data.model.Distillation
+import com.zakchat.android.data.model.EmailCodeResult
 import com.zakchat.android.data.model.FriendItem
 import com.zakchat.android.data.model.FriendRequest
 import com.zakchat.android.data.model.Group
@@ -56,7 +57,10 @@ interface AuthRepository {
 
     suspend fun restore(): Result<Unit>
     suspend fun login(identifier: String, password: String): Result<Unit>
-    suspend fun register(email: String, displayName: String, password: String): Result<Unit>
+    suspend fun register(email: String, displayName: String, password: String, code: String = ""): Result<Unit>
+    suspend fun requestEmailCode(email: String, purpose: String): Result<EmailCodeResult>
+    suspend fun forgotPassword(email: String): Result<Unit>
+    suspend fun resetPassword(email: String, code: String, newPassword: String): Result<Unit>
     suspend fun logout()
     suspend fun updateProfile(transform: (UserProfile) -> UserProfile): UserProfile
     suspend fun refreshProfile(): Result<Unit>

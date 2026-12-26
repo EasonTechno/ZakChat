@@ -4,6 +4,7 @@ import com.zakchat.android.data.model.AuthSession
 import com.zakchat.android.data.model.BootstrapSnapshot
 import com.zakchat.android.data.model.Conversation
 import com.zakchat.android.data.model.Distillation
+import com.zakchat.android.data.model.EmailCodeResult
 import com.zakchat.android.data.model.FriendItem
 import com.zakchat.android.data.model.Friendship
 import com.zakchat.android.data.model.Group
@@ -58,6 +59,9 @@ class ApiException(
             "username_taken" -> "用户名已被占用"
             "email_taken" -> "该邮箱已注册，请直接登录"
             "email_domain_not_allowed" -> "仅支持主流邮箱域名（qq.com、163.com、gmail.com、outlook.com 等）"
+            "code_invalid" -> "验证码不正确，请重新输入"
+            "code_expired" -> "验证码已过期，请重新获取"
+            "code_too_many_attempts" -> "验证码尝试次数过多，请稍后重新获取"
             "rain_id_taken" -> "Rain ID 已被占用"
             "not_virtual_owner" -> "只有创建者可以管理该联系人"
             "elite_required" -> "当前账号不支持创建联系人（需要 Elite 权限）"
@@ -100,6 +104,8 @@ class ApiException(
         val field = details?.optString("field", "").orEmpty()
         return when (field) {
             "email" -> "请输入有效的邮箱地址"
+            "code" -> "请输入 6 位邮箱验证码"
+            "new_password" -> "新密码长度需为 8–72 位"
             "username" -> "用户名需为 3–32 位小写字母、数字或下划线"
             "password" -> "密码长度需为 8–72 位"
             "display_name" -> "昵称长度需为 1–32 字"
@@ -121,10 +127,16 @@ interface ZakChatApi {
     suspend fun health(): Result<Unit>
 
     // ---------------------------------------------------------------- 认证
-    suspend fun register(email: String, password: String, displayName: String?, deviceId: String): AuthSession
+    /** POST /api/v1/auth/email-code：发送邮箱验证码（purpose = register | reset_password）。 */
+    suspend fun requestEmailCode(email: String, purpose: String): EmailCodeResult
+    suspend fun register(email: String, password: String, displayName: String?, deviceId: String, code: String? = null): AuthSession
     suspend fun login(identifier: String, password: String, deviceId: String): AuthSession
     suspend fun refresh(refreshToken: String, deviceId: String): AuthSession
     suspend fun logout(refreshToken: String?)
+    /** POST /api/v1/auth/password/forgot：发送找回密码验证码（不回显账号是否存在）。 */
+    suspend fun forgotPassword(email: String)
+    /** POST /api/v1/auth/password/reset：使用验证码重设密码。 */
+    suspend fun resetPassword(email: String, code: String, newPassword: String)
     suspend fun imToken(): ImCredentials
 
     // ---------------------------------------------------------------- 当前用户 / 用户查询

@@ -59,9 +59,13 @@ class ApiException(
             "username_taken" -> "用户名已被占用"
             "email_taken" -> "该邮箱已注册，请直接登录"
             "email_domain_not_allowed" -> "仅支持主流邮箱域名（qq.com、163.com、gmail.com、outlook.com 等）"
+            "code_required" -> "请输入邮箱验证码"
             "code_invalid" -> "验证码不正确，请重新输入"
             "code_expired" -> "验证码已过期，请重新获取"
             "code_too_many_attempts" -> "验证码尝试次数过多，请稍后重新获取"
+            "mail_disabled" -> "服务端未启用邮箱验证码服务（mail_disabled）"
+            "mail_not_configured" -> "服务端邮件服务未配置（mail_not_configured）"
+            "mail_send_failed" -> "验证码邮件发送失败，请稍后重试"
             "rain_id_taken" -> "Rain ID 已被占用"
             "not_virtual_owner" -> "只有创建者可以管理该联系人"
             "elite_required" -> "当前账号不支持创建联系人（需要 Elite 权限）"
@@ -79,7 +83,10 @@ class ApiException(
             "cursor_expired" -> "同步游标已过期"
             "payload_too_large" -> "文件过大，无法上传"
             "too_many_attachments" -> "附件数量超过上限"
-            "rate_limited" -> "操作过于频繁，请稍后再试"
+            "rate_limited" -> {
+                val retry = details?.optLong("retry_after", 0L) ?: 0L
+                if (retry > 0) "操作过于频繁，请 $retry 秒后重试" else "操作过于频繁，请稍后再试"
+            }
             "quota_exceeded" -> "配额已用尽，请稍后再试"
             "sandbox_unavailable" -> "服务端沙箱运行时不可用（sandbox_unavailable）"
             "service_unavailable", "timeout" -> "服务暂时不可用，请稍后重试"
@@ -105,6 +112,7 @@ class ApiException(
         return when (field) {
             "email" -> "请输入有效的邮箱地址"
             "code" -> "请输入 6 位邮箱验证码"
+            "purpose" -> "验证码用途无效"
             "new_password" -> "新密码长度需为 8–72 位"
             "username" -> "用户名需为 3–32 位小写字母、数字或下划线"
             "password" -> "密码长度需为 8–72 位"

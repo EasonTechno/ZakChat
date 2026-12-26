@@ -79,6 +79,7 @@ fun AuthScreen() {
     var sendingCode by remember { mutableStateOf(false) }
     var cooldown by remember { mutableIntStateOf(0) }
     var codeInfo by remember { mutableStateOf<String?>(null) }
+    var mailDisabled by remember { mutableStateOf(false) }
     var errorDialog by remember { mutableStateOf<String?>(null) }
     var errorTitle by remember { mutableStateOf("登录失败") }
 
@@ -112,7 +113,13 @@ fun AuthScreen() {
                 }
                 .onFailure { error ->
                     sendingCode = false
-                    fail("发送验证码失败", (error as? ApiException)?.userMessage() ?: error.message ?: "发送失败")
+                    val apiError = error as? ApiException
+                    if (apiError?.code == "mail_disabled") {
+                        mailDisabled = true
+                        codeInfo = "服务端未启用邮箱验证码服务（MAIL_ENABLED=false），可直接注册"
+                    } else {
+                        fail("发送验证码失败", apiError?.userMessage() ?: error.message ?: "发送失败")
+                    }
                 }
         }
     }
@@ -152,13 +159,13 @@ fun AuthScreen() {
                 fail("注册失败", "密码至少 8 位")
                 return
             }
-            if (code.isBlank()) {
+            if (!mailDisabled && code.isBlank()) {
                 fail("注册失败", "请先获取并输入邮箱验证码")
                 return
             }
             loading = true
             scope.launch {
-                val result = graph.auth.register(cleanEmail, name, password, code.trim())
+                val result = graph.auth.register(cleanEmail, name, password, if (mailDisabled) "" else code.trim())
                 loading = false
                 result.onFailure { error ->
                     fail("注册失败", (error as? ApiException)?.userMessage() ?: error.message ?: "注册失败")
@@ -258,9 +265,13 @@ fun AuthScreen() {
                     Box(Modifier.fillMaxWidth().padding(top = 8.dp), contentAlignment = Alignment.Center) {
                         MochiLoadingButton(
                             onClick = { sendRegisterCode() },
-                            text = if (cooldown > 0) "重新发送验证码（${cooldown}s）" else "发送邮箱验证码",
+                            text = when {
+                                cooldown > 0 -> "重新发送验证码（${cooldown}s）"
+                                mailDisabled -> "服务端未启用验证码（直接注册）"
+                                else -> "发送邮箱验证码"
+                            },
                             loading = sendingCode,
-                            enabled = EMAIL_REGEX.matches(email.trim().lowercase()) && !sendingCode && cooldown == 0,
+                            enabled = EMAIL_REGEX.matches(email.trim().lowercase()) && !sendingCode && cooldown == 0 && !mailDisabled,
                         )
                     }
                     codeInfo?.let { info ->

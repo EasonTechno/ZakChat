@@ -161,3 +161,11 @@ app/src/main/java/com/zakchat/android/
   - `REGISTER_GRANTS_ELITE=true` 以便创建虚拟联系人；
   - 可选 `SANDBOX_RUNNER=docker SANDBOX_IMAGE=zakchat/sandbox-pi:dev SANDBOX_NETWORK=zakchat_sandbox`（真实沙箱；镜像未安装 agent CLI 时回复任务会以 `llm_error` 失败并要求重试，UI 显示明确未回复状态）。
 - **验证状态**：`./gradlew assembleDebug lintDebug` → **BUILD SUCCESSFUL，lint 0 errors / 39 warnings / 12 hints**；无 `material3`/`material.icons` 引用。服务端 API 契约测试（邮箱注册白名单/重复/登录、`profile_completed` + avatar 附件、好友申请/接受、虚拟联系人策略/按好友覆盖/代发/记忆/蒸馏/运行/沙箱 stub 503 与真实 Docker start/exec/logs/stop、群/朋友圈/媒体上传、sync bootstrap/events、WS 101 + connected 帧、IM token）全部通过。**emulator-5554 端到端实测与截图待 owner 允许后执行**（清单见 `~/orca-artifacts/zakchat-p3/VERIFY_CHECKLIST.md`）。
+
+### 邮箱验证码与找回密码（服务端 main 合入后对齐）
+
+- 客户端 `ZakChatApi`/`HttpZakChatApi` 新增 `requestEmailCode(email, purpose)`（`POST /api/v1/auth/email-code`，purpose `register`/`reset_password` → `202 {sent, expires_in=600, resend_after=60}`）、`register(..., code)`、`forgotPassword(email)`（`POST /api/v1/auth/password/forgot` → 202 防枚举）、`resetPassword(email, code, newPassword)`（`POST /api/v1/auth/password/reset` → 204，吊销全部 refresh token）。
+- `ApiException` 映射：`code_required`、`code_invalid`、`code_expired`、`code_too_many_attempts`、`mail_disabled`、`mail_not_configured`、`mail_send_failed`、`rate_limited`（读取 `details.retry_after` 给出“请 N 秒后重试”）、`validation_error` 的 `code`/`purpose`/`new_password` 字段提示。
+- `AuthScreen`：注册页含邮箱验证码输入与「发送邮箱验证码」（按 `resend_after` 倒计时冷却）；若服务端 `MAIL_ENABLED=false` 返回 503 `mail_disabled`，界面提示并切换为兼容模式（允许无码注册）；登录页新增「忘记密码？」`MochiSheet`（`forgotPassword` 发码 + `resetPassword` 重置，成功后回到登录页）。
+- 契约测试：`app/scripts/p3_email_code_contract_test.py`（无第三方依赖；自动适配 `MAIL_ENABLED=false/true`；`MOCK_MAIL_LOG` 指向本地 mock Resend 日志时可自动提取验证码跑通注册/重置成功链路，并校验 `to/from/subject/html/text` 与 Bearer key；`TEST_CODE_ATTEMPTS=1` 验证 5 次错误后 `code_too_many_attempts`）。本地联调可用 `RESEND_API_URL=http://127.0.0.1:18099/emails` 指向 mock Resend 服务，避免真实发信。
+- 实测：`MAIL_ENABLED=false` 模式 4 项 PASS；`MAIL_ENABLED=true` + 本地 mock Resend 模式 **26 项 PASS**（含 202/冷却 429+Retry-After/`email_domain_not_allowed`/防枚举 202/`code_required`/`code_invalid`×5→`code_too_many_attempts`/真实码注册 201/`email_taken`/重置 204/旧密码 401/新密码 200）。

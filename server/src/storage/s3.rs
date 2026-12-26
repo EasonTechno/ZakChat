@@ -1,0 +1,342 @@
+//! AWS Signature Version 4 query-string presigning for S3 compatible stores
+//! (MinIO, AWS S3, ...). No network I/O happens here: URLs are signed locally.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use hmac::{Hmac, Mac};
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use crate::config::S3Config;
+use crate::error::{AppError, AppResult};
+use crate::storage::{ObjectStorage, PresignedRequest};
+
+type HmacSha256 = Hmac<Sha256>;
+
+const ALGORITHM: &str = "AWS4-HMAC-SHA256";
+const SERVICE: &str = "s3";
+const TERMINATOR: &str = "aws4_request";
+const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
+
+/// Parameters for a single presigned URL. Exposed so unit tests can verify the
+/// signer against AWS' published test vector.
+pub struct PresignParams<'a> {
+    pub method: &'a str,
+    /// Host header value, e.g. `localhost:9000` or `bucket.s3.amazonaws.com`.
+    pub host: &'a str,
+    /// Canonical URI (already percent-encoded per segment).
+    pub canonical_uri: &'a str,
+    pub region: &'a str,
+    pub access_key_id: &'a str,
+    pub secret_access_key: &'a str,
+    pub expires_in_secs: u64,
+    pub now: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresignOutput {
+    /// Complete query string including `X-Amz-Signature`.
+    pub query: String,
+    pub signature: String,
+    pub amz_date: String,
+    pub scope: String,
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+/// RFC 3986 percent-encoding (`A-Z a-z 0-9 - _ . ~` unreserved). `/` is
+/// preserved only when `encode_slash` is false.
+pub fn uri_encode(input: &str, encode_slash: bool) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input.as_bytes() {
+        let c = b as char;
+        let unreserved = c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~');
+        if unreserved || (!encode_slash && c == '/') {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn encode_key_path(key: &str) -> String {
+    key.split('/')
+        .map(|segment| uri_encode(segment, true))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub fn presign_v4(params: &PresignParams<'_>) -> PresignOutput {
+    let amz_date = params.now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = params.now.format("%Y%m%d").to_string();
+    let scope = format!("{date_stamp}/{}/{SERVICE}/{TERMINATOR}", params.region);
+    let credential = format!("{}/{scope}", params.access_key_id);
+
+    let mut query_params: BTreeMap<String, String> = BTreeMap::new();
+    query_params.insert("X-Amz-Algorithm".into(), ALGORITHM.into());
+    query_params.insert("X-Amz-Credential".into(), credential);
+    query_params.insert("X-Amz-Date".into(), amz_date.clone());
+    query_params.insert("X-Amz-Expires".into(), params.expires_in_secs.to_string());
+    query_params.insert("X-Amz-SignedHeaders".into(), "host".into());
+
+    let canonical_query = query_params
+        .iter()
+        .map(|(k, v)| format!("{}={}", uri_encode(k, true), uri_encode(v, true)))
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let canonical_headers = format!("host:{}\n", params.host.trim());
+    let signed_headers = "host";
+    let canonical_request = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        params.method,
+        params.canonical_uri,
+        canonical_query,
+        canonical_headers,
+        signed_headers,
+        UNSIGNED_PAYLOAD
+    );
+
+    let string_to_sign = format!(
+        "{ALGORITHM}\n{amz_date}\n{scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+
+    let k_date = hmac_sha256(
+        format!("AWS4{}", params.secret_access_key).as_bytes(),
+        date_stamp.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, params.region.as_bytes());
+    let k_service = hmac_sha256(&k_region, SERVICE.as_bytes());
+    let k_signing = hmac_sha256(&k_service, TERMINATOR.as_bytes());
+    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let query = format!("{canonical_query}&X-Amz-Signature={signature}");
+    PresignOutput {
+        query,
+        signature,
+        amz_date,
+        scope,
+    }
+}
+
+#[derive(Clone)]
+pub struct S3Presigner {
+    config: S3Config,
+}
+
+impl S3Presigner {
+    pub fn from_config(config: &S3Config) -> AppResult<Self> {
+        Url::parse(&config.endpoint)
+            .map_err(|e| AppError::internal(anyhow::anyhow!("invalid S3_ENDPOINT: {e}")))?;
+        Ok(Self {
+            config: config.clone(),
+        })
+    }
+
+    pub fn bucket(&self) -> &str {
+        &self.config.bucket
+    }
+
+    pub fn expiry_secs(&self) -> u64 {
+        self.config.signed_url_ttl_secs
+    }
+
+    pub fn presign_put_at(
+        &self,
+        bucket: &str,
+        key: &str,
+        expires_in_secs: u64,
+        now: DateTime<Utc>,
+    ) -> AppResult<PresignedRequest> {
+        self.presign("PUT", bucket, key, expires_in_secs, now)
+    }
+
+    pub fn presign_get_at(
+        &self,
+        bucket: &str,
+        key: &str,
+        expires_in_secs: u64,
+        now: DateTime<Utc>,
+    ) -> AppResult<PresignedRequest> {
+        self.presign("GET", bucket, key, expires_in_secs, now)
+    }
+
+    fn presign(
+        &self,
+        method: &str,
+        bucket: &str,
+        key: &str,
+        expires_in_secs: u64,
+        now: DateTime<Utc>,
+    ) -> AppResult<PresignedRequest> {
+        let endpoint = Url::parse(&self.config.endpoint)
+            .map_err(|e| AppError::internal(anyhow::anyhow!("invalid S3_ENDPOINT: {e}")))?;
+        let scheme = endpoint.scheme();
+        let host_name = endpoint
+            .host_str()
+            .ok_or_else(|| AppError::internal(anyhow::anyhow!("S3_ENDPOINT has no host")))?;
+        let host_with_port = match endpoint.port() {
+            Some(port) => format!("{host_name}:{port}"),
+            None => host_name.to_string(),
+        };
+        let base_path = endpoint.path().trim_end_matches('/');
+        let encoded_key = encode_key_path(key.trim_start_matches('/'));
+
+        let (authority, canonical_uri) = if self.config.force_path_style {
+            let uri = format!("{base_path}/{}/{}", uri_encode(bucket, true), encoded_key);
+            (host_with_port, uri)
+        } else {
+            let virtual_host = format!("{bucket}.{host_with_port}");
+            let uri = format!("{base_path}/{encoded_key}");
+            (virtual_host, uri)
+        };
+
+        let output = presign_v4(&PresignParams {
+            method,
+            host: &authority,
+            canonical_uri: &canonical_uri,
+            region: &self.config.region,
+            access_key_id: &self.config.access_key_id,
+            secret_access_key: &self.config.secret_access_key,
+            expires_in_secs,
+            now,
+        });
+
+        let url = format!("{scheme}://{authority}{canonical_uri}?{}", output.query);
+        let mut headers = BTreeMap::new();
+        if method == "GET" {
+            headers.insert("Host".to_string(), authority);
+        }
+        Ok(PresignedRequest {
+            url,
+            method: method.to_string(),
+            headers,
+            expires_in_secs,
+        })
+    }
+}
+
+impl ObjectStorage for S3Presigner {
+    fn presign_put(
+        &self,
+        bucket: &str,
+        key: &str,
+        expires_in_secs: u64,
+    ) -> AppResult<PresignedRequest> {
+        self.presign_put_at(bucket, key, expires_in_secs, Utc::now())
+    }
+
+    fn presign_get(
+        &self,
+        bucket: &str,
+        key: &str,
+        expires_in_secs: u64,
+    ) -> AppResult<PresignedRequest> {
+        self.presign_get_at(bucket, key, expires_in_secs, Utc::now())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn config() -> S3Config {
+        S3Config {
+            endpoint: "http://localhost:9000".to_string(),
+            region: "us-east-1".to_string(),
+            bucket: "zakchat".to_string(),
+            access_key_id: "minioadmin".to_string(),
+            secret_access_key: "minioadmin".to_string(),
+            force_path_style: true,
+            upload_presign_ttl_secs: 600,
+            signed_url_ttl_secs: 3600,
+        }
+    }
+
+    /// Published AWS example: "Authenticate Requests Using Query Parameters"
+    /// (S3 GetObject, host examplebucket.s3.amazonaws.com, test.txt).
+    #[test]
+    fn matches_aws_documented_sigv4_query_vector() {
+        let now = Utc.with_ymd_and_hms(2013, 5, 24, 0, 0, 0).unwrap();
+        let out = presign_v4(&PresignParams {
+            method: "GET",
+            host: "examplebucket.s3.amazonaws.com",
+            canonical_uri: "/test.txt",
+            region: "us-east-1",
+            access_key_id: "AKIAIOSFODNN7EXAMPLE",
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            expires_in_secs: 86_400,
+            now,
+        });
+        assert_eq!(
+            out.signature,
+            "aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
+        );
+        assert!(out.query.starts_with(
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature="
+        ));
+    }
+
+    #[test]
+    fn path_style_put_url_has_bucket_key_and_signature() {
+        let presigner = S3Presigner::from_config(&config()).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+        let put = presigner
+            .presign_put_at("zakchat", "attachments/message_image/u/a b.png", 900, now)
+            .unwrap();
+        assert_eq!(put.method, "PUT");
+        assert_eq!(put.expires_in_secs, 900);
+        assert!(put
+            .url
+            .starts_with("http://localhost:9000/zakchat/attachments/message_image/u/a%20b.png?"));
+        assert!(put.url.contains("X-Amz-Date=20260102T030405Z"));
+        assert!(put.url.contains("X-Amz-Expires=900"));
+        assert!(put.url.contains("X-Amz-Signature="));
+
+        let get = presigner
+            .presign_get_at("zakchat", "attachments/message_image/u/a b.png", 900, now)
+            .unwrap();
+        assert_eq!(get.method, "GET");
+        assert_ne!(put.url, get.url);
+
+        // Deterministic for a fixed timestamp.
+        let put_again = presigner
+            .presign_put_at("zakchat", "attachments/message_image/u/a b.png", 900, now)
+            .unwrap();
+        assert_eq!(put.url, put_again.url);
+    }
+
+    #[test]
+    fn virtual_hosted_style_puts_bucket_in_subdomain() {
+        let mut cfg = config();
+        cfg.force_path_style = false;
+        cfg.endpoint = "https://s3.example.com".to_string();
+        let presigner = S3Presigner::from_config(&cfg).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+        let req = presigner
+            .presign_get_at("zakchat", "a/b.png", 60, now)
+            .unwrap();
+        assert!(req
+            .url
+            .starts_with("https://zakchat.s3.example.com/a/b.png?"));
+    }
+
+    #[test]
+    fn uri_encoding_follows_rfc3986() {
+        assert_eq!(uri_encode("a b/c~d_e-f.g", true), "a%20b%2Fc~d_e-f.g");
+        assert_eq!(uri_encode("a b/c", false), "a%20b/c");
+        assert_eq!(encode_key_path("x/y z/中文"), "x/y%20z/%E4%B8%AD%E6%96%87");
+    }
+}

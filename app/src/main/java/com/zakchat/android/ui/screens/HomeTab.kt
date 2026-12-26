@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
@@ -26,7 +27,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.data.model.Conversation
 import com.zakchat.android.data.model.ConversationKind
@@ -57,8 +60,6 @@ import ui.feice.mochi.icons.MochiLucideIcon
 import ui.feice.mochi.list.MochiListCard
 import ui.feice.mochi.list.MochiListDefaults
 import ui.feice.mochi.list.MochiListIconTile
-import ui.feice.mochi.list.MochiListRow
-import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.list.MochiListStatusChip
 import ui.feice.mochi.navigation.MochiGuideHost
 import ui.feice.mochi.navigation.MochiGuideStep
@@ -249,6 +250,12 @@ fun HomeTab(
     )
     val empties = listOf(scheduleEmpty, replyEmpty, summaryEmpty, adviceItems.isEmpty(), controlEmpty)
 
+    val configuration = LocalConfiguration.current
+    // 前景卡片随屏高自适应：把剩余纵向空间交给主卡，避免底部大片留白（不新增任何内容）
+    val cardMinHeight = remember(configuration.screenHeightDp) {
+        // 预留状态栏/大标题/顶部提示/两排胶囊/底部标签栏的空间，让下排胶囊正好落在标签栏上方
+        (configuration.screenHeightDp - 544).coerceIn(300, 430).dp
+    }
     var focusIndex by rememberSaveable { mutableIntStateOf(0) }
     var slideDirection by remember { mutableIntStateOf(1) }
     val types = HomeCardType.entries
@@ -399,6 +406,7 @@ fun HomeTab(
                         val shownType = types[shownIndex]
                         HomeFocusCard(
                             type = shownType,
+                            minHeight = cardMinHeight,
                             positionLabel = "${shownIndex + 1} / ${types.size}",
                             weekPoints = weekData.first,
                             weekTotal = weekData.second,
@@ -463,37 +471,6 @@ fun HomeTab(
                     }
                 }
 
-                // 快捷入口：用真实计数把首页下半屏空间利用起来，并直达消息 / 联系人 / 朋友圈 / 外观
-                MochiListSection(header = "快捷入口") {
-                    MochiListRow(
-                        title = "消息",
-                        subtitle = if (conversations.isEmpty()) "还没有会话" else "${conversations.size} 个会话 · $totalUnread 条未读",
-                        leading = { MochiLucideIcon("message-circle", tint = MochiTheme.colorScheme.primary) },
-                        chevron = true,
-                        onClick = onOpenChats,
-                    )
-                    MochiListRow(
-                        title = "联系人与群聊",
-                        subtitle = "${contacts.size + virtuals.size} 位好友 · ${groups.size} 个群聊",
-                        leading = { MochiLucideIcon("users-round", tint = MochiTheme.colorScheme.secondary) },
-                        chevron = true,
-                        onClick = onOpenContacts,
-                    )
-                    MochiListRow(
-                        title = "朋友圈",
-                        subtitle = if (moments.isEmpty()) "还没有动态" else "${moments.size} 条动态 · 今天 $todayMoments 条",
-                        leading = { MochiLucideIcon("images", tint = MochiTheme.colorScheme.tertiary) },
-                        chevron = true,
-                        onClick = onOpenMoments,
-                    )
-                    MochiListRow(
-                        title = "外观与通知",
-                        subtitle = "当前外观：${settings.appearance.label} · 通知${if (settings.notifyMessages) "开启" else "关闭"}",
-                        leading = { MochiLucideIcon("palette", tint = MochiTheme.colorScheme.onSurfaceVariant) },
-                        chevron = true,
-                        onClick = { nav.push(Routes.SETTINGS_APPEARANCE) },
-                    )
-                }
             }
         }
     }
@@ -566,6 +543,7 @@ private fun HomePill(
 @Composable
 private fun HomeFocusCard(
     type: HomeCardType,
+    minHeight: Dp,
     positionLabel: String,
     weekPoints: List<Pair<String, Int>>,
     weekTotal: Int,
@@ -604,8 +582,8 @@ private fun HomeFocusCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(min = minHeight).padding(16.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),

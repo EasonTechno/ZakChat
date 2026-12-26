@@ -359,18 +359,20 @@ private const val ABOUT_MARKDOWN = """## ZakChat
 ### 设计原则
 
 - UI 组件 100% 来自 mochi-compose 及同项目模块
-- 云端数据同步与本地 SQLite 缓存分层，断网可离线使用
+- 云端（Rust + PostgreSQL）为真相源 + 本地 SQLite 缓存分层，断网可离线使用
 - 本地优先，所有联系人统一展示与交互
 
-### 本地优先
+### 真实服务端联调（P3）
 
-未连接服务端时所有数据只保存在本机；在「服务端」页面配置未来 Rust 服务的地址后即可同步。
+邮箱注册/登录（`/api/v1/auth/register|login`，主流邮箱域名白名单）、refresh 轮换、`/sync/bootstrap` 与 `sync_events` 增量游标、
+WebSocket 开发通道 `/api/v1/realtime/ws`（保留 MobileIMSDK sidecar 适配接口）、媒体预签名直传 MinIO/S3（图片先压缩）、
+虚拟联系人策略 / 记忆 / 代发 / 人格蒸馏 / 运行日志 / 沙箱控制面。
 
 | 模块 | 说明 |
 | --- | --- |
-| 聊天 | 单聊、群聊、多图、文件、撤回、转发 |
-| 联系人 | 好友、自动通过申请、群聊 |
-| 朋友圈 | 文字、最多 9 图、点赞与评论 |
+| 聊天 | 单聊、群聊、多图、文件、撤回、转发、离线待发队列与失败重试 |
+| 联系人 | 真实好友申请、接受/拒绝、虚拟联系人自动通过 |
+| 朋友圈 | 文字、最多 9 图、点赞与评论、图片预签名上传 |
 """
 
 @Composable
@@ -396,7 +398,7 @@ fun AboutScreen() {
                     color = MochiTheme.colorScheme.onSurface,
                 )
                 Text(
-                    text = "版本 0.1.0 (1) / Android",
+                    text = "版本 0.2.0 (P3) / Android",
                     style = MochiTheme.textStyles.footnote,
                     color = MochiTheme.colorScheme.onSurfaceVariant,
                 )
@@ -407,7 +409,7 @@ fun AboutScreen() {
                         contentColor = MochiTheme.colorScheme.onPrimaryContainer,
                     )
                     MochiListStatusChip(
-                        text = "P1",
+                        text = "P3",
                         containerColor = MochiTheme.colorScheme.secondaryContainer,
                         contentColor = MochiTheme.colorScheme.onSecondaryContainer,
                     )
@@ -416,7 +418,7 @@ fun AboutScreen() {
         }
         item(key = "about-rows") {
             MochiListSection(header = "应用") {
-                MochiListRow(title = "版本", value = "0.1.0 (1)", leading = { MochiLucideIcon("info") })
+                MochiListRow(title = "版本", value = "0.2.0 (P3)", leading = { MochiLucideIcon("info") })
                 MochiListRow(title = "UI 组件库", value = "mochi-compose 0.7.1", leading = { MochiLucideIcon("palette") })
                 MochiListRow(title = "图标", value = "mochi-icons / Lucide", leading = { MochiLucideIcon("sparkles") })
                 MochiListRow(title = "本地缓存", value = "SQLite + 媒体目录", leading = { MochiLucideIcon("database") })

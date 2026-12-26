@@ -98,6 +98,7 @@ class LocalAuthRepository(
 ) : AuthRepository {
 
     private val mutex = Mutex()
+    private val refreshMutex = Mutex()
     private val _state = MutableStateFlow<AuthState>(AuthState.Restoring)
     override val state: StateFlow<AuthState> = _state.asStateFlow()
     override val profile: StateFlow<UserProfile> = session.profile
@@ -210,9 +211,9 @@ class LocalAuthRepository(
         _state.value = if (session.hasSession()) AuthState.LoggedIn(session.profile.value.id) else AuthState.LoggedOut
     }
 
-    /** 单飞刷新 access token（由 HTTP 层 401 回调调用）。 */
+    /** 单飞刷新 access token（由 HTTP 层 401 回调调用；独立锁避免与资料更新互相等待）。 */
     suspend fun refreshAccessToken(): Boolean = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        refreshMutex.withLock {
             val refresh = session.refreshToken() ?: return@withLock false
             runCatching { api.refresh(refresh, session.deviceId) }.fold(
                 onSuccess = { auth ->

@@ -292,7 +292,7 @@ class HttpZakChatApi(
     }
 
     override suspend fun imToken(): ImCredentials = withContext(Dispatchers.IO) {
-        val json = execute("GET", "/api/v1/auth/im-token")
+        val json = execute("POST", "/api/v1/auth/im-token")
         parseIm(json.optJSONObject("im"))
     }
 

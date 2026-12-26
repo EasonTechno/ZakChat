@@ -1,6 +1,7 @@
 package com.zakchat.android.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import com.zakchat.android.ui.glue.LocalBrowser
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
 import com.zakchat.android.ui.glue.LocalToast
@@ -30,12 +32,18 @@ import com.zakchat.android.ui.glue.formatBytes
 import com.zakchat.android.ui.glue.hostOf
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
+import ui.feice.mochi.basic.MochiBarIconButton
 import ui.feice.mochi.basic.MochiButton
 import ui.feice.mochi.basic.MochiButtonStyle
 import ui.feice.mochi.basic.MochiCardStack
+import ui.feice.mochi.basic.MochiListTextFieldRow
+import ui.feice.mochi.basic.MochiSheet
+import ui.feice.mochi.basic.MochiSheetContent
+import ui.feice.mochi.basic.MochiSheetHeader
 import ui.feice.mochi.basic.MochiStat
 import ui.feice.mochi.basic.MochiStatRow
 import ui.feice.mochi.basic.Text
+import ui.feice.mochi.basic.rememberMochiSheetState
 import ui.feice.mochi.chart.MochiBarChart
 import ui.feice.mochi.chart.MochiChartPoint
 import ui.feice.mochi.effect.privacy.MochiPrivacyStyle
@@ -60,11 +68,14 @@ private data class MeInfoCard(
 )
 
 @Composable
-fun MeTab() {
+fun MeTab(onReplayGuide: () -> Unit = {}) {
     val graph = LocalGraph.current
     val nav = LocalNav.current
     val toast = LocalToast.current
     val clipboard = LocalClipboardManager.current
+    val browser = LocalBrowser.current
+    val browserSheet = rememberMochiSheetState()
+    var browserUrl by rememberSaveable { mutableStateOf("") }
     val profile by graph.auth.profile.collectAsState()
     val conversations by graph.chat.conversations.collectAsState()
     val messages by graph.chat.messages.collectAsState()
@@ -290,6 +301,20 @@ fun MeTab() {
                     onClick = { nav.push(Routes.SETTINGS_SERVER) },
                 )
                 MochiListRow(
+                    title = "内置浏览器",
+                    subtitle = "在应用内打开网页链接",
+                    leading = { MochiLucideIcon("compass") },
+                    chevron = true,
+                    onClick = { browserSheet.show() },
+                )
+                MochiListRow(
+                    title = "新手引导",
+                    subtitle = "重新查看主页建议面板的分步提示",
+                    leading = { MochiLucideIcon("sparkles") },
+                    chevron = true,
+                    onClick = { onReplayGuide() },
+                )
+                MochiListRow(
                     title = "关于 ZakChat",
                     value = "0.1.0",
                     leading = { MochiLucideIcon("info") },
@@ -311,6 +336,49 @@ fun MeTab() {
         }
         item(key = "me-spacer") {
             Spacer(Modifier.height(24.dp))
+        }
+    }
+
+    MochiSheet(state = browserSheet) {
+        MochiSheetHeader(
+            title = "内置浏览器",
+            navigationIcon = {
+                MochiBarIconButton(onClick = { browserSheet.hide() }) {
+                    MochiLucideIcon("x", contentDescription = "关闭")
+                }
+            },
+        )
+        MochiSheetContent {
+            MochiListSection(footer = "输入 http(s) 网址后将在应用内浏览器面板（MochiBrowserSheet）打开。") {
+                MochiListTextFieldRow(
+                    value = browserUrl,
+                    onValueChange = { browserUrl = it.take(500) },
+                    label = "网址",
+                    placeholder = "https://",
+                )
+            }
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                MochiButton(
+                    onClick = {
+                        val raw = browserUrl.trim()
+                        val normalized = when {
+                            raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true) -> raw
+                            raw.contains('.') && !raw.contains(' ') -> "https://$raw"
+                            else -> ""
+                        }
+                        if (normalized.isEmpty()) {
+                            toast.show("请输入 http(s) 网址")
+                            return@MochiButton
+                        }
+                        browserSheet.hide()
+                        browserUrl = ""
+                        browser.open(normalized)
+                    },
+                    enabled = browserUrl.isNotBlank(),
+                ) {
+                    Text("打开")
+                }
+            }
         }
     }
 }

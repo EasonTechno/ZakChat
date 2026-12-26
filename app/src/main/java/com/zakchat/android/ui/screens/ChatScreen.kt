@@ -53,6 +53,7 @@ import com.zakchat.android.data.model.ME_ID
 import com.zakchat.android.data.model.Message
 import com.zakchat.android.data.model.MessageKind
 import com.zakchat.android.data.model.VirtualContact
+import com.zakchat.android.ui.glue.LocalBrowser
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
 import com.zakchat.android.ui.glue.LocalToast
@@ -63,11 +64,13 @@ import com.zakchat.android.ui.glue.attachmentLabel
 import com.zakchat.android.ui.glue.formatBytes
 import com.zakchat.android.ui.glue.formatDuration
 import com.zakchat.android.ui.glue.formatGroupStamp
+import com.zakchat.android.ui.glue.hostOf
 import com.zakchat.android.ui.glue.messagePreviewText
 import com.zakchat.android.ui.glue.senderNameOf
 import com.zakchat.android.ui.glue.shouldShowTimeStamp
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import ui.feice.mochi.basic.MochiBarIconButton
 import ui.feice.mochi.basic.MochiButton
@@ -96,6 +99,7 @@ import ui.feice.mochi.basic.MochiSharePreview
 import ui.feice.mochi.basic.MochiShareSheet
 import ui.feice.mochi.basic.MochiShareTarget
 import ui.feice.mochi.basic.MochiSheet
+import ui.feice.mochi.basic.MochiWebPreviewCard
 import ui.feice.mochi.basic.MochiSheetContent
 import ui.feice.mochi.basic.MochiSheetHeader
 import ui.feice.mochi.basic.MochiToolbarScaffold
@@ -103,8 +107,11 @@ import ui.feice.mochi.basic.Text
 import ui.feice.mochi.basic.mochiLightboxSource
 import ui.feice.mochi.basic.rememberMochiLightboxState
 import ui.feice.mochi.basic.rememberMochiSheetState
+import ui.feice.mochi.effect.content.MochiBlurRevealText
+import ui.feice.mochi.effect.content.MochiBlurRevealUnit
 import ui.feice.mochi.effect.content.MochiExpandableText
 import ui.feice.mochi.effect.content.MochiMarqueeText
+import ui.feice.mochi.effect.content.mochiBounce
 import ui.feice.mochi.effect.glass.mochiBackdropSource
 import ui.feice.mochi.effect.glass.rememberMochiBackdrop
 import ui.feice.mochi.icons.MochiLucideIcon
@@ -125,15 +132,17 @@ private data class ChatMember(
     val id: String,
     val name: String,
     val avatarPath: String?,
-    val isVirtual: Boolean,
-    val autoReply: Boolean,
+    val subtitle: String,
 )
 
 private fun resolveMembers(group: Group?, contacts: List<Contact>, virtuals: List<VirtualContact>): List<ChatMember> {
     if (group == null) return emptyList()
     return group.memberIds.mapNotNull { id ->
-        virtuals.firstOrNull { it.id == id }?.let { ChatMember(it.id, it.name, it.avatarPath, isVirtual = true, autoReply = it.autoReply) }
-            ?: contacts.firstOrNull { it.id == id }?.let { ChatMember(it.id, it.name, it.avatarPath, isVirtual = false, autoReply = false) }
+        virtuals.firstOrNull { it.id == id }?.let {
+            ChatMember(it.id, it.name, it.avatarPath, it.note.ifBlank { it.bio }.ifBlank { "好友" })
+        } ?: contacts.firstOrNull { it.id == id }?.let {
+            ChatMember(it.id, it.name, it.avatarPath, it.note.ifBlank { it.bio }.ifBlank { "好友" })
+        }
     }
 }
 
@@ -198,10 +207,15 @@ fun ChatScreen(conversationId: String) {
     val imageMap = remember(messages) {
         messages.flatMap { it.attachments }.filter { it.isImage }.associateBy { it.path }
     }
+    val peerNote = (contact?.note ?: virtual?.note).orEmpty()
+    val peerAvatar = when (conversation.kind) {
+        ConversationKind.Group -> null
+        ConversationKind.Virtual -> virtual?.avatarPath ?: conversation.avatarPath
+        ConversationKind.Direct -> contact?.avatarPath ?: conversation.avatarPath
+    }
     val subtitle = when (conversation.kind) {
         ConversationKind.Group -> "${members.size + 1} 人 / 群聊"
-        ConversationKind.Virtual -> "虚拟联系人 / " + if (virtual?.autoReply == true) "自动回复已开启" else "自动回复已关闭"
-        ConversationKind.Direct -> contact?.note?.takeIf { it.isNotBlank() } ?: "好友"
+        ConversationKind.Direct, ConversationKind.Virtual -> peerNote.ifBlank { "好友" }
     }
 
     var draft by rememberSaveable(conversationId) { mutableStateOf(conversation.draft) }
@@ -220,6 +234,13 @@ fun ChatScreen(conversationId: String) {
     var forwardMessage by remember { mutableStateOf<Message?>(null) }
     var announcementDraft by remember(conversationId, group?.announcement) { mutableStateOf(group?.announcement.orEmpty()) }
     val replyTo = replyToId?.let { id -> messages.firstOrNull { it.id == id } }
+    val openPeerProfile: () -> Unit = {
+        when (conversation.kind) {
+            ConversationKind.Virtual -> virtual?.let { nav.push(Routes.virtualProfile(it.id)) }
+            ConversationKind.Direct -> contact?.let { nav.push(Routes.contact(it.id)) }
+            ConversationKind.Group -> membersSheet.show()
+        }
+    }
 
     val mentionMatch = remember(draft) { Regex("@([\\p{L}\\p{N}_]*)$").find(draft) }
     val mentionQuery = mentionMatch?.groupValues?.getOrNull(1).orEmpty()
@@ -413,20 +434,27 @@ fun ChatScreen(conversationId: String) {
                 MochiTitleBar(
                     title = title,
                     subtitle = subtitle,
-                    navigationIcon = { MochiBackButton() },
+                    navigationIcon = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            MochiBackButton()
+                            if (conversation.kind != ConversationKind.Group) {
+                                ChatHeaderAvatar(
+                                    name = title,
+                                    avatarPath = peerAvatar,
+                                    enableFiveTap = virtual != null,
+                                    onTap = openPeerProfile,
+                                    onFiveTap = { virtual?.let { nav.push(Routes.virtualUnlock(it.id)) } },
+                                )
+                            }
+                        }
+                    },
                     actions = {
                         if (conversation.kind == ConversationKind.Group) {
                             MochiBarIconButton(onClick = { membersSheet.show() }) {
                                 MochiLucideIcon("users-round", contentDescription = "群成员与群公告")
                             }
                         } else {
-                            MochiBarIconButton(onClick = {
-                                when (conversation.kind) {
-                                    ConversationKind.Virtual -> virtual?.let { nav.push(Routes.virtualProfile(it.id)) }
-                                    ConversationKind.Direct -> contact?.let { nav.push(Routes.contact(it.id)) }
-                                    else -> Unit
-                                }
-                            }) {
+                            MochiBarIconButton(onClick = openPeerProfile) {
                                 MochiLucideIcon("info", contentDescription = "资料")
                             }
                         }
@@ -462,8 +490,7 @@ fun ChatScreen(conversationId: String) {
                         MochiEmptyState(
                             title = "还没有消息",
                             message = when {
-                                virtual != null -> "发一条消息，${virtual.name} 会按人格设置自动回复。"
-                                group != null -> "在群里发第一条消息，@ 成员可触发虚拟联系人回复。"
+                                group != null -> "在群里发第一条消息，@ 成员可提及。"
                                 else -> "发一条消息开始聊天。"
                             },
                             icon = {
@@ -638,30 +665,14 @@ fun ChatScreen(conversationId: String) {
                         leading = { MochiAvatarFor(profile.nickname.ifBlank { "我" }, profile.avatarPath, 36.dp) },
                     )
                     members.forEach { member ->
+                        val isVirtual = virtuals.any { it.id == member.id }
                         MochiListRow(
                             title = member.name,
-                            subtitle = if (member.isVirtual) {
-                                "虚拟联系人" + if (member.autoReply) " / 自动回复" else ""
-                            } else {
-                                "好友"
-                            },
+                            subtitle = member.subtitle,
                             leading = { MochiAvatarFor(member.name, member.avatarPath, 36.dp) },
-                            trailing = if (member.isVirtual) {
-                                {
-                                    MochiListStatusChip(
-                                        text = if (member.autoReply) "自动回复" else "虚拟",
-                                        containerColor = MochiTheme.colorScheme.secondaryContainer,
-                                        contentColor = MochiTheme.colorScheme.onSecondaryContainer,
-                                    )
-                                }
-                            } else {
-                                null
-                            },
-                            chevron = member.isVirtual,
-                            onClick = if (member.isVirtual) {
-                                { nav.push(Routes.virtualProfile(member.id)) }
-                            } else {
-                                null
+                            chevron = true,
+                            onClick = {
+                                nav.push(if (isVirtual) Routes.virtualProfile(member.id) else Routes.contact(member.id))
                             },
                         )
                     }
@@ -693,8 +704,7 @@ fun ChatScreen(conversationId: String) {
                 name = targetTitle,
                 channelLabel = when (target.kind) {
                     ConversationKind.Group -> "群聊"
-                    ConversationKind.Virtual -> "虚拟联系人"
-                    ConversationKind.Direct -> "好友"
+                    ConversationKind.Direct, ConversationKind.Virtual -> "好友"
                 },
                 avatar = { MochiAvatarFor(targetTitle, targetAvatar, 48.dp) },
                 onClick = {
@@ -751,9 +761,19 @@ private fun MessageBubbleBlock(
     val toast = LocalToast.current
     val clipboard = LocalClipboardManager.current
     val bubbleShape = MochiMessageBubbleDefaults.shape(message.outgoing, position)
+    val browser = LocalBrowser.current
+    val firstImagePath = message.attachments.firstOrNull { it.isImage }?.path
+    val linkUrl = remember(message.text) { Regex("https?://\\S+").find(message.text)?.value }
 
-    val menuItems = remember(message.id, message.outgoing, message.kind, message.text) {
+    val menuItems = remember(message.id, message.outgoing, message.kind, message.text, linkUrl) {
         val list = mutableListOf<MochiItem>()
+        if (linkUrl != null) {
+            list += MochiItem(
+                label = "在浏览器中打开",
+                icon = { tint -> MochiLucideIcon("globe", tint = tint) },
+                onClick = { browser.open(linkUrl) },
+            )
+        }
         list += MochiItem(
             label = "复制",
             icon = { tint -> MochiLucideIcon("copy", tint = tint) },
@@ -812,23 +832,52 @@ private fun MessageBubbleBlock(
                     modifier = Modifier.padding(horizontal = 8.dp),
                 )
             }
-            if (message.impersonation) {
-                MochiListStatusChip(
-                    text = "代它说话",
-                    containerColor = MochiTheme.colorScheme.tertiaryContainer,
-                    contentColor = MochiTheme.colorScheme.onTertiaryContainer,
-                )
-            } else if (message.autoReply) {
-                MochiListStatusChip(
-                    text = "自动回复 / 本地",
-                    containerColor = MochiTheme.colorScheme.secondaryContainer,
-                    contentColor = MochiTheme.colorScheme.onSecondaryContainer,
-                )
-            }
             MochiContextMenu(
                 items = menuItems,
                 shape = bubbleShape,
                 cornerRadius = 20.dp,
+                previewCornerRadius = 24.dp,
+                onPreviewClick = when {
+                    firstImagePath != null -> ({ lightbox.open(firstImagePath) })
+                    linkUrl != null -> ({ browser.open(linkUrl) })
+                    else -> null
+                },
+                preview = when {
+                    firstImagePath != null -> ({
+                        Box(
+                            modifier = Modifier
+                                .width(280.dp)
+                                .height(240.dp)
+                                .clip(MochiRoundedRectangle(24.dp))
+                                .background(MochiTheme.colorScheme.surfaceContainerHighest),
+                        ) {
+                            MediaImage(
+                                path = firstImagePath,
+                                modifier = Modifier.fillMaxSize(),
+                                contentDescription = "图片预览",
+                                contentScale = ContentScale.Fit,
+                                maxSize = 1024,
+                            )
+                        }
+                    })
+                    linkUrl != null -> ({ MochiWebPreviewCard(url = linkUrl, title = hostOf(linkUrl), width = 300.dp) })
+                    message.kind == MessageKind.Text && message.text.isNotBlank() -> ({
+                        Column(
+                            modifier = Modifier
+                                .width(300.dp)
+                                .clip(MochiRoundedRectangle(24.dp))
+                                .background(MochiTheme.colorScheme.surfaceContainerHigh)
+                                .padding(14.dp),
+                        ) {
+                            Text(
+                                text = message.text,
+                                style = MochiTheme.textStyles.body,
+                                color = MochiTheme.colorScheme.onSurface,
+                            )
+                        }
+                    })
+                    else -> null
+                },
             ) {
                 val replyQuote: (@Composable () -> Unit)? = if (message.replyPreview != null) {
                     {
@@ -857,10 +906,24 @@ private fun MessageBubbleBlock(
                     MessageKind.Text -> {
                         if (replyQuote == null) {
                             MochiMessageBubble(
-                                text = message.text,
                                 outgoing = message.outgoing,
                                 position = position,
-                            )
+                            ) {
+                                if (message.outgoing) {
+                                    Text(
+                                        text = message.text,
+                                        style = MochiTheme.textStyles.body,
+                                        color = LocalContentColor.current,
+                                    )
+                                } else {
+                                    MochiBlurRevealText(
+                                        text = message.text,
+                                        style = MochiTheme.textStyles.body,
+                                        color = LocalContentColor.current,
+                                        unit = MochiBlurRevealUnit.Character,
+                                    )
+                                }
+                            }
                         } else {
                             MochiMessageBubble(
                                 outgoing = message.outgoing,
@@ -868,11 +931,20 @@ private fun MessageBubbleBlock(
                             ) {
                                 Column {
                                     replyQuote.invoke()
-                                    Text(
-                                        text = message.text,
-                                        style = MochiTheme.textStyles.body,
-                                        color = LocalContentColor.current,
-                                    )
+                                    if (message.outgoing) {
+                                        Text(
+                                            text = message.text,
+                                            style = MochiTheme.textStyles.body,
+                                            color = LocalContentColor.current,
+                                        )
+                                    } else {
+                                        MochiBlurRevealText(
+                                            text = message.text,
+                                            style = MochiTheme.textStyles.body,
+                                            color = LocalContentColor.current,
+                                            unit = MochiBlurRevealUnit.Character,
+                                        )
+                                    }
                                 }
                             }
                         }

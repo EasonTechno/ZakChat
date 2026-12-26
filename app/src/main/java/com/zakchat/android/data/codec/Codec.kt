@@ -110,6 +110,8 @@ fun AppSettings.toJson(): JSONObject = JSONObject().apply {
     put("apiBaseUrl", apiBaseUrl)
     put("seedColorArgb", seedColorArgb)
     put("liquidGlass", liquidGlass)
+    put("momentsCoverPath", momentsCoverPath ?: JSONObject.NULL)
+    put("guideSeen", guideSeen)
 }
 
 fun JSONObject.toAppSettings(): AppSettings = AppSettings(
@@ -121,6 +123,8 @@ fun JSONObject.toAppSettings(): AppSettings = AppSettings(
     apiBaseUrl = str("apiBaseUrl"),
     seedColorArgb = lng("seedColorArgb", 0xFF2B6A5AL),
     liquidGlass = bool("liquidGlass", true),
+    momentsCoverPath = strOrNull("momentsCoverPath"),
+    guideSeen = bool("guideSeen", false),
 )
 
 // ---------------------------------------------------------------- Conversation
@@ -315,6 +319,7 @@ fun VirtualContact.toJson(): JSONObject = JSONObject().apply {
     put("id", id)
     put("name", name)
     put("avatarPath", avatarPath ?: JSONObject.NULL)
+    put("note", note)
     put("bio", bio)
     put("persona", persona)
     put("autoReply", autoReply)
@@ -322,6 +327,8 @@ fun VirtualContact.toJson(): JSONObject = JSONObject().apply {
     put("replyStyle", replyStyle.name)
     put("impersonationEnabled", impersonationEnabled)
     put("isCreator", isCreator)
+    put("passcodeSalt", passcodeSalt)
+    put("passcodeHash", passcodeHash)
     put("createdAt", createdAt)
     put("updatedAt", updatedAt)
 }
@@ -330,6 +337,7 @@ fun JSONObject.toVirtualContact(): VirtualContact = VirtualContact(
     id = str("id"),
     name = str("name"),
     avatarPath = strOrNull("avatarPath"),
+    note = str("note"),
     bio = str("bio"),
     persona = str("persona"),
     autoReply = bool("autoReply", true),
@@ -337,6 +345,8 @@ fun JSONObject.toVirtualContact(): VirtualContact = VirtualContact(
     replyStyle = enumOr("replyStyle", ReplyStyle.Balanced),
     impersonationEnabled = bool("impersonationEnabled"),
     isCreator = bool("isCreator", true),
+    passcodeSalt = str("passcodeSalt"),
+    passcodeHash = str("passcodeHash"),
     createdAt = lng("createdAt"),
     updatedAt = lng("updatedAt"),
 )

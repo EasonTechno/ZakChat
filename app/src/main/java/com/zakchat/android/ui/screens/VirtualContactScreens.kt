@@ -14,8 +14,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -29,7 +31,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.zakchat.android.data.model.ConversationKind
+import com.zakchat.android.data.model.ME_ID
+import com.zakchat.android.data.model.MemorySource
+import com.zakchat.android.data.model.Message
+import com.zakchat.android.data.model.ReplyStyle
+import com.zakchat.android.data.model.VirtualContact
+import com.zakchat.android.data.model.VirtualLogKind
+import com.zakchat.android.domain.Passcode
 import com.zakchat.android.domain.VirtualContactEngine
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
@@ -39,13 +53,6 @@ import com.zakchat.android.ui.glue.Routes
 import com.zakchat.android.ui.glue.formatFullTime
 import com.zakchat.android.ui.glue.formatLogTime
 import com.zakchat.android.ui.glue.formatRelativeTime
-import com.zakchat.android.data.model.ConversationKind
-import com.zakchat.android.data.model.MemorySource
-import com.zakchat.android.data.model.Message
-import com.zakchat.android.data.model.ME_ID
-import com.zakchat.android.data.model.ReplyStyle
-import com.zakchat.android.data.model.VirtualContact
-import com.zakchat.android.data.model.VirtualLogKind
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.delay
@@ -69,13 +76,19 @@ import ui.feice.mochi.basic.MochiLogView
 import ui.feice.mochi.basic.MochiMessageBubble
 import ui.feice.mochi.basic.MochiMessagePosition
 import ui.feice.mochi.basic.MochiMessageRow
+import ui.feice.mochi.basic.MochiMorphBox
+import ui.feice.mochi.basic.MochiMorphBoxDefaults
 import ui.feice.mochi.basic.MochiSegmentedControl
+import ui.feice.mochi.basic.MochiSheet
+import ui.feice.mochi.basic.MochiSheetContent
+import ui.feice.mochi.basic.MochiSheetHeader
 import ui.feice.mochi.basic.MochiSwitch
 import ui.feice.mochi.basic.MochiTabRow
 import ui.feice.mochi.basic.MochiTextField
 import ui.feice.mochi.basic.MochiToolbarScaffold
 import ui.feice.mochi.basic.Text
 import ui.feice.mochi.basic.mochiEditMenu
+import ui.feice.mochi.basic.rememberMochiSheetState
 import ui.feice.mochi.effect.content.MochiExpandableText
 import ui.feice.mochi.icons.MochiLucideIcon
 import ui.feice.mochi.list.MochiListButton
@@ -86,42 +99,28 @@ import ui.feice.mochi.list.MochiListStatusChip
 import ui.feice.mochi.list.mochiListSection
 import ui.feice.mochi.list.rows
 import ui.feice.mochi.navigation.MochiBackButton
+import ui.feice.mochi.navigation.MochiCompactTitleScaffold
 import ui.feice.mochi.navigation.MochiLazyCompactTitleScaffold
 import ui.feice.mochi.navigation.MochiTitleBar
+import ui.feice.mochi.shape.MochiExpressiveShapes
 import ui.feice.mochi.theme.MochiTheme
 import ui.feice.mochi.theme.emphasized
 
-/** 创建 / 编辑虚拟联系人：头像（系统相册）、姓名、简介、人格、策略开关与回复风格。 */
+/**
+ * 隐藏创建流程（仅在「添加好友」输入好友 ID `virtual` 后进入）。
+ * 界面按普通「新建联系人」呈现：头像、昵称、简介与 4 位访问密码；不出现「虚拟联系人 / AI / 机器人」等区分性文字。
+ */
 @Composable
-fun VirtualContactEditScreen(virtualId: String?) {
+fun VirtualContactCreateScreen() {
     val graph = LocalGraph.current
     val nav = LocalNav.current
     val toast = LocalToast.current
     val scope = rememberCoroutineScope()
-    val virtuals by graph.virtualContacts.virtualContacts.collectAsState()
-    val existing = if (virtualId != null) virtuals.firstOrNull { it.id == virtualId } else null
 
-    if (virtualId != null && existing == null) {
-        MochiLazyCompactTitleScaffold(title = "编辑虚拟联系人", navigationIcon = { MochiBackButton() }) {
-            item {
-                MochiEmptyState(
-                    title = "虚拟联系人不存在",
-                    message = "它可能已被删除。",
-                    icon = { MochiLucideIcon("user-round-x", size = 48.dp) },
-                )
-            }
-        }
-        return
-    }
-
-    var name by rememberSaveable(virtualId) { mutableStateOf(existing?.name.orEmpty()) }
-    var bio by rememberSaveable(virtualId) { mutableStateOf(existing?.bio.orEmpty()) }
-    var persona by rememberSaveable(virtualId) { mutableStateOf(existing?.persona.orEmpty()) }
-    var avatarPath by rememberSaveable(virtualId) { mutableStateOf(existing?.avatarPath) }
-    var autoReply by rememberSaveable(virtualId) { mutableStateOf(existing?.autoReply ?: true) }
-    var allowTools by rememberSaveable(virtualId) { mutableStateOf(existing?.allowTools ?: false) }
-    var impersonation by rememberSaveable(virtualId) { mutableStateOf(existing?.impersonationEnabled ?: false) }
-    var replyStyle by rememberSaveable(virtualId) { mutableStateOf(existing?.replyStyle ?: ReplyStyle.Balanced) }
+    var name by rememberSaveable { mutableStateOf("") }
+    var bio by rememberSaveable { mutableStateOf("") }
+    var passcode by rememberSaveable { mutableStateOf("") }
+    var avatarPath by rememberSaveable { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
 
     val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
@@ -138,65 +137,40 @@ fun VirtualContactEditScreen(virtualId: String?) {
         }
     }
 
-    val canSave = name.isNotBlank() && persona.isNotBlank() && !saving
+    val canSave = name.isNotBlank() && Passcode.isValid(passcode) && !saving
 
     fun save() {
         if (!canSave) return
         saving = true
         scope.launch {
-            if (existing == null) {
-                val created = graph.virtualContacts.create(
-                    name = name.trim(),
-                    avatarPath = avatarPath,
-                    bio = bio.trim(),
-                    persona = persona.trim(),
-                    autoReply = autoReply,
-                    allowTools = allowTools,
-                    replyStyle = replyStyle,
-                    impersonationEnabled = impersonation,
-                )
-                saving = false
-                nav.pop()
-                nav.push(Routes.virtualProfile(created.id))
-            } else {
-                val updated = existing.copy(
-                    name = name.trim(),
-                    avatarPath = avatarPath,
-                    bio = bio.trim(),
-                    persona = persona.trim(),
-                    autoReply = autoReply,
-                    allowTools = allowTools,
-                    replyStyle = replyStyle,
-                    impersonationEnabled = impersonation,
-                )
-                graph.virtualContacts.update(updated)
-                if (autoReply != existing.autoReply) {
-                    graph.virtualContacts.appendLog(existing.id, VirtualLogKind.Policy, "自动回复 → ${if (autoReply) "开启" else "关闭"}")
-                }
-                if (allowTools != existing.allowTools) {
-                    graph.virtualContacts.appendLog(existing.id, VirtualLogKind.Policy, "允许工具调用 → ${if (allowTools) "开启" else "关闭"}")
-                }
-                if (impersonation != existing.impersonationEnabled) {
-                    graph.virtualContacts.appendLog(existing.id, VirtualLogKind.Policy, "代它说话 → ${if (impersonation) "开启" else "关闭"}")
-                }
-                if (replyStyle != existing.replyStyle) {
-                    graph.virtualContacts.appendLog(existing.id, VirtualLogKind.Policy, "回复风格 → ${replyStyle.label}")
-                }
-                saving = false
-                toast.show("已保存")
-                nav.pop()
-            }
+            val salt = Passcode.newSalt()
+            val created = graph.virtualContacts.create(
+                name = name.trim(),
+                avatarPath = avatarPath,
+                bio = bio.trim(),
+                persona = bio.trim(),
+                autoReply = true,
+                allowTools = false,
+                replyStyle = ReplyStyle.Balanced,
+                impersonationEnabled = false,
+                note = "",
+                passcodeSalt = salt,
+                passcodeHash = Passcode.hash(passcode, salt),
+            )
+            saving = false
+            nav.pop()
+            nav.push(Routes.virtualProfile(created.id))
         }
     }
 
     MochiLazyCompactTitleScaffold(
-        title = if (existing == null) "新建虚拟联系人" else "编辑虚拟联系人",
+        title = "新建联系人",
         navigationIcon = { MochiBackButton() },
         actions = {
             MochiBarButton(text = "保存", enabled = canSave, onClick = { save() })
         },
     ) {
-        item(key = "edit-hero") {
+        item(key = "create-hero") {
             Column(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -210,8 +184,11 @@ fun VirtualContactEditScreen(virtualId: String?) {
                 )
             }
         }
-        item(key = "edit-basic") {
-            MochiListSection(header = "基本资料", footer = "姓名与人格为必填项；人格会作为本地自动回复的风格前缀。") {
+        item(key = "create-basic") {
+            MochiListSection(
+                header = "基本资料",
+                footer = "创建后按普通联系人展示；会话页连续轻点顶部头像 5 次并输入访问密码可打开控制面板。",
+            ) {
                 MochiListRow(
                     title = "头像",
                     subtitle = "从系统相册选择",
@@ -223,7 +200,7 @@ fun VirtualContactEditScreen(virtualId: String?) {
                 MochiListTextFieldRow(
                     value = name,
                     onValueChange = { name = it.take(32) },
-                    label = "姓名",
+                    label = "昵称",
                     placeholder = "必填，1–32 字",
                 )
                 MochiListTextFieldRow(
@@ -232,60 +209,28 @@ fun VirtualContactEditScreen(virtualId: String?) {
                     label = "简介",
                     placeholder = "一句话介绍",
                 )
+            }
+        }
+        item(key = "create-passcode") {
+            MochiListSection(
+                header = "访问密码",
+                footer = "4 位数字口令仅保存在本机（加盐哈希），用于控制面板验证。",
+            ) {
                 MochiListTextFieldRow(
-                    value = persona,
-                    onValueChange = { persona = it.take(8000) },
-                    label = "人格",
-                    placeholder = "描述说话风格、背景与边界（必填）",
-                    singleLine = false,
-                    maxLines = 6,
+                    value = passcode,
+                    onValueChange = { input -> passcode = input.filter { it.isDigit() }.take(4) },
+                    label = "访问密码",
+                    placeholder = "4 位数字",
+                    secure = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                 )
             }
         }
-        item(key = "edit-policy") {
-            MochiListSection(header = "策略", footer = "策略开关在保存后立即生效并写入活动日志。") {
-                MochiListRow(
-                    title = "自动回复",
-                    subtitle = "收到消息后按人格与风格自动回复",
-                    trailing = { MochiSwitch(checked = autoReply, onCheckedChange = { autoReply = it }) },
-                )
-                MochiListRow(
-                    title = "允许工具调用",
-                    subtitle = "接入服务端后允许查询、搜索等工具",
-                    trailing = { MochiSwitch(checked = allowTools, onCheckedChange = { allowTools = it }) },
-                )
-                MochiListRow(
-                    title = "代它说话",
-                    subtitle = "允许以该虚拟联系人身份发送消息",
-                    trailing = { MochiSwitch(checked = impersonation, onCheckedChange = { impersonation = it }) },
-                )
-            }
-        }
-        item(key = "edit-style") {
-            MochiListSection(header = "回复风格") {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    MochiSegmentedControl(
-                        selectedIndex = replyStyle.ordinal,
-                        onSelect = { replyStyle = ReplyStyle.entries[it] },
-                        items = persistentListOf("简洁", "平衡", "详尽"),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Text(
-                        text = replyStyle.hint,
-                        style = MochiTheme.textStyles.footnote,
-                        color = MochiTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-        }
-        item(key = "edit-submit") {
+        item(key = "create-submit") {
             Box(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 24.dp), contentAlignment = Alignment.Center) {
                 MochiLoadingButton(
                     onClick = { save() },
-                    text = if (existing == null) "创建虚拟联系人" else "保存修改",
+                    text = "创建联系人",
                     loading = saving,
                     enabled = canSave,
                 )
@@ -294,9 +239,328 @@ fun VirtualContactEditScreen(virtualId: String?) {
     }
 }
 
-/** 虚拟联系人资料页 + 创建者控制面板（资料 / 策略 / 记忆 / 日志 / 沙箱入口）。非创建者只看到普通资料与聊天入口。 */
+/**
+ * 联系人资料页（与普通好友资料页完全同一套版式与文案，不出现任何区分性标签/入口）。
+ */
 @Composable
 fun VirtualContactProfileScreen(virtualId: String) {
+    val graph = LocalGraph.current
+    val nav = LocalNav.current
+    val toast = LocalToast.current
+    val scope = rememberCoroutineScope()
+    val virtuals by graph.virtualContacts.virtualContacts.collectAsState()
+    val virtual = virtuals.firstOrNull { it.id == virtualId }
+    if (virtual == null) {
+        MochiLazyCompactTitleScaffold(title = "好友资料", navigationIcon = { MochiBackButton() }) {
+            item {
+                MochiEmptyState(
+                    title = "好友不存在",
+                    message = "该好友可能已被删除。",
+                    icon = { MochiLucideIcon("user-round-x", size = 48.dp) },
+                )
+            }
+        }
+        return
+    }
+
+    val sheet = rememberMochiSheetState()
+    var confirmDelete by remember { mutableStateOf(false) }
+    var editName by remember(virtual.id, virtual.name) { mutableStateOf(virtual.name) }
+    var editNote by remember(virtual.id, virtual.note) { mutableStateOf(virtual.note) }
+    var editBio by remember(virtual.id, virtual.bio) { mutableStateOf(virtual.bio) }
+
+    val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val imported = graph.media.importImage(uri, 512)
+                if (imported != null) {
+                    graph.virtualContacts.update(virtual.copy(avatarPath = imported.path, updatedAt = System.currentTimeMillis()))
+                    toast.show("头像已更新")
+                } else {
+                    toast.show("头像读取失败")
+                }
+            }
+        }
+    }
+
+    MochiLazyCompactTitleScaffold(
+        title = virtual.name,
+        navigationIcon = { MochiBackButton() },
+        actions = {
+            MochiBarButton(text = "编辑", onClick = { sheet.show() })
+        },
+    ) {
+        item(key = "contact-hero") {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                MochiAvatarFor(virtual.name, virtual.avatarPath, 88.dp)
+                Text(
+                    text = virtual.name,
+                    style = MochiTheme.textStyles.headlineSmall.emphasized(),
+                    color = MochiTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = virtual.note.ifBlank { virtual.bio }.ifBlank { "好友" },
+                    style = MochiTheme.textStyles.footnote,
+                    color = MochiTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    MochiButton(onClick = {
+                        scope.launch {
+                            val conversation = graph.chat.ensureConversation(
+                                kind = ConversationKind.Virtual,
+                                peerId = virtual.id,
+                                title = virtual.name,
+                                avatarPath = virtual.avatarPath,
+                            )
+                            nav.push(Routes.chat(conversation.id))
+                        }
+                    }) {
+                        Text("发消息")
+                    }
+                    MochiButton(onClick = { sheet.show() }, style = MochiButtonStyle.Tonal) {
+                        Text("编辑资料")
+                    }
+                }
+            }
+        }
+        item(key = "contact-info") {
+            MochiListSection(header = "资料") {
+                MochiListRow(title = "昵称", value = virtual.name)
+                MochiListRow(title = "备注", value = virtual.note.ifBlank { "未设置" })
+                MochiListRow(title = "简介", value = virtual.bio.ifBlank { "未设置" })
+                MochiListRow(title = "添加时间", value = formatFullTime(virtual.createdAt))
+            }
+        }
+        item(key = "contact-danger") {
+            MochiListSection(footer = "删除好友不会删除本机聊天记录。") {
+                MochiListButton(text = "删除好友", destructive = true, onClick = { confirmDelete = true })
+            }
+        }
+    }
+
+    MochiSheet(state = sheet) {
+        MochiSheetHeader(
+            title = "编辑好友",
+            navigationIcon = {
+                MochiBarIconButton(onClick = { sheet.hide() }) {
+                    MochiLucideIcon("x", contentDescription = "关闭")
+                }
+            },
+        )
+        MochiSheetContent {
+            MochiListSection {
+                MochiListRow(
+                    title = "更换头像",
+                    subtitle = "从系统相册选择",
+                    leading = { MochiAvatarFor(virtual.name, virtual.avatarPath, 44.dp) },
+                    chevron = true,
+                    onClick = { avatarPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                )
+                MochiListTextFieldRow(value = editName, onValueChange = { editName = it.take(32) }, label = "昵称", placeholder = "好友昵称")
+                MochiListTextFieldRow(value = editNote, onValueChange = { editNote = it.take(60) }, label = "备注", placeholder = "可选")
+                MochiListTextFieldRow(value = editBio, onValueChange = { editBio = it.take(200) }, label = "简介", placeholder = "一句话介绍", singleLine = false, maxLines = 3)
+            }
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                MochiButton(
+                    onClick = {
+                        if (editName.isBlank()) return@MochiButton
+                        scope.launch {
+                            graph.virtualContacts.update(
+                                virtual.copy(
+                                    name = editName.trim(),
+                                    note = editNote.trim(),
+                                    bio = editBio.trim(),
+                                    updatedAt = System.currentTimeMillis(),
+                                ),
+                            )
+                            sheet.hide()
+                            toast.show("已保存")
+                        }
+                    },
+                    enabled = editName.isNotBlank(),
+                ) {
+                    Text("保存")
+                }
+            }
+        }
+    }
+
+    MochiDialog(
+        visible = confirmDelete,
+        onDismissRequest = { confirmDelete = false },
+        title = "删除好友？",
+        message = "删除后将从联系人列表移除，本机聊天记录仍保留。",
+        actions = persistentListOf(
+            MochiDialogAction("取消", MochiDialogActionRole.Cancel),
+            MochiDialogAction("删除", MochiDialogActionRole.Destructive) {
+                scope.launch {
+                    graph.virtualContacts.delete(virtual.id)
+                    toast.show("已删除好友")
+                    nav.pop()
+                }
+            },
+        ),
+    )
+}
+
+/**
+ * 全屏访问口令验证（非弹窗）。通过后进入控制面板（策略 / 代发 / 记忆 / 日志 / 沙箱）。
+ */
+@Composable
+fun VirtualUnlockScreen(virtualId: String) {
+    val graph = LocalGraph.current
+    val nav = LocalNav.current
+    val virtuals by graph.virtualContacts.virtualContacts.collectAsState()
+    val virtual = virtuals.firstOrNull { it.id == virtualId }
+    if (virtual == null) {
+        MochiLazyCompactTitleScaffold(title = "访问验证", navigationIcon = { MochiBackButton() }) {
+            item {
+                MochiEmptyState(
+                    title = "联系人不存在",
+                    message = "它可能已被删除。",
+                    icon = { MochiLucideIcon("user-round-x", size = 48.dp) },
+                )
+            }
+        }
+        return
+    }
+
+    var code by rememberSaveable(virtual.id) { mutableStateOf("") }
+    var error by remember(virtual.id) { mutableStateOf<String?>(null) }
+    val cs = MochiTheme.colorScheme
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(virtual.id) {
+        // 关闭聊天页残留的输入法焦点，保证全屏数字键盘完整可见。
+        focusManager.clearFocus(force = true)
+        keyboard?.hide()
+    }
+
+    fun trySubmit(input: String) {
+        if (input.length < 4) return
+        if (Passcode.verify(virtual, input)) {
+            error = null
+            code = ""
+            nav.pop()
+            nav.push(Routes.virtualPanel(virtual.id))
+        } else {
+            error = "访问密码不正确，请重试"
+            code = ""
+        }
+    }
+
+    fun append(digit: Char) {
+        if (code.length >= 4) return
+        error = null
+        val next = code + digit
+        code = next
+        if (next.length == 4) trySubmit(next)
+    }
+
+    fun backspace() {
+        error = null
+        code = code.dropLast(1)
+    }
+
+    MochiCompactTitleScaffold(
+        title = "访问验证",
+        navigationIcon = { MochiBackButton() },
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            MochiAvatarFor(virtual.name, virtual.avatarPath, 76.dp)
+            Text(
+                text = virtual.name,
+                style = MochiTheme.textStyles.headlineSmall.emphasized(),
+                color = cs.onSurface,
+            )
+            Text(
+                text = "输入 4 位访问密码以打开控制面板",
+                style = MochiTheme.textStyles.footnote,
+                color = cs.onSurfaceVariant,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                repeat(4) { index ->
+                    val filled = index < code.length
+                    MochiMorphBox(
+                        shape = MochiExpressiveShapes.Circle,
+                        colors = MochiMorphBoxDefaults.colors(
+                            containerColor = if (filled) cs.primary else cs.surfaceContainerHighest,
+                            contentColor = cs.onPrimary,
+                            selectedContainerColor = cs.primary,
+                            selectedContentColor = cs.onPrimary,
+                            borderColor = if (filled) Color.Transparent else cs.outlineVariant,
+                        ),
+                        borderWidth = if (filled) 0.dp else 1.dp,
+                        modifier = Modifier.size(16.dp),
+                    ) {}
+                }
+            }
+            Text(
+                text = error.orEmpty(),
+                style = MochiTheme.textStyles.footnote,
+                color = cs.error,
+                modifier = Modifier.height(20.dp),
+            )
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                val rows = listOf(
+                    listOf("1", "2", "3"),
+                    listOf("4", "5", "6"),
+                    listOf("7", "8", "9"),
+                    listOf("清空", "0", "退格"),
+                )
+                rows.forEach { row ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        row.forEach { key ->
+                            val isDigit = key.length == 1
+                            MochiButton(
+                                onClick = {
+                                    when (key) {
+                                        "清空" -> {
+                                            code = ""
+                                            error = null
+                                        }
+                                        "退格" -> backspace()
+                                        else -> append(key.first())
+                                    }
+                                },
+                                style = if (isDigit) MochiButtonStyle.Tonal else MochiButtonStyle.Text,
+                                modifier = Modifier.weight(1f).height(54.dp),
+                            ) {
+                                if (isDigit) {
+                                    Text(key, style = MochiTheme.textStyles.headlineSmall, color = cs.onSecondaryContainer)
+                                } else {
+                                    Text(key, style = MochiTheme.textStyles.footnote, color = cs.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 隐藏控制面板（全屏）。仅通过会话页顶部头像五连击 → 口令验证后进入。
+ * 分区：策略 / 代发 / 记忆 / 日志 / 沙箱。
+ */
+@Composable
+fun VirtualControlPanelScreen(virtualId: String) {
     val graph = LocalGraph.current
     val nav = LocalNav.current
     val toast = LocalToast.current
@@ -305,12 +569,11 @@ fun VirtualContactProfileScreen(virtualId: String) {
     val memoriesAll by graph.virtualContacts.memories.collectAsState()
     val logsAll by graph.virtualContacts.logs.collectAsState()
     val virtual = virtuals.firstOrNull { it.id == virtualId }
-
     if (virtual == null) {
-        MochiLazyCompactTitleScaffold(title = "虚拟联系人", navigationIcon = { MochiBackButton() }) {
+        MochiLazyCompactTitleScaffold(title = "控制面板", navigationIcon = { MochiBackButton() }) {
             item {
                 MochiEmptyState(
-                    title = "虚拟联系人不存在",
+                    title = "联系人不存在",
                     message = "它可能已被删除。",
                     icon = { MochiLucideIcon("user-round-x", size = 48.dp) },
                 )
@@ -323,12 +586,11 @@ fun VirtualContactProfileScreen(virtualId: String) {
     var memoryFilter by rememberSaveable(virtual.id) { mutableIntStateOf(0) }
     var logFilterName by rememberSaveable(virtual.id) { mutableStateOf<String?>(null) }
     var impersonationText by rememberSaveable(virtual.id) { mutableStateOf("") }
-    var confirmDelete by remember { mutableStateOf(false) }
     var confirmClearLogs by remember { mutableStateOf(false) }
 
     fun togglePolicy(updated: VirtualContact, description: String) {
         scope.launch {
-            graph.virtualContacts.update(updated)
+            graph.virtualContacts.update(updated.copy(updatedAt = System.currentTimeMillis()))
             graph.virtualContacts.appendLog(virtual.id, VirtualLogKind.Policy, description)
             toast.show("策略已更新")
         }
@@ -354,154 +616,23 @@ fun VirtualContactProfileScreen(virtualId: String) {
         }
     }
 
-    if (!virtual.isCreator) {
-        // 非创建者视角：只显示普通资料与聊天入口，不出现控制面板与 impersonation 标识
-        NormalVirtualProfile(virtual = virtual, onMessage = {
-            scope.launch {
-                val conversation = graph.chat.ensureConversation(
-                    kind = ConversationKind.Virtual,
-                    peerId = virtual.id,
-                    title = virtual.name,
-                    avatarPath = virtual.avatarPath,
-                )
-                nav.push(Routes.chat(conversation.id))
-            }
-        })
-        return
-    }
-
     MochiLazyCompactTitleScaffold(
-        title = virtual.name,
+        title = "控制面板",
+        subtitle = virtual.name,
         navigationIcon = { MochiBackButton() },
-        actions = {
-            MochiBarIconButton(onClick = { nav.push(Routes.virtualEdit(virtual.id)) }) {
-                MochiLucideIcon("pencil", contentDescription = "编辑虚拟联系人")
-            }
-        },
     ) {
-        item(key = "profile-hero") {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                MochiAvatarFor(virtual.name, virtual.avatarPath, 88.dp)
-                Text(
-                    text = virtual.name,
-                    style = MochiTheme.textStyles.headlineSmall.emphasized(),
-                    color = MochiTheme.colorScheme.onSurface,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    MochiListStatusChip(
-                        text = "虚拟联系人 / 由你创建",
-                        containerColor = MochiTheme.colorScheme.primaryContainer,
-                        contentColor = MochiTheme.colorScheme.onPrimaryContainer,
-                    )
-                    if (virtual.impersonationEnabled) {
-                        MochiListStatusChip(
-                            text = "代它说话",
-                            containerColor = MochiTheme.colorScheme.tertiaryContainer,
-                            contentColor = MochiTheme.colorScheme.onTertiaryContainer,
-                        )
-                    }
-                }
-                if (virtual.bio.isNotBlank()) {
-                    Text(
-                        text = virtual.bio,
-                        style = MochiTheme.textStyles.footnote,
-                        color = MochiTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Row(
-                    modifier = Modifier.padding(top = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    MochiButton(onClick = {
-                        scope.launch {
-                            val conversation = graph.chat.ensureConversation(
-                                kind = ConversationKind.Virtual,
-                                peerId = virtual.id,
-                                title = virtual.name,
-                                avatarPath = virtual.avatarPath,
-                            )
-                            nav.push(Routes.chat(conversation.id))
-                        }
-                    }) {
-                        Text("发消息")
-                    }
-                    MochiButton(onClick = { nav.push(Routes.virtualSandbox(virtual.id)) }, style = MochiButtonStyle.Tonal) {
-                        Text("沙箱")
-                    }
-                    MochiButton(onClick = { nav.push(Routes.virtualEdit(virtual.id)) }, style = MochiButtonStyle.Tonal) {
-                        Text("编辑")
-                    }
-                }
-            }
-        }
-        item(key = "profile-tabs") {
+        item(key = "panel-tabs") {
             MochiTabRow(
-                tabs = persistentListOf("资料", "策略", "记忆", "日志"),
+                tabs = persistentListOf("策略", "代发", "记忆", "日志", "沙箱"),
                 selectedIndex = tab,
                 onSelect = { tab = it },
                 modifier = Modifier.fillMaxWidth(),
             )
         }
-
         when (tab) {
             0 -> {
-                item(key = "info-section") {
-                    MochiListSection(header = "资料") {
-                        MochiListRow(title = "姓名", value = virtual.name)
-                        MochiListRow(title = "简介", value = virtual.bio.ifBlank { "未设置" })
-                        MochiListRow(title = "自动回复", value = if (virtual.autoReply) "开启" else "关闭")
-                        MochiListRow(title = "允许工具调用", value = if (virtual.allowTools) "开启" else "关闭")
-                        MochiListRow(title = "回复风格", value = virtual.replyStyle.label)
-                        MochiListRow(title = "创建时间", value = formatFullTime(virtual.createdAt))
-                        MochiListRow(title = "最近更新", value = formatFullTime(virtual.updatedAt))
-                    }
-                }
-                if (virtual.persona.isBlank()) {
-                    item(key = "persona-empty") {
-                        MochiListSection(header = "人格") {
-                            MochiEmptyState(
-                                title = "还没有人格描述",
-                                message = "编辑资料填写人格，自动回复会按人格前缀生成。",
-                                icon = { MochiLucideIcon("brain", size = 40.dp) },
-                                action = {
-                                    MochiButton(onClick = { nav.push(Routes.virtualEdit(virtual.id)) }) {
-                                        Text("填写人格")
-                                    }
-                                },
-                            )
-                        }
-                    }
-                } else {
-                    item(key = "persona-section") {
-                        MochiListSection(header = "人格") {
-                            Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                                MochiExpandableText(
-                                    text = virtual.persona,
-                                    initiallyExpanded = false,
-                                    collapsedLines = 4,
-                                    expandLabel = "展开",
-                                    collapseLabel = "收起",
-                                    style = MochiTheme.textStyles.body,
-                                    color = MochiTheme.colorScheme.onSurface,
-                                )
-                            }
-                        }
-                    }
-                }
-                item(key = "delete-section") {
-                    MochiListSection(footer = "删除后会话与历史日志保留，虚拟联系人不再出现在联系人列表。") {
-                        MochiListButton(text = "删除虚拟联系人", destructive = true, onClick = { confirmDelete = true })
-                    }
-                }
-            }
-
-            1 -> {
                 item(key = "policy-switches") {
-                    MochiListSection(header = "策略开关", footer = "开关修改后立即生效并写入日志。") {
+                    MochiListSection(header = "策略", footer = "开关修改后立即生效并写入日志。") {
                         MochiListRow(
                             title = "自动回复",
                             subtitle = "收到消息后按人格与风格自动回复",
@@ -522,18 +653,6 @@ fun VirtualContactProfileScreen(virtualId: String) {
                                     checked = virtual.allowTools,
                                     onCheckedChange = { checked ->
                                         togglePolicy(virtual.copy(allowTools = checked), "允许工具调用 → ${if (checked) "开启" else "关闭"}")
-                                    },
-                                )
-                            },
-                        )
-                        MochiListRow(
-                            title = "代它说话（impersonation）",
-                            subtitle = "允许以该虚拟联系人身份发送消息",
-                            trailing = {
-                                MochiSwitch(
-                                    checked = virtual.impersonationEnabled,
-                                    onCheckedChange = { checked ->
-                                        togglePolicy(virtual.copy(impersonationEnabled = checked), "代它说话 → ${if (checked) "开启" else "关闭"}")
                                     },
                                 )
                             },
@@ -565,15 +684,50 @@ fun VirtualContactProfileScreen(virtualId: String) {
                         }
                     }
                 }
-                item(key = "policy-impersonation") {
-                    MochiListSection(
-                        header = "代它说话",
-                        footer = if (!virtual.impersonationEnabled) {
-                            "先开启「代它说话」开关，才能以它的身份发送消息。"
+                item(key = "policy-persona") {
+                    MochiListSection(header = "人格") {
+                        if (virtual.persona.isBlank()) {
+                            MochiEmptyState(
+                                title = "还没有人格描述",
+                                message = "人格会作为自动回复的语气与背景前缀。",
+                                icon = { MochiLucideIcon("sparkles", size = 40.dp) },
+                            )
                         } else {
-                            "消息会出现在与它的会话中，并在气泡上方标记「代它说话」，同时写入记忆与日志。"
-                        },
-                    ) {
+                            Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                                MochiExpandableText(
+                                    text = virtual.persona,
+                                    initiallyExpanded = false,
+                                    collapsedLines = 4,
+                                    expandLabel = "展开",
+                                    collapseLabel = "收起",
+                                    style = MochiTheme.textStyles.body,
+                                    color = MochiTheme.colorScheme.onSurface,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            1 -> {
+                item(key = "impersonation-switch") {
+                    MochiListSection(header = "代发", footer = "开启后可在下方直接以该联系人身份发送消息，发送后气泡标记「代它说话」，并写入记忆与日志。") {
+                        MochiListRow(
+                            title = "代它说话",
+                            subtitle = "允许以该联系人身份发送消息",
+                            trailing = {
+                                MochiSwitch(
+                                    checked = virtual.impersonationEnabled,
+                                    onCheckedChange = { checked ->
+                                        togglePolicy(virtual.copy(impersonationEnabled = checked), "代它说话 → ${if (checked) "开启" else "关闭"}")
+                                    },
+                                )
+                            },
+                        )
+                    }
+                }
+                item(key = "impersonation-compose") {
+                    MochiListSection(header = "发送消息") {
                         Column(
                             modifier = Modifier.fillMaxWidth().padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -593,7 +747,7 @@ fun VirtualContactProfileScreen(virtualId: String) {
                                         style = MochiButtonStyle.Filled,
                                         size = 36.dp,
                                     ) {
-                                        MochiLucideIcon("send", size = 16.dp, contentDescription = "以虚拟联系人身份发送")
+                                        MochiLucideIcon("send", size = 16.dp, contentDescription = "以该联系人身份发送")
                                     }
                                 },
                             )
@@ -613,7 +767,7 @@ fun VirtualContactProfileScreen(virtualId: String) {
                     .sortedByDescending { it.createdAt }
                 val totalMemories = memoriesAll.count { it.virtualId == virtual.id }
                 item(key = "memory-add") {
-                    MochiListSection(header = "记忆", footer = "记忆来源分为手动、代它说话与 AI 自动；长按条目可删除。") {
+                    MochiListSection(header = "记忆", footer = "记忆来源分为手动、代它说话与自动；长按条目可删除。") {
                         MochiListInputRow(
                             title = "添加记忆",
                             value = "$totalMemories 条",
@@ -633,7 +787,7 @@ fun VirtualContactProfileScreen(virtualId: String) {
                     MochiSegmentedControl(
                         selectedIndex = memoryFilter,
                         onSelect = { memoryFilter = it },
-                        items = persistentListOf("全部", "手动", "代它说话", "AI 自动"),
+                        items = persistentListOf("全部", "手动", "代它说话", "自动"),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -642,7 +796,7 @@ fun VirtualContactProfileScreen(virtualId: String) {
                         MochiEmptyState(
                             title = "没有记忆",
                             message = "手动添加，或通过代它说话 / 自动回复积累记忆。",
-                            icon = { MochiLucideIcon("brain", size = 48.dp) },
+                            icon = { MochiLucideIcon("sparkles", size = 48.dp) },
                         )
                     }
                 } else {
@@ -656,7 +810,7 @@ fun VirtualContactProfileScreen(virtualId: String) {
                             }
                             val sourceIcon = when (memory.source) {
                                 MemorySource.Manual -> "pencil"
-                                MemorySource.Impersonation -> "venetian-mask"
+                                MemorySource.Impersonation -> "shield"
                                 MemorySource.Ai -> "sparkles"
                             }
                             MochiListRow(
@@ -690,7 +844,7 @@ fun VirtualContactProfileScreen(virtualId: String) {
                 }
             }
 
-            else -> {
+            3 -> {
                 val allLogs = logsAll.filter { it.virtualId == virtual.id }.sortedBy { it.createdAt }
                 val selectedKind = logFilterName?.let { name -> VirtualLogKind.entries.firstOrNull { it.name == name } }
                 val kinds = allLogs.map { it.kind }.distinct()
@@ -741,32 +895,38 @@ fun VirtualContactProfileScreen(virtualId: String) {
                     }
                 }
             }
+
+            else -> {
+                item(key = "sandbox-section") {
+                    MochiListSection(
+                        header = "沙箱",
+                        footer = "沙箱只用于本地测试自动回复与工具开关，不写入正式会话与记忆。",
+                    ) {
+                        MochiListRow(title = "自动回复", value = if (virtual.autoReply) "开启" else "关闭")
+                        MochiListRow(title = "允许工具调用", value = if (virtual.allowTools) "开启" else "关闭")
+                        MochiListRow(title = "回复风格", value = virtual.replyStyle.label)
+                        MochiListRow(
+                            title = "人格",
+                            value = virtual.persona.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().ifBlank { "未设置" },
+                        )
+                    }
+                }
+                item(key = "sandbox-open") {
+                    Box(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 24.dp), contentAlignment = Alignment.Center) {
+                        MochiButton(onClick = { nav.push(Routes.virtualSandbox(virtual.id)) }) {
+                            Text("打开沙箱测试")
+                        }
+                    }
+                }
+            }
         }
     }
-
-    MochiDialog(
-        visible = confirmDelete,
-        onDismissRequest = { confirmDelete = false },
-        title = "删除虚拟联系人？",
-        message = "删除后它不再出现在联系人列表，历史会话与日志仍保留在本机。",
-        icon = { MochiLucideIcon("triangle-exclamation-point", tint = MochiTheme.colorScheme.error, size = 44.dp) },
-        actions = persistentListOf(
-            MochiDialogAction("取消", MochiDialogActionRole.Cancel),
-            MochiDialogAction("删除", MochiDialogActionRole.Destructive) {
-                scope.launch {
-                    graph.deleteVirtualContact(virtual.id)
-                    toast.show("已删除虚拟联系人")
-                    nav.pop()
-                }
-            },
-        ),
-    )
 
     MochiDialog(
         visible = confirmClearLogs,
         onDismissRequest = { confirmClearLogs = false },
         title = "清空日志？",
-        message = "该虚拟联系人的全部活动日志将被删除，操作不可恢复。",
+        message = "该联系人的全部活动日志将被删除，操作不可恢复。",
         actions = persistentListOf(
             MochiDialogAction("取消", MochiDialogActionRole.Cancel),
             MochiDialogAction("清空", MochiDialogActionRole.Destructive) {
@@ -778,60 +938,6 @@ fun VirtualContactProfileScreen(virtualId: String) {
             },
         ),
     )
-}
-
-@Composable
-private fun NormalVirtualProfile(virtual: VirtualContact, onMessage: () -> Unit) {
-    MochiLazyCompactTitleScaffold(
-        title = virtual.name,
-        navigationIcon = { MochiBackButton() },
-    ) {
-        item(key = "normal-hero") {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                MochiAvatarFor(virtual.name, virtual.avatarPath, 88.dp)
-                Text(
-                    text = virtual.name,
-                    style = MochiTheme.textStyles.headlineSmall.emphasized(),
-                    color = MochiTheme.colorScheme.onSurface,
-                )
-                if (virtual.bio.isNotBlank()) {
-                    Text(
-                        text = virtual.bio,
-                        style = MochiTheme.textStyles.footnote,
-                        color = MochiTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                MochiButton(onClick = onMessage) {
-                    Text("发消息")
-                }
-            }
-        }
-        item(key = "normal-info") {
-            MochiListSection(header = "资料") {
-                MochiListRow(title = "姓名", value = virtual.name)
-                MochiListRow(title = "简介", value = virtual.bio.ifBlank { "未设置" })
-            }
-        }
-        if (virtual.persona.isNotBlank()) {
-            item(key = "normal-persona") {
-                MochiListSection(header = "简介") {
-                    Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                        MochiExpandableText(
-                            text = virtual.persona,
-                            initiallyExpanded = false,
-                            collapsedLines = 4,
-                            expandLabel = "展开",
-                            collapseLabel = "收起",
-                        )
-                    }
-                }
-            }
-        }
-    }
 }
 
 /** 沙箱：本地测试自动回复 / 工具开关，不写入正式会话与记忆，只记录沙箱日志。 */
@@ -847,7 +953,7 @@ fun VirtualSandboxScreen(virtualId: String) {
         MochiLazyCompactTitleScaffold(title = "沙箱", navigationIcon = { MochiBackButton() }) {
             item {
                 MochiEmptyState(
-                    title = "虚拟联系人不存在",
+                    title = "联系人不存在",
                     message = "它可能已被删除。",
                     icon = { MochiLucideIcon("user-round-x", size = 48.dp) },
                 )

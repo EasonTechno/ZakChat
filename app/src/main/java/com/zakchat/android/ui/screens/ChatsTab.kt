@@ -60,7 +60,7 @@ fun LazyListScope.chatListItems(
         item(key = "chats-empty") {
             MochiEmptyState(
                 title = "还没有会话",
-                message = "创建虚拟联系人或添加好友后，从第一段对话开始。",
+                message = "添加好友后，从第一段对话开始。",
                 icon = { MochiLucideIcon("message-circle", size = 48.dp) },
                 action = {
                     MochiButton(onClick = onStartChat) {
@@ -104,21 +104,21 @@ fun ChatStartSheet(state: MochiSheetState, graph: AppGraph, nav: MochiNavigator)
         MochiSheetContent {
             val peers = remember(contacts, virtuals) {
                 buildList {
-                    virtuals.forEach { add(StartPeer(it.id, it.name, it.avatarPath, ConversationKind.Virtual, "虚拟联系人 / 自动回复")) }
                     contacts.forEach { add(StartPeer(it.id, it.name, it.avatarPath, ConversationKind.Direct, it.note.ifBlank { "好友" })) }
-                }
+                    virtuals.forEach { add(StartPeer(it.id, it.name, it.avatarPath, ConversationKind.Virtual, it.note.ifBlank { "好友" })) }
+                }.sortedBy { it.name }
             }
             if (peers.isEmpty()) {
                 MochiEmptyState(
                     title = "还没有联系人",
-                    message = "创建一个虚拟联系人，设置人格与自动回复策略后即可开始对话。",
+                    message = "添加好友后即可开始对话。",
                     icon = { MochiLucideIcon("user-round-plus", size = 48.dp) },
                     action = {
                         MochiButton(onClick = {
                             state.hide()
-                            nav.push(Routes.VIRTUAL_NEW)
+                            nav.push(Routes.CONTACT_REQUESTS)
                         }) {
-                            Text("新建虚拟联系人")
+                            Text("添加好友")
                         }
                     },
                 )
@@ -143,18 +143,6 @@ fun ChatStartSheet(state: MochiSheetState, graph: AppGraph, nav: MochiNavigator)
                                 }
                             },
                         )
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    MochiButton(
-                        onClick = {
-                            state.hide()
-                            nav.push(Routes.VIRTUAL_NEW)
-                        },
-                        style = MochiButtonStyle.Tonal,
-                    ) {
-                        Text("新建虚拟联系人")
                     }
                 }
             }

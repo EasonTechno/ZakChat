@@ -2,8 +2,8 @@ package com.zakchat.android.ui.screens
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -23,16 +23,17 @@ import com.zakchat.android.ui.glue.LocalToast
 import com.zakchat.android.ui.glue.Routes
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
-import ui.feice.mochi.basic.MochiBarIconButton
+import ui.feice.mochi.basic.MochiFloatingActionButton
 import ui.feice.mochi.basic.MochiSegmentedControl
+import ui.feice.mochi.basic.MochiSegmentedDefaults
 import ui.feice.mochi.basic.rememberMochiSheetState
 import ui.feice.mochi.icons.MochiLucideIcon
 import ui.feice.mochi.list.MochiIndexBar
 import ui.feice.mochi.navigation.MochiLazyCompactTitleScaffold
 
 /**
- * 合并后的「消息」页：标题栏下方用 MochiSegmentedControl 在「聊天 / 联系人」两个页签间切换；
- * 两个页签各自保留搜索词、滚动位置与字母索引状态。
+ * 合并后的「消息」页：聊天 / 联系人切换放在标题栏右上角的小胶囊（MochiSegmentedControl 紧凑档），
+ * 标题栏下方不再有宽 segmented；两个页签各自保留搜索词、滚动位置与字母索引状态。
  */
 @Composable
 fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
@@ -73,34 +74,28 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
         }
     }
 
-    val filteredVirtuals = remember(virtuals, keyword) {
-        if (keyword.isEmpty()) virtuals
-        else virtuals.filter { it.name.contains(keyword, true) || it.bio.contains(keyword, true) || it.persona.contains(keyword, true) }
+    val people = remember(contacts, virtuals) { mergeContactBook(contacts, virtuals) }
+    val filteredPeople = remember(people, keyword) {
+        if (keyword.isEmpty()) people
+        else people.filter { it.name.contains(keyword, true) || it.subtitle.contains(keyword, true) }
     }
     val filteredGroups = remember(groups, keyword) {
         if (keyword.isEmpty()) groups
         else groups.filter { it.name.contains(keyword, true) || it.announcement.contains(keyword, true) }
     }
-    val filteredContacts = remember(contacts, keyword) {
-        if (keyword.isEmpty()) contacts
-        else contacts.filter { it.name.contains(keyword, true) || it.note.contains(keyword, true) || it.bio.contains(keyword, true) }
+    val allLetters = remember(people) { people.map { indexLetter(it.name) }.distinct().sorted() }
+    val groupedPeople = remember(filteredPeople) {
+        filteredPeople.groupBy { indexLetter(it.name) }.toSortedMap()
     }
-    val allLetters = remember(contacts) { contacts.map { indexLetter(it.name) }.distinct().sorted() }
-    val groupedContacts = remember(filteredContacts) {
-        filteredContacts.groupBy { indexLetter(it.name) }.toSortedMap()
-    }
-    val shownLetters = groupedContacts.keys.toList()
+    val shownLetters = groupedPeople.keys.toList()
     val pendingCount = requests.count { it.status == FriendRequestStatus.Pending }
 
+    val peopleCount = people.size
     val subtitle = if (safePage == 0) {
         if (conversations.isEmpty()) null else "${conversations.size} 个会话"
     } else {
         buildString {
-            if (contacts.isNotEmpty()) append("${contacts.size} 位好友")
-            if (virtuals.isNotEmpty()) {
-                if (isNotEmpty()) append(" / ")
-                append("${virtuals.size} 位虚拟联系人")
-            }
+            if (peopleCount > 0) append("$peopleCount 位好友")
             if (groups.isNotEmpty()) {
                 if (isNotEmpty()) append(" / ")
                 append("${groups.size} 个群聊")
@@ -114,15 +109,13 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
             subtitle = subtitle,
             listState = if (safePage == 0) chatListState else contactsListState,
             actions = {
-                if (safePage == 0) {
-                    MochiBarIconButton(onClick = { startSheet.show() }) {
-                        MochiLucideIcon("square-pen", contentDescription = "发起聊天")
-                    }
-                } else {
-                    MochiBarIconButton(onClick = { nav.push(Routes.VIRTUAL_NEW) }) {
-                        MochiLucideIcon("user-round-plus", contentDescription = "新建虚拟联系人")
-                    }
-                }
+                MochiSegmentedControl(
+                    selectedIndex = safePage,
+                    onSelect = { onPageChange(it) },
+                    items = persistentListOf("聊天", "联系人"),
+                    modifier = Modifier.width(132.dp).align(Alignment.CenterVertically),
+                    behavior = MochiSegmentedDefaults.behavior(height = 30.dp, segmentPadding = 10.dp),
+                )
             },
             onRefresh = {
                 val r1 = graph.chat.refresh()
@@ -134,14 +127,6 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
                 }
             },
         ) {
-            item(key = "messages-page-switch") {
-                MochiSegmentedControl(
-                    selectedIndex = safePage,
-                    onSelect = { onPageChange(it) },
-                    items = persistentListOf("聊天", "联系人"),
-                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                )
-            }
             item(key = "messages-search") {
                 if (safePage == 0) {
                     ui.feice.mochi.basic.MochiSearchBar(
@@ -153,7 +138,7 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
                     ui.feice.mochi.basic.MochiSearchBar(
                         query = contactsQuery,
                         onQueryChange = { contactsQuery = it },
-                        placeholder = "搜索好友、虚拟联系人或群聊",
+                        placeholder = "搜索好友或群聊",
                     )
                 }
             }
@@ -167,20 +152,30 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
                 )
             } else {
                 contactsListItems(
-                    contactsEmpty = contacts.isEmpty(),
+                    peopleCount = peopleCount,
+                    people = people,
                     requestsCount = requests.size,
                     pendingCount = pendingCount,
                     keyword = keyword,
                     activeLetter = activeLetter,
-                    contacts = contacts,
-                    virtuals = virtuals,
-                    filteredVirtuals = filteredVirtuals,
+                    filteredPeople = filteredPeople,
                     filteredGroups = filteredGroups,
-                    filteredContacts = filteredContacts,
                     shownLetters = shownLetters,
-                    groupedContacts = groupedContacts,
+                    groupedPeople = groupedPeople,
                 )
             }
+        }
+
+        MochiFloatingActionButton(
+            onClick = {
+                if (safePage == 0) startSheet.show() else nav.push(Routes.CONTACT_REQUESTS)
+            },
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 20.dp),
+        ) {
+            MochiLucideIcon(
+                if (safePage == 0) "square-pen" else "user-round-plus",
+                contentDescription = if (safePage == 0) "发起聊天" else "添加好友",
+            )
         }
 
         if (safePage == 1 && allLetters.size > 1 && contactsQuery.isBlank()) {

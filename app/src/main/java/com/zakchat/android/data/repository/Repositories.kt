@@ -123,6 +123,9 @@ interface VirtualContactRepository {
         allowTools: Boolean,
         replyStyle: ReplyStyle,
         impersonationEnabled: Boolean = false,
+        note: String = "",
+        passcodeSalt: String = "",
+        passcodeHash: String = "",
     ): VirtualContact
 
     suspend fun update(contact: VirtualContact): VirtualContact?
@@ -164,4 +167,6 @@ interface SettingsRepository {
     fun setApiBaseUrl(value: String)
     fun setSeedColor(argb: Long)
     fun setLiquidGlass(enabled: Boolean)
+    fun setMomentsCover(path: String?)
+    fun setGuideSeen(seen: Boolean)
 }

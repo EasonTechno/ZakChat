@@ -1,7 +1,6 @@
 package com.zakchat.android.ui.screens
 
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
@@ -29,31 +28,60 @@ import ui.feice.mochi.basic.mochiEditMenu
 import ui.feice.mochi.icons.MochiLucideIcon
 import ui.feice.mochi.list.MochiListButton
 import ui.feice.mochi.list.MochiListRow
-import ui.feice.mochi.list.MochiListStatusChip
 import ui.feice.mochi.list.mochiListSection
 import ui.feice.mochi.list.rows
-import ui.feice.mochi.theme.MochiTheme
 
 internal fun indexLetter(name: String): String {
     val first = name.trim().firstOrNull() ?: return "#"
     return if (first.isLetter()) first.uppercaseChar().toString() else "#"
 }
 
+/** 联系人列表中与普通好友同构的一行；虚拟联系人与普通联系人使用完全相同的字段与渲染。 */
+data class ContactBookEntry(
+    val id: String,
+    val name: String,
+    val avatarPath: String?,
+    val subtitle: String,
+    val isVirtual: Boolean,
+    val createdAt: Long,
+)
+
+internal fun mergeContactBook(contacts: List<Contact>, virtuals: List<VirtualContact>): List<ContactBookEntry> =
+    (contacts.map { contact ->
+        ContactBookEntry(
+            id = contact.id,
+            name = contact.name,
+            avatarPath = contact.avatarPath,
+            subtitle = contact.note.ifBlank { contact.bio },
+            isVirtual = false,
+            createdAt = contact.createdAt,
+        )
+    } + virtuals.map { virtual ->
+        ContactBookEntry(
+            id = virtual.id,
+            name = virtual.name,
+            avatarPath = virtual.avatarPath,
+            subtitle = virtual.note.ifBlank { virtual.bio },
+            isVirtual = true,
+            createdAt = virtual.createdAt,
+        )
+    }).sortedBy { it.name }
+
 /** 合并页「消息」中的联系人页签内容（放到 MessagesTab 的 LazyListScope 中）。 */
 fun LazyListScope.contactsListItems(
-    contactsEmpty: Boolean,
+    peopleCount: Int,
+    people: List<ContactBookEntry>,
     requestsCount: Int,
     pendingCount: Int,
     keyword: String,
     activeLetter: String?,
-    contacts: List<Contact>,
-    virtuals: List<VirtualContact>,
-    filteredVirtuals: List<VirtualContact>,
+    filteredPeople: List<ContactBookEntry>,
     filteredGroups: List<Group>,
-    filteredContacts: List<Contact>,
     shownLetters: List<String>,
-    groupedContacts: Map<String, List<Contact>>,
+    groupedPeople: Map<String, List<ContactBookEntry>>,
 ) {
+    val peopleById = people.associateBy { it.id }
+
     mochiListSection(key = "friend-requests") {
         row(key = "new-friends") {
             val nav = LocalNav.current
@@ -72,51 +100,12 @@ fun LazyListScope.contactsListItems(
         }
     }
 
-    mochiListSection(key = "virtual-contacts", header = "虚拟联系人") {
-        if (filteredVirtuals.isEmpty()) {
-            row(key = "virtual-empty") {
-                val nav = LocalNav.current
-                MochiListRow(
-                    title = if (keyword.isEmpty()) "新建虚拟联系人" else "没有匹配的虚拟联系人",
-                    subtitle = if (keyword.isEmpty()) "设定姓名、头像、简介、人格与自动回复策略" else "换个关键词试试",
-                    leading = { MochiLucideIcon("brain") },
-                    chevron = keyword.isEmpty(),
-                    onClick = if (keyword.isEmpty()) ({ nav.push(Routes.VIRTUAL_NEW) }) else null,
-                )
-            }
-        } else {
-            rows(filteredVirtuals, key = { it.id }) { virtual ->
-                val nav = LocalNav.current
-                MochiListRow(
-                    title = virtual.name,
-                    subtitle = virtual.bio.ifBlank { virtual.persona.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty() }.ifBlank { "虚拟联系人" },
-                    leading = { MochiAvatarFor(virtual.name, virtual.avatarPath, 42.dp) },
-                    status = {
-                        MochiListStatusChip(
-                            text = if (!virtual.isCreator) "虚拟联系人" else if (virtual.autoReply) "自动回复" else "手动",
-                            containerColor = MochiTheme.colorScheme.secondaryContainer,
-                            contentColor = MochiTheme.colorScheme.onSecondaryContainer,
-                        )
-                    },
-                    chevron = true,
-                    onClick = { nav.push(Routes.virtualProfile(virtual.id)) },
-                )
-            }
-            row(key = "virtual-add") {
-                val nav = LocalNav.current
-                MochiListButton(text = "新建虚拟联系人", onClick = { nav.push(Routes.VIRTUAL_NEW) })
-            }
-        }
-    }
-
     mochiListSection(key = "groups", header = "群聊") {
         rows(filteredGroups, key = { it.id }) { group ->
             val graph = LocalGraph.current
             val nav = LocalNav.current
             val scope = rememberCoroutineScope()
-            val initials = group.memberIds.mapNotNull { id ->
-                virtuals.firstOrNull { it.id == id }?.name ?: contacts.firstOrNull { it.id == id }?.name
-            }.map { initialsOf(it) }.toImmutableList()
+            val initials = group.memberIds.mapNotNull { id -> peopleById[id]?.name }.map { initialsOf(it) }.toImmutableList()
             MochiListRow(
                 title = group.name,
                 subtitle = "${group.memberIds.size + 1} 人",
@@ -146,12 +135,12 @@ fun LazyListScope.contactsListItems(
         }
     }
 
-    if (contactsEmpty) {
+    if (peopleCount == 0) {
         item(key = "friends-empty") {
             val nav = LocalNav.current
             MochiEmptyState(
                 title = "还没有好友",
-                message = "添加好友时申请会自动通过，也可以先创建虚拟联系人。",
+                message = "添加好友时申请会自动通过。",
                 icon = { MochiLucideIcon("users-round", size = 48.dp) },
                 action = {
                     MochiButton(onClick = { nav.push(Routes.CONTACT_REQUESTS) }) {
@@ -160,7 +149,7 @@ fun LazyListScope.contactsListItems(
                 },
             )
         }
-    } else if (filteredContacts.isEmpty()) {
+    } else if (filteredPeople.isEmpty()) {
         item(key = "friends-no-result") {
             MochiEmptyState(
                 title = "没有匹配的好友",
@@ -172,12 +161,12 @@ fun LazyListScope.contactsListItems(
         shownLetters.forEach { letter ->
             if (activeLetter == null || activeLetter == letter) {
                 mochiListSection(key = "friends-$letter", header = letter) {
-                    rows(groupedContacts[letter].orEmpty(), key = { it.id }) { contact ->
+                    rows(groupedPeople[letter].orEmpty(), key = { it.id }) { person ->
                         val graph = LocalGraph.current
                         val nav = LocalNav.current
                         val toast = LocalToast.current
                         val scope = rememberCoroutineScope()
-                        val menuItems = remember(contact.id, contact.name) {
+                        val menuItems = remember(person.id, person.name, person.isVirtual) {
                             persistentListOf(
                                 MochiEditMenuItem(
                                     label = "发消息",
@@ -185,10 +174,10 @@ fun LazyListScope.contactsListItems(
                                 ) {
                                     scope.launch {
                                         val conversation = graph.chat.ensureConversation(
-                                            kind = ConversationKind.Direct,
-                                            peerId = contact.id,
-                                            title = contact.name,
-                                            avatarPath = contact.avatarPath,
+                                            kind = if (person.isVirtual) ConversationKind.Virtual else ConversationKind.Direct,
+                                            peerId = person.id,
+                                            title = person.name,
+                                            avatarPath = person.avatarPath,
                                         )
                                         nav.push(Routes.chat(conversation.id))
                                     }
@@ -199,19 +188,25 @@ fun LazyListScope.contactsListItems(
                                     icon = { tint -> MochiLucideIcon("trash-2", tint = tint, size = 18.dp) },
                                 ) {
                                     scope.launch {
-                                        graph.contacts.removeContact(contact.id)
+                                        if (person.isVirtual) {
+                                            graph.virtualContacts.delete(person.id)
+                                        } else {
+                                            graph.contacts.removeContact(person.id)
+                                        }
                                         toast.show("已删除好友")
                                     }
                                 },
                             )
                         }
                         MochiListRow(
-                            title = contact.name,
-                            subtitle = contact.note.ifBlank { contact.bio }.takeIf { it.isNotBlank() },
-                            leading = { MochiAvatarFor(contact.name, contact.avatarPath, 42.dp) },
+                            title = person.name,
+                            subtitle = person.subtitle.takeIf { it.isNotBlank() },
+                            leading = { MochiAvatarFor(person.name, person.avatarPath, 42.dp) },
                             chevron = true,
                             modifier = Modifier.mochiEditMenu(items = menuItems),
-                            onClick = { nav.push(Routes.contact(contact.id)) },
+                            onClick = {
+                                nav.push(if (person.isVirtual) Routes.virtualProfile(person.id) else Routes.contact(person.id))
+                            },
                         )
                     }
                 }

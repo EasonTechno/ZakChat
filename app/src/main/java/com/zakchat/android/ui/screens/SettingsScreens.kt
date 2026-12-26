@@ -191,7 +191,7 @@ private fun AppearancePreviewContent() {
         }
         MochiListSection {
             MochiListRow(
-                title = "自动回复",
+                title = "消息提醒",
                 trailing = { MochiSwitch(checked = true, onCheckedChange = null) },
             )
         }
@@ -358,7 +358,7 @@ private const val ABOUT_MARKDOWN = """## ZakChat
 
 - UI 组件 100% 来自 mochi-compose 及同项目模块
 - 云端数据同步与本地 SQLite 缓存分层，断网可离线使用
-- 虚拟联系人支持人格、策略、记忆、日志与沙箱
+- 本地优先，所有联系人统一展示与交互
 
 ### 本地优先
 
@@ -367,9 +367,8 @@ private const val ABOUT_MARKDOWN = """## ZakChat
 | 模块 | 说明 |
 | --- | --- |
 | 聊天 | 单聊、群聊、多图、文件、撤回、转发 |
-| 联系人 | 好友、自动通过申请、虚拟联系人、群聊 |
+| 联系人 | 好友、自动通过申请、群聊 |
 | 朋友圈 | 文字、最多 9 图、点赞与评论 |
-| 虚拟联系人 | 人格、自动回复、代它说话、记忆、日志、沙箱 |
 """
 
 @Composable
@@ -546,7 +545,6 @@ fun ServerConfigScreen() {
                 MochiListRow(title = "会话", value = "GET /api/v1/conversations", leading = { MochiLucideIcon("message-circle") })
                 MochiListRow(title = "联系人", value = "GET /api/v1/contacts", leading = { MochiLucideIcon("users-round") })
                 MochiListRow(title = "朋友圈", value = "GET /api/v1/moments", leading = { MochiLucideIcon("images") })
-                MochiListRow(title = "虚拟联系人", value = "GET /api/v1/virtual-contacts", leading = { MochiLucideIcon("brain") })
             }
         }
         item(key = "server-space") {

@@ -20,7 +20,11 @@ RUN mkdir -p out \
     && cp src/log4j2.xml out/log4j2.xml
 
 FROM eclipse-temurin:17-jre
-RUN groupadd -r -g 10001 zakchat && useradd -r -u 10001 -g zakchat -M zakchat
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -r -g 10001 zakchat \
+    && useradd -r -u 10001 -g zakchat -M zakchat
 WORKDIR /app
 COPY --from=builder /build/libs /app/libs
 COPY --from=builder /build/out /app/out

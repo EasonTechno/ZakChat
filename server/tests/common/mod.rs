@@ -17,6 +17,9 @@ use zakchat_server::routes::build_router;
 use zakchat_server::runtime::build_execution_runtime_with;
 use zakchat_server::services::reply::{ReplyEngine, StubReplyEngine, ToolRegistry};
 use zakchat_server::services::sandbox::SandboxOrchestrator;
+use zakchat_server::services::sandbox_docker::{
+    DockerSandboxOrchestrator, FakeDockerBackend, SandboxRuntimeConfig,
+};
 use zakchat_server::services::vc_queue::VcQueue;
 use zakchat_server::state::AppState;
 use zakchat_server::storage::S3Presigner;
@@ -87,6 +90,64 @@ pub async fn build_test_app_with_transport(
         realtime,
         ws_hub,
         engine,
+        Arc::new(ToolRegistry::default()),
+        runtime.sandbox_orchestrator,
+        runtime.vc_queue,
+        runtime.contact_lock,
+        runtime.sandbox_jwt,
+    ));
+    let router = build_router(state.clone());
+    TestApp { state, router }
+}
+
+/// Test app whose reply engine is built by `runtime::build_execution_runtime`
+/// from `config` (e.g. `SANDBOX_RUNNER=local` with a fake local agent CLI).
+pub async fn test_app_with_runtime(config: Config) -> TestApp {
+    let repos = Repos::memory();
+    let runtime = build_execution_runtime_with(&config, &repos, None).expect("test runtime");
+    let ws_hub = Arc::new(WsHub::new());
+    let realtime: Arc<dyn RealtimeTransport> = Arc::new(HubTransport::new(ws_hub.clone()));
+    let storage = Arc::new(S3Presigner::from_config(&config.s3).expect("valid s3 config"));
+    let state = Arc::new(AppState::new(
+        config,
+        repos,
+        None,
+        storage,
+        realtime,
+        ws_hub,
+        runtime.reply_engine,
+        Arc::new(ToolRegistry::default()),
+        runtime.sandbox_orchestrator,
+        runtime.vc_queue,
+        runtime.contact_lock,
+        runtime.sandbox_jwt,
+    ));
+    let router = build_router(state.clone());
+    TestApp { state, router }
+}
+
+/// Test app wired with a real `DockerSandboxOrchestrator` over FakeDockerBackend
+/// sharing the same in-memory repos as the HTTP handlers.
+pub async fn test_app_with_fake_docker(config: Config, backend: Arc<FakeDockerBackend>) -> TestApp {
+    let repos = Repos::memory();
+    let orchestrator: Arc<dyn SandboxOrchestrator> = Arc::new(DockerSandboxOrchestrator::new(
+        backend,
+        repos.clone(),
+        SandboxRuntimeConfig::from_config(&config),
+    ));
+    let runtime =
+        build_execution_runtime_with(&config, &repos, Some(orchestrator)).expect("test runtime");
+    let ws_hub = Arc::new(WsHub::new());
+    let realtime: Arc<dyn RealtimeTransport> = Arc::new(HubTransport::new(ws_hub.clone()));
+    let storage = Arc::new(S3Presigner::from_config(&config.s3).expect("valid s3 config"));
+    let state = Arc::new(AppState::new(
+        config,
+        repos,
+        None,
+        storage,
+        realtime,
+        ws_hub,
+        runtime.reply_engine,
         Arc::new(ToolRegistry::default()),
         runtime.sandbox_orchestrator,
         runtime.vc_queue,

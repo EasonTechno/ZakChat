@@ -231,6 +231,7 @@ impl ReplyWorker {
             // Debounce window: wait until the earliest trigger is `debounce`
             // old (capped by max_wait), then claim any triggers that arrived
             // during the window (up to debounce_max_messages in total).
+            let mut effective_now = now;
             if !self.debounce.is_zero() && !group.is_empty() {
                 group.sort_by_key(|t| (t.created_at, t.id));
                 let earliest = group[0].created_at;
@@ -243,6 +244,10 @@ impl ReplyWorker {
                     if let Ok(duration) = (deadline - wall).to_std() {
                         tokio::time::sleep(duration).await;
                     }
+                    // Advance the effective clock past triggers that arrived
+                    // during the debounce window (their available_at uses the
+                    // real wall clock).
+                    effective_now = Utc::now().max(now);
                 }
                 let remaining = self.debounce_max_messages.saturating_sub(group.len()) as i64;
                 if remaining > 0 {
@@ -250,13 +255,18 @@ impl ReplyWorker {
                         .state
                         .repos
                         .virtual_contacts
-                        .claim_pending_for_conversation(contact_id, conversation_id, remaining, now)
+                        .claim_pending_for_conversation(
+                            contact_id,
+                            conversation_id,
+                            remaining,
+                            effective_now,
+                        )
                         .await?;
                     group.extend(extra);
                 }
             }
             if let Err(err) = self
-                .process_conversation(contact_id, conversation_id, group, now)
+                .process_conversation(contact_id, conversation_id, group, effective_now)
                 .await
             {
                 tracing::error!(contact_id = %contact_id, conversation_id = %conversation_id, error = %err, "reply worker conversation processing error");
@@ -773,29 +783,30 @@ impl ReplyWorker {
         error: &str,
         now: DateTime<Utc>,
     ) -> AppResult<()> {
+        let code = classify_engine_error(error);
         if drain.run_created {
             let _ = self
                 .cancel_run(
                     draft,
                     VcRunStatus::Failed,
-                    "internal_error",
+                    code,
                     Some(error.to_string()),
                     now,
                 )
                 .await;
         }
+        let failed_run_id = drain.run_created.then_some(draft.id);
         for v in valid {
             if i32::from(v.trigger.attempt) < self.max_attempts {
                 let retry_at = now + self.backoff(i32::from(v.trigger.attempt));
-                self.requeue_one(&v.trigger, "internal_error", retry_at, now)
-                    .await?;
+                self.requeue_one(&v.trigger, code, retry_at, now).await?;
             } else {
                 self.mark_trigger(
                     &v.trigger,
                     VcTriggerStatus::Failed,
                     None,
-                    None,
-                    Some("internal_error"),
+                    failed_run_id,
+                    Some(code),
                     now,
                 )
                 .await?;
@@ -880,15 +891,18 @@ impl ReplyWorker {
             None
         });
         if let Some(reason) = cancel_reason {
-            let _ = self
-                .cancel_run(draft, VcRunStatus::Cancelled, reason, None, now)
-                .await;
+            if drain.run_created {
+                let _ = self
+                    .cancel_run(draft, VcRunStatus::Cancelled, reason, None, now)
+                    .await;
+            }
+            let run_id = drain.run_created.then_some(draft.id);
             for v in valid {
                 self.mark_trigger(
                     &v.trigger,
                     VcTriggerStatus::Cancelled,
                     Some(reason),
-                    Some(draft.id),
+                    run_id,
                     Some(reason),
                     now,
                 )
@@ -1173,6 +1187,25 @@ impl ReplyWorker {
     }
 }
 
+/// Maps engine/adapter error messages to the contract `error_code` values
+/// (`sandbox_unavailable`, `llm_timeout`, `llm_rate_limited`, `llm_error`).
+pub fn classify_engine_error(error: &str) -> &'static str {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("sandbox") || lower.contains("unavailable") {
+        "sandbox_unavailable"
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "llm_timeout"
+    } else if lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("rate_limited")
+        || lower.contains("429")
+    {
+        "llm_rate_limited"
+    } else {
+        "llm_error"
+    }
+}
+
 fn summarize_tokens(events: &[ReplyProgressEvent]) -> (Option<String>, i32, i32) {
     let mut model: Option<String> = None;
     let mut prompt = 0i32;
@@ -1207,4 +1240,29 @@ fn summarize_tokens(events: &[ReplyProgressEvent]) -> (Option<String>, i32, i32)
     }
     let _ = names_by_id;
     (model, prompt, completion)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_errors_map_to_contract_error_codes() {
+        assert_eq!(
+            classify_engine_error("pi sandbox unavailable: no such image"),
+            "sandbox_unavailable"
+        );
+        assert_eq!(
+            classify_engine_error("pi run timed out after 120000 ms"),
+            "llm_timeout"
+        );
+        assert_eq!(
+            classify_engine_error("upstream LLM rate limited the request"),
+            "llm_rate_limited"
+        );
+        assert_eq!(
+            classify_engine_error("upstream LLM returned HTTP 500"),
+            "llm_error"
+        );
+    }
 }

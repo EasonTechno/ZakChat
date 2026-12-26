@@ -2286,6 +2286,109 @@ mod tests {
         assert_eq!(body["error"]["code"], "tool_not_allowed");
     }
 
+    #[tokio::test]
+    async fn real_http_upstream_injects_provider_key_and_maps_timeout() {
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Clone)]
+        struct StubCtx {
+            captured: Arc<StdMutex<Vec<(String, Value)>>>,
+            delay_ms: u64,
+        }
+
+        async fn chat_handler(
+            axum::extract::State(ctx): axum::extract::State<StubCtx>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            let auth = headers
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            ctx.captured.lock().unwrap().push((auth, body));
+            if ctx.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(ctx.delay_ms)).await;
+            }
+            Json(json!({
+                "choices": [{"message": {"content": "real upstream"}}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1}
+            }))
+        }
+
+        let captured = Arc::new(StdMutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/v1/chat/completions", post(chat_handler))
+            .with_state(StubCtx {
+                captured: captured.clone(),
+                delay_ms: 0,
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut config = GatewayConfig::for_tests();
+        config.llm_base_url = Some(format!("http://{addr}/v1"));
+        let state = GatewayState::new(config).unwrap();
+        let router = build_router(state.clone());
+        let token = token_for(&state, false, vec!["memory_search", "reply"], vec![]);
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/internal/sandbox/v1/llm/chat",
+            auth_header(&token),
+            json!({"model": "provider-default", "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", body);
+        assert_eq!(body["choices"][0]["message"]["content"], "real upstream");
+        let calls = captured.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "Bearer sk-test-provider-key");
+        assert_eq!(calls[0].1["model"], "test-model");
+        assert_eq!(calls[0].1["max_tokens"], 1024);
+        let audit = state.audit.entries();
+        assert!(audit.iter().any(|e| e.action == "llm_chat"
+            && e.outcome == "ok"
+            && e.detail["prompt_tokens"] == 3));
+
+        // Upstream timeout -> 504 llm_timeout.
+        #[derive(Clone)]
+        struct SlowCtx;
+        async fn slow_handler() -> Json<Value> {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Json(json!({"choices": []}))
+        }
+        let slow_app = Router::new()
+            .route("/v1/chat/completions", post(slow_handler))
+            .with_state(SlowCtx);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, slow_app).await;
+        });
+        let mut config = GatewayConfig::for_tests();
+        config.llm_base_url = Some(format!("http://{slow_addr}/v1"));
+        config.llm_timeout_ms = 100;
+        let state = GatewayState::new(config).unwrap();
+        let router = build_router(state.clone());
+        let token = token_for(&state, false, vec![], vec![]);
+        let started = Instant::now();
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/internal/sandbox/v1/llm/chat",
+            auth_header(&token),
+            json!({"messages": [{"role": "user", "content": "slow"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{}", body);
+        assert_eq!(body["error"]["code"], "llm_timeout");
+        assert!(started.elapsed() < Duration::from_millis(450));
+    }
+
     #[test]
     fn host_allowlist_and_proxy_token_parsing() {
         let config = GatewayConfig::for_tests();

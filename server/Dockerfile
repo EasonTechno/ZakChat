@@ -9,14 +9,15 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY migrations ./migrations
 
-RUN cargo build --release --locked
+RUN cargo build --release --locked --bin zakchat-server --bin zakchat-gateway
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --create-home --uid 10001 zakchat
 COPY --from=builder /build/target/release/zakchat-server /usr/local/bin/zakchat-server
+COPY --from=builder /build/target/release/zakchat-gateway /usr/local/bin/zakchat-gateway
 
 USER zakchat
 ENV APP_HOST=0.0.0.0 \

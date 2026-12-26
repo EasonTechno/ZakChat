@@ -1116,7 +1116,7 @@ async fn reply_worker_runs_events_tools_and_sandbox_logs() {
         .find(|t| t.trigger_message_id == Uuid::parse_str(trigger3.id()).unwrap())
         .unwrap();
     assert_eq!(t3.status, VcTriggerStatus::Queued);
-    assert_eq!(t3.error_code.as_deref(), Some("internal_error"));
+    assert_eq!(t3.error_code.as_deref(), Some("llm_timeout"));
     // P2 backoff: requeued triggers become claimable only at `available_at`.
     assert_eq!(worker.run_once().await.unwrap(), 0);
     let t1 = Utc::now();

@@ -1,5 +1,8 @@
-//! ZakChat server binary (P1): axum REST + PostgreSQL + S3/MinIO presigning +
-//! WebSocket dev channel / MobileIMSDK sidecar transport + reply worker.
+//! ZakChat server binary (P2): axum REST + PostgreSQL + S3/MinIO presigning +
+//! WebSocket dev channel / MobileIMSDK sidecar transport + VC workers.
+//!
+//! `APP_ROLE=all` (default) runs API + workers together; `APP_ROLE=api` or
+//! `APP_ROLE=worker` splits them for the compose `server` / `worker` topology.
 
 use std::sync::Arc;
 
@@ -80,19 +83,36 @@ async fn main() -> Result<()> {
         runtime.contact_lock,
         runtime.sandbox_jwt,
     ));
+    let role = std::env::var("APP_ROLE")
+        .ok()
+        .map(|r| r.trim().to_ascii_lowercase())
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| "all".to_string());
+    if !matches!(role.as_str(), "all" | "api" | "worker") {
+        anyhow::bail!("APP_ROLE must be all, api or worker (got {role})");
+    }
     let cancel = CancellationToken::new();
-    let worker_handles = spawn_workers(state.clone(), cancel.clone());
+    let worker_handles = if matches!(role.as_str(), "all" | "worker") {
+        spawn_workers(state.clone(), cancel.clone())
+    } else {
+        Vec::new()
+    };
 
-    let app = build_router(state);
-    let bind_addr = config.bind_addr();
-    let listener = TcpListener::bind(&bind_addr)
-        .await
-        .with_context(|| format!("failed to bind {bind_addr}"))?;
-    tracing::info!(addr = %bind_addr, env = %config.env, "zakchat server listening");
-
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
+    let result: std::io::Result<()> = if matches!(role.as_str(), "all" | "api") {
+        let app = build_router(state);
+        let bind_addr = config.bind_addr();
+        let listener = TcpListener::bind(&bind_addr)
+            .await
+            .with_context(|| format!("failed to bind {bind_addr}"))?;
+        tracing::info!(addr = %bind_addr, env = %config.env, role = %role, "zakchat server listening");
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+    } else {
+        tracing::info!(role = %role, "zakchat worker started (API listener disabled)");
+        shutdown_signal().await;
+        Ok(())
+    };
     cancel.cancel();
     for handle in worker_handles {
         let _ = handle.await;

@@ -1,0 +1,123 @@
+# ZakChat P1 infrastructure: PostgreSQL 16 (pgvector) + Redis + MinIO (+ server template).
+#
+#   docker compose up -d                       # postgres + redis + minio + bucket init
+#   docker compose --profile app up -d --build # also build & run the Rust server
+#
+# Every host port can be overridden from the shell or `infra/.env`, e.g.:
+#   POSTGRES_PORT=15432 REDIS_PORT=16379 MINIO_PORT=19000 APP_PORT=18080 \
+#     docker compose up -d
+name: zakchat
+
+services:
+  postgres:
+    # pgvector/pgvector:pg16 = PostgreSQL 16 + vector extension (+ contrib/pg_trgm)
+    image: pgvector/pgvector:pg16
+    container_name: zakchat-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-zakchat}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-zakchat}
+      POSTGRES_DB: ${POSTGRES_DB:-zakchat}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-zakchat} -d ${POSTGRES_DB:-zakchat}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    container_name: zakchat-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  minio:
+    image: minio/minio:latest
+    container_name: zakchat-minio
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "${MINIO_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9000/minio/health/live || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  minio-init:
+    image: minio/mc:latest
+    container_name: zakchat-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      S3_BUCKET: ${S3_BUCKET:-zakchat-media}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}" &&
+        mc mb --ignore-existing "local/$${S3_BUCKET}" &&
+        echo "bucket $${S3_BUCKET} ready"
+    restart: "no"
+
+  # Application template. Enable with `docker compose --profile app up -d --build`
+  # or run the server natively with `cargo run` against the infra above.
+  server:
+    profiles: ["app"]
+    build:
+      context: ../server
+      dockerfile: Dockerfile
+    container_name: zakchat-server
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      APP_ENV: development
+      APP_HOST: 0.0.0.0
+      APP_PORT: 8080
+      DATABASE_URL: postgres://${POSTGRES_USER:-zakchat}:${POSTGRES_PASSWORD:-zakchat}@postgres:5432/${POSTGRES_DB:-zakchat}
+      DATABASE_AUTO_MIGRATE: "true"
+      JWT_SECRET: ${JWT_SECRET:-change-me-dev-secret-at-least-32-characters-long}
+      IM_JWT_SECRET: ${IM_JWT_SECRET:-change-me-dev-im-secret-at-least-32-chars}
+      IM_HOST: ${IM_HOST:-localhost}
+      IM_TCP_PORT: ${IM_TCP_PORT:-8901}
+      IM_USE_TLS: "false"
+      REGISTER_GRANTS_ELITE: "true"
+      # Presigned URLs are signed for the client reachable endpoint (host port).
+      S3_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://localhost:9000}
+      S3_REGION: us-east-1
+      S3_BUCKET: ${S3_BUCKET:-zakchat-media}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-${MINIO_ROOT_USER:-minioadmin}}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-${MINIO_ROOT_PASSWORD:-minioadmin}}
+      S3_FORCE_PATH_STYLE: "true"
+      OUTBOX_WORKER_ENABLED: "true"
+      REPLY_WORKER_ENABLED: "true"
+      RUST_LOG: info
+    ports:
+      - "${APP_PORT:-8080}:8080"
+
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:

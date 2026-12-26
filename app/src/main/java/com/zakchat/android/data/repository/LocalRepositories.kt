@@ -640,12 +640,16 @@ class LocalVirtualContactRepository(private val store: LocalStore, private val a
         allowTools: Boolean,
         replyStyle: ReplyStyle,
         impersonationEnabled: Boolean,
+        note: String,
+        passcodeSalt: String,
+        passcodeHash: String,
     ): VirtualContact = locked {
         val timestamp = now()
         val contact = VirtualContact(
             id = newId(),
             name = name.trim(),
             avatarPath = avatarPath,
+            note = note.trim(),
             bio = bio.trim(),
             persona = persona.trim(),
             autoReply = autoReply,
@@ -653,12 +657,14 @@ class LocalVirtualContactRepository(private val store: LocalStore, private val a
             replyStyle = replyStyle,
             impersonationEnabled = impersonationEnabled,
             isCreator = true,
+            passcodeSalt = passcodeSalt,
+            passcodeHash = passcodeHash,
             createdAt = timestamp,
             updatedAt = timestamp,
         )
         store.put(ZakDatabase.VIRTUAL_CONTACTS, contact.id, contact.toJson().toString())
         _virtualContacts.value = (_virtualContacts.value + contact).sortedByDescending { it.updatedAt }
-        appendLogLocked(contact.id, VirtualLogKind.Info, "创建虚拟联系人「${contact.name}」")
+        appendLogLocked(contact.id, VirtualLogKind.Info, "创建联系人「${contact.name}」")
         contact
     }
 
@@ -752,6 +758,8 @@ class LocalSettingsRepository(context: Context) : SettingsRepository {
             apiBaseUrl = prefs.getString(KEY_API_BASE_URL, null) ?: BuildConfig.ZAKCHAT_DEFAULT_API_BASE_URL,
             seedColorArgb = prefs.getLong(KEY_SEED_COLOR, 0xFF2B6A5AL),
             liquidGlass = prefs.getBoolean(KEY_LIQUID_GLASS, true),
+            momentsCoverPath = prefs.getString(KEY_MOMENTS_COVER, null),
+            guideSeen = prefs.getBoolean(KEY_GUIDE_SEEN, false),
         )
     }
 
@@ -767,6 +775,8 @@ class LocalSettingsRepository(context: Context) : SettingsRepository {
             .putString(KEY_API_BASE_URL, next.apiBaseUrl)
             .putLong(KEY_SEED_COLOR, next.seedColorArgb)
             .putBoolean(KEY_LIQUID_GLASS, next.liquidGlass)
+            .putString(KEY_MOMENTS_COVER, next.momentsCoverPath)
+            .putBoolean(KEY_GUIDE_SEEN, next.guideSeen)
             .apply()
     }
 
@@ -778,6 +788,8 @@ class LocalSettingsRepository(context: Context) : SettingsRepository {
     override fun setApiBaseUrl(value: String) = write { it.copy(apiBaseUrl = value.trim()) }
     override fun setSeedColor(argb: Long) = write { it.copy(seedColorArgb = argb) }
     override fun setLiquidGlass(enabled: Boolean) = write { it.copy(liquidGlass = enabled) }
+    override fun setMomentsCover(path: String?) = write { it.copy(momentsCoverPath = path) }
+    override fun setGuideSeen(seen: Boolean) = write { it.copy(guideSeen = seen) }
 
     companion object {
         private const val PREFS_NAME = "zakchat_settings"
@@ -789,5 +801,7 @@ class LocalSettingsRepository(context: Context) : SettingsRepository {
         private const val KEY_API_BASE_URL = "api_base_url"
         private const val KEY_SEED_COLOR = "seed_color"
         private const val KEY_LIQUID_GLASS = "liquid_glass"
+        private const val KEY_MOMENTS_COVER = "moments_cover"
+        private const val KEY_GUIDE_SEEN = "guide_seen"
     }
 }

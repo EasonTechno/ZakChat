@@ -24,6 +24,7 @@ import com.zakchat.android.data.model.MessageKind
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import ui.feice.mochi.basic.MochiAvatar
+import ui.feice.mochi.basic.MochiBrowserState
 import ui.feice.mochi.basic.MochiToastState
 import ui.feice.mochi.effect.content.MochiProgressiveImage
 import ui.feice.mochi.navigation.MochiNavigator
@@ -38,6 +39,7 @@ import java.util.Locale
 val LocalGraph = staticCompositionLocalOf<AppGraph> { error("AppGraph is not provided") }
 val LocalNav = staticCompositionLocalOf<MochiNavigator> { error("MochiNavigator is not provided") }
 val LocalToast = staticCompositionLocalOf<MochiToastState> { error("MochiToastState is not provided") }
+val LocalBrowser = staticCompositionLocalOf<MochiBrowserState> { error("MochiBrowserState is not provided") }
 
 object Routes {
     const val MAIN = "main"
@@ -57,7 +59,8 @@ object Routes {
     fun chat(id: String) = "chat/$id"
     fun contact(id: String) = "contact/$id"
     fun virtualProfile(id: String) = "virtual/$id"
-    fun virtualEdit(id: String) = "virtual/$id/edit"
+    fun virtualUnlock(id: String) = "virtual/$id/unlock"
+    fun virtualPanel(id: String) = "virtual/$id/panel"
     fun virtualSandbox(id: String) = "virtual/$id/sandbox"
 }
 

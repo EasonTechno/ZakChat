@@ -27,6 +27,8 @@ data class AppSettings(
     val apiBaseUrl: String = "",
     val seedColorArgb: Long = 0xFF2B6A5AL,
     val liquidGlass: Boolean = true,
+    val momentsCoverPath: String? = null,
+    val guideSeen: Boolean = false,
 )
 
 data class Attachment(
@@ -153,6 +155,7 @@ data class VirtualContact(
     val id: String,
     val name: String,
     val avatarPath: String? = null,
+    val note: String = "",
     val bio: String = "",
     val persona: String = "",
     val autoReply: Boolean = true,
@@ -160,6 +163,8 @@ data class VirtualContact(
     val replyStyle: ReplyStyle = ReplyStyle.Balanced,
     val impersonationEnabled: Boolean = false,
     val isCreator: Boolean = true,
+    val passcodeSalt: String = "",
+    val passcodeHash: String = "",
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
 )
@@ -167,7 +172,7 @@ data class VirtualContact(
 enum class MemorySource(val label: String, val displayName: String) {
     Manual("manual", "手动"),
     Impersonation("impersonation", "代它说话"),
-    Ai("ai", "AI 自动"),
+    Ai("ai", "自动"),
 }
 
 data class VirtualMemory(

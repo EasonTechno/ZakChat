@@ -83,7 +83,7 @@ fun FriendRequestsScreen() {
             item(key = "requests-empty") {
                 MochiEmptyState(
                     title = "暂无好友申请",
-                    message = "输入昵称即可添加好友，本地策略会自动通过申请。",
+                    message = "输入好友 ID 即可添加好友，本地策略会自动通过申请。",
                     icon = { MochiLucideIcon("user-round-plus", size = 48.dp) },
                     action = {
                         MochiButton(onClick = { sheet.show() }) {
@@ -129,8 +129,8 @@ fun FriendRequestsScreen() {
                 MochiListTextFieldRow(
                     value = name,
                     onValueChange = { name = it.take(32) },
-                    label = "昵称",
-                    placeholder = "输入对方昵称",
+                    label = "好友 ID",
+                    placeholder = "输入好友 ID",
                 )
                 MochiListTextFieldRow(
                     value = note,
@@ -142,10 +142,18 @@ fun FriendRequestsScreen() {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 MochiLoadingButton(
                     onClick = {
-                        if (name.isBlank() || submitting) return@MochiLoadingButton
+                        val input = name.trim()
+                        if (input.isEmpty() || submitting) return@MochiLoadingButton
+                        if (input.equals("virtual", ignoreCase = true)) {
+                            name = ""
+                            note = ""
+                            sheet.hide()
+                            nav.push(Routes.VIRTUAL_NEW)
+                            return@MochiLoadingButton
+                        }
                         submitting = true
                         scope.launch {
-                            val (_, newContact) = graph.contacts.sendFriendRequest(name, note)
+                            val (_, newContact) = graph.contacts.sendFriendRequest(input, note)
                             submitting = false
                             name = ""
                             note = ""
@@ -390,17 +398,17 @@ fun GroupCreateScreen() {
             ) {
                 if (members.isEmpty()) {
                     MochiListRow(
-                        title = "新建虚拟联系人",
-                        subtitle = "还没有联系人或虚拟联系人，先创建一个",
+                        title = "添加好友",
+                        subtitle = "还没有联系人，先去添加好友",
                         leading = { MochiLucideIcon("user-round-plus") },
                         chevron = true,
-                        onClick = { nav.push(Routes.VIRTUAL_NEW) },
+                        onClick = { nav.push(Routes.CONTACT_REQUESTS) },
                     )
                 } else {
                     members.forEach { member ->
                         MochiListRow(
                             title = member.name,
-                            subtitle = if (member.isVirtual) "虚拟联系人 / 自动回复" else "好友",
+                            subtitle = "好友",
                             leading = { MochiAvatarFor(member.name, member.avatarPath, 36.dp) },
                             checked = member.id in selected,
                             onClick = {

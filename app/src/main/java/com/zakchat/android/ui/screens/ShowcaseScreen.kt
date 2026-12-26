@@ -223,7 +223,7 @@ fun ShowcaseScreen() {
             item(key = "sc-toggles") {
                 MochiListSection(header = "开关与步进 / Switch / Stepper") {
                     MochiListRow(
-                        title = "自动回复",
+                        title = "消息提醒",
                         subtitle = "MochiSwitch",
                         trailing = { MochiSwitch(checked = switchOn, onCheckedChange = { switchOn = it }) },
                     )

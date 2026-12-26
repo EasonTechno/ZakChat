@@ -77,7 +77,9 @@ import ui.feice.mochi.theme.MochiGraphics
 import ui.feice.mochi.theme.MochiGraphicsLevel
 import ui.feice.mochi.theme.MochiTheme
 import ui.feice.mochi.theme.ThemeController
+import ui.feice.mochi.theme.defaultTextStyles
 import ui.feice.mochi.theme.mochiGlassMaterials
+import ui.feice.mochi.theme.withSerifDisplay
 
 /**
  * ZakChat 应用根：MochiTheme（含 AGSL 液态玻璃材质）、越界回弹、Mochi 文本选择工具栏、
@@ -115,7 +117,9 @@ fun ZakChatApp(graph: AppGraph) {
         if (liquidGlass) mochiGlassMaterials() else ui.feice.mochi.theme.MochiMaterials(scrollEdge = null)
     }
 
-    MochiTheme(controller = controller, materials = materials) {
+    // 对齐 mochi 官方 demo 外观：标题（largeTitle / navTitle / headline / display）使用系统衬线字体（中文为宋体），正文与列表不变
+    val serifTextStyles = remember { defaultTextStyles().withSerifDisplay() }
+    MochiTheme(controller = controller, textStyles = serifTextStyles, materials = materials) {
         val authState by graph.auth.state.collectAsState()
         val nav = rememberMochiNavigator(Routes.MAIN)
         val toast = rememberMochiToastState()

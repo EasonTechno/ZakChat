@@ -253,8 +253,8 @@ fun HomeTab(
     val configuration = LocalConfiguration.current
     // 前景卡片随屏高自适应：把剩余纵向空间交给主卡，避免底部大片留白（不新增任何内容）
     val cardMinHeight = remember(configuration.screenHeightDp) {
-        // 预留状态栏/大标题/顶部提示/两排胶囊/底部标签栏的空间，让下排胶囊正好落在标签栏上方
-        (configuration.screenHeightDp - 544).coerceIn(300, 430).dp
+        // 整页一屏显示：预留状态栏/大标题/顶部提示/两排胶囊/底部标签栏后，前景卡最多 330dp，避免滚动且不被 dock 遮挡
+        (configuration.screenHeightDp - 594).coerceIn(280, 330).dp
     }
     var focusIndex by rememberSaveable { mutableIntStateOf(0) }
     var slideDirection by remember { mutableIntStateOf(1) }

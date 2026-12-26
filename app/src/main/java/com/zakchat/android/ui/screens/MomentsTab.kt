@@ -174,7 +174,8 @@ fun MomentsTab() {
                             .clip(ui.feice.mochi.shape.MochiRoundedRectangle(24.dp))
                             .background(
                                 if (coverPath == null) {
-                                    Brush.linearGradient(listOf(cs.primaryContainer, cs.tertiaryContainer))
+                                    // 中性表面渐变，避免主题 tertiaryContainer 在 Monet 下调成大片紫色
+                                    Brush.linearGradient(listOf(cs.surfaceContainerHigh, cs.surfaceContainerHighest))
                                 } else {
                                     Brush.linearGradient(listOf(cs.surfaceContainerHigh, cs.surfaceContainerHigh))
                                 },
@@ -194,11 +195,11 @@ fun MomentsTab() {
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                MochiLucideIcon("images", size = 30.dp, tint = cs.onPrimaryContainer.copy(alpha = 0.78f))
+                                MochiLucideIcon("images", size = 30.dp, tint = cs.onSurfaceVariant.copy(alpha = 0.78f))
                                 Text(
                                     text = "还没有封面背景",
                                     style = MochiTheme.textStyles.footnote.emphasized(),
-                                    color = cs.onPrimaryContainer.copy(alpha = 0.78f),
+                                    color = cs.onSurfaceVariant.copy(alpha = 0.78f),
                                 )
                             }
                         }

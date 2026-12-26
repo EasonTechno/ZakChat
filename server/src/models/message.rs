@@ -1,0 +1,97 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
+use uuid::Uuid;
+
+use crate::models::attachment::MessageAttachmentView;
+use crate::models::user::UserSummary;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[sqlx(type_name = "message_source", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum MessageSource {
+    User,
+    Impersonation,
+    Ai,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[sqlx(type_name = "message_content_type", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum MessageContentType {
+    Text,
+    Image,
+    File,
+    System,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct Message {
+    pub id: Uuid,
+    pub conversation_id: Uuid,
+    pub group_id: Option<Uuid>,
+    pub seq: i64,
+    pub client_msg_id: Uuid,
+    pub sender_id: Option<Uuid>,
+    pub source: MessageSource,
+    pub actor_id: Option<Uuid>,
+    pub content_type: MessageContentType,
+    pub content: Option<String>,
+    pub reply_to_message_id: Option<Uuid>,
+    pub mention_user_ids: Vec<Uuid>,
+    pub meta: serde_json::Value,
+    pub edited_at: Option<DateTime<Utc>>,
+    pub deleted_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageView {
+    pub id: Uuid,
+    pub conversation_id: Uuid,
+    pub group_id: Option<Uuid>,
+    pub seq: i64,
+    pub client_msg_id: Uuid,
+    pub sender: Option<UserSummary>,
+    pub sender_id: Option<Uuid>,
+    pub source: MessageSource,
+    pub actor_id: Option<Uuid>,
+    pub content_type: MessageContentType,
+    pub content: Option<String>,
+    pub attachments: Vec<MessageAttachmentView>,
+    pub reply_to_message_id: Option<Uuid>,
+    pub mentions: Vec<Uuid>,
+    pub meta: serde_json::Value,
+    pub edited_at: Option<DateTime<Utc>>,
+    pub deleted: bool,
+    pub deleted_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageListResponse {
+    pub items: Vec<MessageView>,
+    pub next_before_seq: Option<i64>,
+    pub next_after_seq: Option<i64>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SendMessageRequest {
+    pub client_msg_id: Uuid,
+    pub content_type: MessageContentType,
+    pub content: Option<String>,
+    #[serde(default)]
+    pub attachment_ids: Vec<Uuid>,
+    pub reply_to_message_id: Option<Uuid>,
+    #[serde(default)]
+    pub mentions: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ListMessagesQuery {
+    pub before_seq: Option<i64>,
+    pub after_seq: Option<i64>,
+    pub limit: Option<i64>,
+}

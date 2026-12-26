@@ -48,6 +48,13 @@ pub struct Config {
     /// Lowercase mainstream email domains accepted by register
     /// (`AUTH_EMAIL_DOMAINS`, comma separated; defaults to DEFAULT_EMAIL_DOMAINS).
     pub auth_email_domains: Vec<String>,
+    /// Mail delivery (Resend). `MAIL_ENABLED=false` disables verification-code
+    /// requirement/sending (tests/legacy dev); real key is never persisted/logged.
+    pub mail_enabled: bool,
+    pub resend_api_key: Option<String>,
+    pub mail_from: String,
+    /// Resend API endpoint (`RESEND_API_URL`, override for mock tests).
+    pub resend_api_url: String,
 
     /// Optional Redis for P2 execution queues (`zakchat:vc:trigger`, `zakchat:vc:distill`)
     /// and the per-contact distributed lock. Empty = process-local fallback.
@@ -193,6 +200,18 @@ impl Config {
         if auth_email_domains.is_empty() {
             bail!("AUTH_EMAIL_DOMAINS must contain at least one domain");
         }
+        let mail_enabled = parse_bool_or(vars, "MAIL_ENABLED", false)?;
+        let resend_api_key = opt(vars, "RESEND_API_KEY");
+        let mail_from = opt(vars, "MAIL_FROM")
+            .unwrap_or_else(|| "ZakChat <no-reply@send.imnzak.cn>".to_string());
+        if mail_from.len() > 256 || mail_from.contains(['\r', '\n']) {
+            bail!("MAIL_FROM must be a single-line address up to 256 chars");
+        }
+        let resend_api_url = opt(vars, "RESEND_API_URL")
+            .unwrap_or_else(|| "https://api.resend.com/emails".to_string());
+        if !(resend_api_url.starts_with("http://") || resend_api_url.starts_with("https://")) {
+            bail!("RESEND_API_URL must be an http(s) URL");
+        }
         let reply_worker_enabled = parse_bool_or(vars, "REPLY_WORKER_ENABLED", true)?;
         let reply_poll_interval_ms = parse_or(vars, "REPLY_POLL_INTERVAL_MS", 500u64)?;
         let reply_batch_size = parse_or(vars, "REPLY_BATCH_SIZE", 10i64)?;
@@ -303,6 +322,10 @@ impl Config {
             vc_distill_group,
             register_grants_elite,
             auth_email_domains,
+            mail_enabled,
+            resend_api_key,
+            mail_from,
+            resend_api_url,
             reply_worker_enabled,
             reply_poll_interval_ms,
             reply_batch_size,
@@ -391,6 +414,7 @@ impl Config {
             "SANDBOX_JWT_SECRET".to_string(),
             "zakchat-test-sandbox-secret-0123456789".to_string(),
         );
+        vars.insert("MAIL_ENABLED".to_string(), "false".to_string());
         vars.insert(
             "REGISTER_GRANTS_ELITE".to_string(),
             if register_grants_elite {

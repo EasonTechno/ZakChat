@@ -78,6 +78,11 @@ pub enum AppError {
         code: &'static str,
         message: String,
     },
+    TooManyRequests {
+        code: &'static str,
+        message: String,
+        retry_after: u64,
+    },
     Internal(anyhow::Error),
 }
 
@@ -208,6 +213,22 @@ impl AppError {
         }
     }
 
+    pub fn unavailable_code(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Unavailable {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// HTTP 429 with `Retry-After` header and `details.retry_after` (seconds).
+    pub fn rate_limited(retry_after: u64, message: impl Into<String>) -> Self {
+        Self::TooManyRequests {
+            code: "rate_limited",
+            message: message.into(),
+            retry_after: retry_after.max(1),
+        }
+    }
+
     pub fn internal(error: impl Into<anyhow::Error>) -> Self {
         Self::Internal(error.into())
     }
@@ -224,6 +245,7 @@ impl AppError {
             AppError::Conflict { .. } => StatusCode::CONFLICT,
             AppError::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             AppError::Unavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            AppError::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -239,6 +261,7 @@ impl AppError {
             AppError::Conflict { code, .. } => code,
             AppError::PayloadTooLarge { code, .. } => code,
             AppError::Unavailable { code, .. } => code,
+            AppError::TooManyRequests { code, .. } => code,
             AppError::Internal(_) => "internal_error",
         }
     }
@@ -268,6 +291,15 @@ impl AppError {
                 (code.to_string(), message.clone(), None)
             }
             AppError::Unavailable { code, message } => (code.to_string(), message.clone(), None),
+            AppError::TooManyRequests {
+                code,
+                message,
+                retry_after,
+            } => {
+                let mut details = Map::new();
+                details.insert("retry_after".to_string(), json!(retry_after));
+                (code.to_string(), message.clone(), Some(details))
+            }
             AppError::Internal(_) => (
                 "internal_error".to_string(),
                 "internal server error".to_string(),
@@ -326,9 +358,18 @@ impl IntoResponse for AppError {
             tracing::error!(error = %format!("{err:#}"), "request failed with internal error");
         }
         let request_id = current_request_id();
+        let retry_after = match &self {
+            AppError::TooManyRequests { retry_after, .. } => Some(*retry_after),
+            _ => None,
+        };
         let mut response = (status, Json(self.body(request_id.clone()))).into_response();
         if let Ok(value) = HeaderValue::from_str(&request_id) {
             response.headers_mut().insert("x-request-id", value);
+        }
+        if let Some(secs) = retry_after {
+            if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
+                response.headers_mut().insert("retry-after", value);
+            }
         }
         response
     }

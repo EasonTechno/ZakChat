@@ -49,6 +49,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let api = Router::new()
         // Auth
         .route("/auth/register", post(handlers::register))
+        .route("/auth/email-code", post(handlers::send_email_code))
+        .route("/auth/password/forgot", post(handlers::forgot_password))
+        .route("/auth/password/reset", post(handlers::reset_password))
         .route("/auth/login", post(handlers::login))
         .route("/auth/refresh", post(handlers::refresh))
         .route("/auth/logout", post(handlers::logout))

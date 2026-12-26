@@ -7,9 +7,9 @@ mod traits;
 use std::sync::Arc;
 
 pub use traits::{
-    AttachmentRepo, ConversationRepo, FriendshipRepo, GroupBundle, MessageRepo, MomentRepo,
-    NewAuditLog, NewMessageBundle, NewMomentBundle, NewSandboxLog, NewVirtualContactBundle,
-    SyncRepo, UserRepo, VirtualContactRepo,
+    AttachmentRepo, ConversationRepo, EmailCodeRepo, FriendshipRepo, GroupBundle, MessageRepo,
+    MomentRepo, NewAuditLog, NewMessageBundle, NewMomentBundle, NewSandboxLog,
+    NewVirtualContactBundle, SyncRepo, UserRepo, VirtualContactRepo,
 };
 
 #[derive(Clone)]
@@ -25,6 +25,7 @@ pub struct Repos {
     /// Groups are stored through dedicated methods on the virtual_contacts?
     /// No: kept on a separate handle alias for readability.
     pub groups: Arc<dyn GroupRepo>,
+    pub email_codes: Arc<dyn EmailCodeRepo>,
 }
 
 #[async_trait::async_trait]
@@ -94,6 +95,7 @@ impl Repos {
             virtual_contacts: Arc::new(pg.virtual_contacts.clone()),
             sync: Arc::new(pg.sync.clone()),
             groups: Arc::new(pg.groups.clone()),
+            email_codes: Arc::new(pg.email_codes.clone()),
         }
     }
 

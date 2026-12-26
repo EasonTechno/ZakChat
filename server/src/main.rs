@@ -1,0 +1,107 @@
+//! ZakChat server binary (P1): axum REST + PostgreSQL + S3/MinIO presigning +
+//! WebSocket dev channel / MobileIMSDK sidecar transport + reply worker.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+use zakchat_server::config::{ensure_valid_config, Config};
+use zakchat_server::db;
+use zakchat_server::realtime::{
+    CompositeTransport, HubTransport, RealtimeTransport, SidecarTransport, WsHub,
+};
+use zakchat_server::repos::Repos;
+use zakchat_server::routes::build_router;
+use zakchat_server::services::reply::{StubReplyEngine, ToolRegistry};
+use zakchat_server::state::AppState;
+use zakchat_server::storage::{ObjectStorage, S3Presigner};
+use zakchat_server::workers::spawn_workers;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    dotenvy::dotenv().ok();
+    init_tracing();
+    let config = Config::from_env()?;
+    ensure_valid_config(&config)?;
+
+    let migrate_only = std::env::args().any(|a| a == "--migrate" || a == "migrate");
+    let pool = db::connect(&config.database_url, config.database_max_connections).await?;
+    if migrate_only {
+        db::run_migrations(&pool).await?;
+        tracing::info!("database migrations applied");
+        return Ok(());
+    }
+    if config.database_auto_migrate {
+        db::run_migrations(&pool).await?;
+    }
+
+    let repos = Repos::postgres(pool.clone());
+    let ws_hub = Arc::new(WsHub::new());
+    let storage: Arc<dyn ObjectStorage> = Arc::new(S3Presigner::from_config(&config.s3)?);
+
+    let mut transports: Vec<Arc<dyn RealtimeTransport>> =
+        vec![Arc::new(HubTransport::new(ws_hub.clone()))];
+    if let (Some(url), Some(token)) = (&config.im_sidecar_url, &config.internal_token) {
+        transports.push(Arc::new(SidecarTransport::new(url.clone(), token.clone())));
+        tracing::info!(sidecar = %url, "realtime transport: hub + MobileIMSDK sidecar bridge");
+    } else {
+        tracing::info!(
+            "realtime transport: in-process WS dev hub (MobileIMSDK sidecar not configured)"
+        );
+    }
+    let realtime: Arc<dyn RealtimeTransport> = Arc::new(CompositeTransport::new(transports));
+
+    let state = Arc::new(AppState::new(
+        config.clone(),
+        repos,
+        Some(pool),
+        storage,
+        realtime,
+        ws_hub,
+        Arc::new(StubReplyEngine),
+        Arc::new(ToolRegistry::default()),
+    ));
+    let cancel = CancellationToken::new();
+    let worker_handles = spawn_workers(state.clone(), cancel.clone());
+
+    let app = build_router(state);
+    let bind_addr = config.bind_addr();
+    let listener = TcpListener::bind(&bind_addr)
+        .await
+        .with_context(|| format!("failed to bind {bind_addr}"))?;
+    tracing::info!(addr = %bind_addr, env = %config.env, "zakchat server listening");
+
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
+    cancel.cancel();
+    for handle in worker_handles {
+        let _ = handle.await;
+    }
+    result.context("server exited with error")
+}
+
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! { _ = ctrl_c => {}, _ = terminate => {} }
+}

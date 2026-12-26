@@ -1,0 +1,1007 @@
+//! HTTP handlers: thin adapters from axum extractors to `services::*`.
+
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
+use chrono::Utc;
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::auth::AuthUser;
+use crate::error::{AppError, AppResult};
+use crate::models::attachment::{
+    AttachmentView, CompleteUploadRequest, CreateUploadRequest, CreateUploadResponse,
+};
+use crate::models::conversation::{
+    ConversationListResponse, ConversationView, CreateConversationRequest, ReadRequest,
+    ReadStateResponse, UpdateConversationRequest,
+};
+use crate::models::friend::FriendshipStatus as ReqStatus;
+use crate::models::friend::{
+    CreateFriendRequest, FriendListResponse, FriendStatusResponse, FriendshipListResponse,
+    FriendshipStatus, FriendshipView,
+};
+use crate::models::group::{
+    AddGroupMembersRequest, AddGroupMembersResponse, CreateGroupRequest, GroupListResponse,
+    GroupMemberListResponse, GroupMemberView, GroupView, UpdateGroupMemberRequest,
+    UpdateGroupRequest,
+};
+use crate::models::message::{
+    ListMessagesQuery, MessageListResponse, MessageView, SendMessageRequest,
+};
+use crate::models::moment::{
+    CreateCommentRequest, CreateMomentRequest, FeedQuery, ListQuery, MomentCommentListResponse,
+    MomentCommentView, MomentLikeResponse, MomentListResponse, MomentView,
+};
+use crate::models::sync::{BootstrapResponse, SyncEventsQuery, SyncEventsResponse};
+use crate::models::user::{DeviceView, MeView, UserListResponse, UserView};
+use crate::models::virtual_contact::*;
+use crate::routes::extractors::{ApiJson, ApiPath, ApiQuery};
+use crate::services::auth::{
+    self, ImTokenResponse, LoginRequest, LogoutRequest, RefreshRequest, RegisterRequest,
+    TokenPairResponse,
+};
+use crate::services::user::{self, ChangePasswordRequest, UpdateDeviceRequest, UpdateMeRequest};
+use crate::services::{
+    auth as auth_service, conversation, friend, group, media, message, moment, sync,
+    virtual_contact,
+};
+use crate::state::AppState;
+
+// ---------------------------------------------------------------------------
+// Query DTOs
+// ---------------------------------------------------------------------------
+#[derive(Debug, Deserialize, Default)]
+pub struct SearchUsersQuery {
+    pub q: Option<String>,
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+#[derive(Debug, Deserialize, Default)]
+pub struct FriendRequestsQuery {
+    pub direction: Option<String>,
+    pub status: Option<ReqStatus>,
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+#[derive(Debug, Deserialize, Default)]
+pub struct FriendsQuery {
+    pub q: Option<String>,
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+#[derive(Debug, Deserialize)]
+pub struct FriendStatusQuery {
+    pub user_id: Uuid,
+}
+#[derive(Debug, Deserialize, Default)]
+pub struct PageQuery {
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+#[derive(Debug, Deserialize, Default)]
+pub struct VcListQuery {
+    pub include_deleted: Option<bool>,
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+#[derive(Debug, Deserialize, Default)]
+pub struct RunsQuery {
+    pub status: Option<VcRunStatus>,
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+#[derive(Debug, Deserialize, Default)]
+pub struct RunEventsQuery {
+    pub after_seq: Option<i64>,
+    pub kinds: Option<String>,
+    pub limit: Option<i64>,
+}
+
+fn page(limit: Option<i64>, cursor: Option<&str>, default: i64, max: i64) -> AppResult<(i64, i64)> {
+    Ok((
+        crate::validation::normalize_limit(limit, default, max)?,
+        crate::cursor::decode_offset(cursor)?,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Auth
+// ---------------------------------------------------------------------------
+pub async fn register(
+    State(state): State<Arc<AppState>>,
+    ApiJson(req): ApiJson<RegisterRequest>,
+) -> AppResult<(StatusCode, Json<TokenPairResponse>)> {
+    Ok((
+        StatusCode::CREATED,
+        Json(auth::register(&state, req).await?),
+    ))
+}
+pub async fn login(
+    State(state): State<Arc<AppState>>,
+    ApiJson(req): ApiJson<LoginRequest>,
+) -> AppResult<Json<TokenPairResponse>> {
+    Ok(Json(auth::login(&state, req).await?))
+}
+pub async fn refresh(
+    State(state): State<Arc<AppState>>,
+    ApiJson(req): ApiJson<RefreshRequest>,
+) -> AppResult<Json<TokenPairResponse>> {
+    Ok(Json(auth::refresh(&state, req).await?))
+}
+pub async fn logout(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    body: Bytes,
+) -> AppResult<StatusCode> {
+    let req = if body.is_empty() {
+        LogoutRequest::default()
+    } else {
+        serde_json::from_slice::<LogoutRequest>(&body)
+            .map_err(|e| AppError::bad_request(format!("invalid JSON body: {e}")))?
+    };
+    auth::logout(&state, &auth.user, &auth.device_id, req).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn im_token(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> AppResult<Json<ImTokenResponse>> {
+    Ok(Json(
+        auth_service::issue_im_token(&state, &auth.user, &auth.device_id).await?,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Me & devices
+// ---------------------------------------------------------------------------
+pub async fn get_me(State(state): State<Arc<AppState>>, auth: AuthUser) -> AppResult<Json<MeView>> {
+    Ok(Json(user::get_me(&state, &auth.user).await?))
+}
+pub async fn update_me(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiJson(req): ApiJson<UpdateMeRequest>,
+) -> AppResult<Json<MeView>> {
+    Ok(Json(user::update_me(&state, &auth.user, req).await?))
+}
+pub async fn change_password(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiJson(req): ApiJson<ChangePasswordRequest>,
+) -> AppResult<StatusCode> {
+    user::change_password(&state, &auth.user, &auth.device_id, req).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn update_device(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(device_id): ApiPath<String>,
+    ApiJson(req): ApiJson<UpdateDeviceRequest>,
+) -> AppResult<Json<DeviceView>> {
+    Ok(Json(
+        user::update_device(&state, &auth.user, &device_id, req).await?,
+    ))
+}
+pub async fn delete_device(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(device_id): ApiPath<String>,
+) -> AppResult<StatusCode> {
+    user::delete_device(&state, &auth.user, &device_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Users
+// ---------------------------------------------------------------------------
+pub async fn search_users(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiQuery(q): ApiQuery<SearchUsersQuery>,
+) -> AppResult<Json<UserListResponse>> {
+    let limit = crate::validation::normalize_limit(q.limit, 20, 50)?;
+    let offset = crate::cursor::decode_offset(q.cursor.as_deref())?;
+    Ok(Json(
+        user::search_users(
+            &state,
+            &auth.user,
+            q.q.as_deref().unwrap_or(""),
+            limit,
+            offset,
+        )
+        .await?,
+    ))
+}
+pub async fn get_user_by_rain_id(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(rain_id): ApiPath<String>,
+) -> AppResult<Json<UserView>> {
+    Ok(Json(
+        user::get_user_by_rain_id(&state, &auth.user, &rain_id).await?,
+    ))
+}
+pub async fn get_user(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(user_id): ApiPath<Uuid>,
+) -> AppResult<Json<UserView>> {
+    Ok(Json(user::get_user(&state, &auth.user, user_id).await?))
+}
+pub async fn list_user_moments(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(user_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<FeedQuery>,
+) -> AppResult<Json<MomentListResponse>> {
+    Ok(Json(
+        moment::user_moments(&state, &auth.user, user_id, q).await?,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Friends
+// ---------------------------------------------------------------------------
+pub async fn create_friend_request(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiJson(req): ApiJson<CreateFriendRequest>,
+) -> AppResult<(StatusCode, Json<FriendshipView>)> {
+    let (view, auto) = friend::send_request(&state, &auth.user, req).await?;
+    Ok((
+        if auto {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        },
+        Json(view),
+    ))
+}
+pub async fn list_friend_requests(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiQuery(q): ApiQuery<FriendRequestsQuery>,
+) -> AppResult<Json<FriendshipListResponse>> {
+    let limit = crate::validation::normalize_limit(q.limit, 20, 100)?;
+    let offset = crate::cursor::decode_offset(q.cursor.as_deref())?;
+    Ok(Json(
+        friend::list_requests(
+            &state,
+            &auth.user,
+            q.direction.as_deref(),
+            q.status,
+            limit,
+            offset,
+        )
+        .await?,
+    ))
+}
+pub async fn accept_friend_request(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(request_id): ApiPath<Uuid>,
+) -> AppResult<Json<FriendshipView>> {
+    Ok(Json(
+        friend::accept_request(&state, &auth.user, request_id).await?,
+    ))
+}
+pub async fn reject_friend_request(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(request_id): ApiPath<Uuid>,
+) -> AppResult<Json<FriendshipView>> {
+    Ok(Json(
+        friend::reject_request(&state, &auth.user, request_id).await?,
+    ))
+}
+pub async fn list_friends(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiQuery(q): ApiQuery<FriendsQuery>,
+) -> AppResult<Json<FriendListResponse>> {
+    let limit = crate::validation::normalize_limit(q.limit, 100, 500)?;
+    let offset = crate::cursor::decode_offset(q.cursor.as_deref())?;
+    Ok(Json(
+        friend::list_friends(&state, &auth.user, q.q.as_deref(), limit, offset).await?,
+    ))
+}
+pub async fn friend_status(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiQuery(q): ApiQuery<FriendStatusQuery>,
+) -> AppResult<Json<FriendStatusResponse>> {
+    Ok(Json(
+        friend::friend_status(&state, &auth.user, q.user_id).await?,
+    ))
+}
+pub async fn delete_friend(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(user_id): ApiPath<Uuid>,
+) -> AppResult<StatusCode> {
+    friend::delete_friend(&state, &auth.user, user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Conversations & messages
+// ---------------------------------------------------------------------------
+pub async fn list_conversations(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiQuery(q): ApiQuery<PageQuery>,
+) -> AppResult<Json<ConversationListResponse>> {
+    let (limit, offset) = page(q.limit, q.cursor.as_deref(), 50, 100)?;
+    Ok(Json(
+        conversation::list_conversations(&state, &auth.user, limit, offset).await?,
+    ))
+}
+pub async fn create_conversation(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiJson(req): ApiJson<CreateConversationRequest>,
+) -> AppResult<(StatusCode, Json<ConversationView>)> {
+    let (view, created) = conversation::start_direct(&state, &auth.user, req).await?;
+    Ok((
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(view),
+    ))
+}
+pub async fn get_conversation(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(conversation_id): ApiPath<Uuid>,
+) -> AppResult<Json<ConversationView>> {
+    Ok(Json(
+        conversation::get_conversation(&state, &auth.user, conversation_id).await?,
+    ))
+}
+pub async fn update_conversation(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(conversation_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateConversationRequest>,
+) -> AppResult<Json<ConversationView>> {
+    Ok(Json(
+        conversation::update_conversation(&state, &auth.user, conversation_id, req).await?,
+    ))
+}
+pub async fn mark_read(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(conversation_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ReadRequest>,
+) -> AppResult<Json<ReadStateResponse>> {
+    Ok(Json(
+        conversation::mark_read(&state, &auth.user, conversation_id, req).await?,
+    ))
+}
+pub async fn read_state(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(conversation_id): ApiPath<Uuid>,
+) -> AppResult<Json<ReadStateResponse>> {
+    Ok(Json(
+        conversation::read_state(&state, &auth.user, conversation_id).await?,
+    ))
+}
+pub async fn clear_history(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(conversation_id): ApiPath<Uuid>,
+) -> AppResult<Json<ConversationView>> {
+    Ok(Json(
+        conversation::clear_history(&state, &auth.user, conversation_id).await?,
+    ))
+}
+pub async fn list_messages(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(conversation_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<ListMessagesQuery>,
+) -> AppResult<Json<MessageListResponse>> {
+    Ok(Json(
+        message::list_messages(&state, &auth.user, conversation_id, q).await?,
+    ))
+}
+pub async fn send_message(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(conversation_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<SendMessageRequest>,
+) -> AppResult<(StatusCode, Json<MessageView>)> {
+    let (view, created) = message::send_message(&state, &auth.user, conversation_id, req).await?;
+    Ok((
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(view),
+    ))
+}
+pub async fn get_message(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((conversation_id, message_id)): ApiPath<(Uuid, Uuid)>,
+) -> AppResult<Json<MessageView>> {
+    Ok(Json(
+        message::get_message(&state, &auth.user, conversation_id, message_id).await?,
+    ))
+}
+pub async fn recall_message(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((conversation_id, message_id)): ApiPath<(Uuid, Uuid)>,
+) -> AppResult<Json<MessageView>> {
+    Ok(Json(
+        message::recall_message(&state, &auth.user, conversation_id, message_id).await?,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Sync
+// ---------------------------------------------------------------------------
+pub async fn sync_bootstrap(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> AppResult<Json<BootstrapResponse>> {
+    Ok(Json(sync::bootstrap(&state, &auth.user).await?))
+}
+pub async fn sync_events(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiQuery(q): ApiQuery<SyncEventsQuery>,
+) -> AppResult<Json<SyncEventsResponse>> {
+    Ok(Json(sync::events(&state, &auth.user, q).await?))
+}
+
+// ---------------------------------------------------------------------------
+// Groups
+// ---------------------------------------------------------------------------
+pub async fn create_group(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiJson(req): ApiJson<CreateGroupRequest>,
+) -> AppResult<(StatusCode, Json<GroupView>)> {
+    Ok((
+        StatusCode::CREATED,
+        Json(group::create_group(&state, &auth.user, req).await?),
+    ))
+}
+pub async fn list_groups(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiQuery(q): ApiQuery<PageQuery>,
+) -> AppResult<Json<GroupListResponse>> {
+    let (limit, offset) = page(q.limit, q.cursor.as_deref(), 50, 200)?;
+    Ok(Json(
+        group::list_groups(&state, &auth.user, limit, offset).await?,
+    ))
+}
+pub async fn get_group(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(group_id): ApiPath<Uuid>,
+) -> AppResult<Json<GroupView>> {
+    Ok(Json(group::get_group(&state, &auth.user, group_id).await?))
+}
+pub async fn update_group(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(group_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateGroupRequest>,
+) -> AppResult<Json<GroupView>> {
+    Ok(Json(
+        group::update_group(&state, &auth.user, group_id, req).await?,
+    ))
+}
+pub async fn dissolve_group(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(group_id): ApiPath<Uuid>,
+) -> AppResult<StatusCode> {
+    group::dissolve_group(&state, &auth.user, group_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn list_group_members(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(group_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<PageQuery>,
+) -> AppResult<Json<GroupMemberListResponse>> {
+    let (limit, offset) = page(q.limit, q.cursor.as_deref(), 100, 500)?;
+    Ok(Json(
+        group::list_members(&state, &auth.user, group_id, limit, offset).await?,
+    ))
+}
+pub async fn add_group_members(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(group_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<AddGroupMembersRequest>,
+) -> AppResult<Json<AddGroupMembersResponse>> {
+    Ok(Json(
+        group::add_members(&state, &auth.user, group_id, req).await?,
+    ))
+}
+pub async fn update_group_member(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((group_id, user_id)): ApiPath<(Uuid, Uuid)>,
+    ApiJson(req): ApiJson<UpdateGroupMemberRequest>,
+) -> AppResult<Json<GroupMemberView>> {
+    Ok(Json(
+        group::update_group_member(&state, &auth.user, group_id, user_id, req).await?,
+    ))
+}
+pub async fn remove_group_member(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((group_id, user_id)): ApiPath<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    group::remove_member(&state, &auth.user, group_id, user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn leave_group(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(group_id): ApiPath<Uuid>,
+) -> AppResult<StatusCode> {
+    group::leave_group(&state, &auth.user, group_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Moments
+// ---------------------------------------------------------------------------
+pub async fn create_moment(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiJson(req): ApiJson<CreateMomentRequest>,
+) -> AppResult<(StatusCode, Json<MomentView>)> {
+    Ok((
+        StatusCode::CREATED,
+        Json(moment::create_moment(&state, &auth.user, req).await?),
+    ))
+}
+pub async fn moments_feed(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiQuery(q): ApiQuery<FeedQuery>,
+) -> AppResult<Json<MomentListResponse>> {
+    Ok(Json(moment::feed(&state, &auth.user, q).await?))
+}
+pub async fn get_moment(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(moment_id): ApiPath<Uuid>,
+) -> AppResult<Json<MomentView>> {
+    Ok(Json(moment::detail(&state, &auth.user, moment_id).await?))
+}
+pub async fn delete_moment(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(moment_id): ApiPath<Uuid>,
+) -> AppResult<StatusCode> {
+    moment::delete_moment(&state, &auth.user, moment_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn like_moment(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(moment_id): ApiPath<Uuid>,
+) -> AppResult<Json<MomentLikeResponse>> {
+    Ok(Json(moment::like(&state, &auth.user, moment_id).await?))
+}
+pub async fn unlike_moment(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(moment_id): ApiPath<Uuid>,
+) -> AppResult<Json<MomentLikeResponse>> {
+    Ok(Json(moment::unlike(&state, &auth.user, moment_id).await?))
+}
+pub async fn list_moment_likes(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(moment_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<ListQuery>,
+) -> AppResult<Json<UserListResponse>> {
+    Ok(Json(
+        moment::list_likes(&state, &auth.user, moment_id, q).await?,
+    ))
+}
+pub async fn create_moment_comment(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(moment_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<CreateCommentRequest>,
+) -> AppResult<(StatusCode, Json<MomentCommentView>)> {
+    Ok((
+        StatusCode::CREATED,
+        Json(moment::create_comment(&state, &auth.user, moment_id, req).await?),
+    ))
+}
+pub async fn list_moment_comments(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(moment_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<ListQuery>,
+) -> AppResult<Json<MomentCommentListResponse>> {
+    Ok(Json(
+        moment::list_comments(&state, &auth.user, moment_id, q).await?,
+    ))
+}
+pub async fn delete_moment_comment(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((moment_id, comment_id)): ApiPath<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    moment::delete_comment(&state, &auth.user, moment_id, comment_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Media
+// ---------------------------------------------------------------------------
+pub async fn create_upload(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiJson(req): ApiJson<CreateUploadRequest>,
+) -> AppResult<(StatusCode, Json<CreateUploadResponse>)> {
+    Ok((
+        StatusCode::CREATED,
+        Json(media::create_upload(&state, &auth.user, req).await?),
+    ))
+}
+pub async fn complete_upload(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(attachment_id): ApiPath<Uuid>,
+    body: Bytes,
+) -> AppResult<Json<AttachmentView>> {
+    let req = if body.is_empty() {
+        CompleteUploadRequest::default()
+    } else {
+        serde_json::from_slice::<CompleteUploadRequest>(&body)
+            .map_err(|e| AppError::bad_request(format!("invalid JSON body: {e}")))?
+    };
+    Ok(Json(
+        media::complete_upload(&state, &auth.user, attachment_id, req).await?,
+    ))
+}
+pub async fn get_attachment(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(attachment_id): ApiPath<Uuid>,
+) -> AppResult<Json<AttachmentView>> {
+    Ok(Json(
+        media::get_attachment(&state, &auth.user, attachment_id).await?,
+    ))
+}
+pub async fn delete_attachment(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(attachment_id): ApiPath<Uuid>,
+) -> AppResult<StatusCode> {
+    media::delete_attachment(&state, &auth.user, attachment_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Virtual contacts
+// ---------------------------------------------------------------------------
+pub async fn create_virtual_contact(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiJson(req): ApiJson<CreateVirtualContactRequest>,
+) -> AppResult<(StatusCode, Json<VirtualContactView>)> {
+    Ok((
+        StatusCode::CREATED,
+        Json(virtual_contact::create_virtual_contact(&state, &auth.user, req).await?),
+    ))
+}
+pub async fn list_my_virtual_contacts(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiQuery(q): ApiQuery<VcListQuery>,
+) -> AppResult<Json<VirtualContactListResponse>> {
+    let (limit, offset) = page(q.limit, q.cursor.as_deref(), 50, 100)?;
+    Ok(Json(
+        virtual_contact::list_mine(
+            &state,
+            &auth.user,
+            q.include_deleted.unwrap_or(false),
+            limit,
+            offset,
+        )
+        .await?,
+    ))
+}
+pub async fn get_virtual_contact(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+) -> AppResult<Json<VirtualContactView>> {
+    Ok(Json(
+        virtual_contact::get_virtual_contact(&state, &auth.user, contact_id).await?,
+    ))
+}
+pub async fn update_virtual_contact(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateVirtualContactRequest>,
+) -> AppResult<Json<VirtualContactView>> {
+    Ok(Json(
+        virtual_contact::update_virtual_contact(&state, &auth.user, contact_id, req).await?,
+    ))
+}
+pub async fn delete_virtual_contact(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+) -> AppResult<StatusCode> {
+    virtual_contact::delete_virtual_contact(&state, &auth.user, contact_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn get_vc_policies(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+) -> AppResult<Json<PoliciesResponse>> {
+    Ok(Json(
+        virtual_contact::get_policies(&state, &auth.user, contact_id).await?,
+    ))
+}
+pub async fn put_vc_default_policy(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiJson(values): ApiJson<PolicyValues>,
+) -> AppResult<Json<PoliciesResponse>> {
+    Ok(Json(
+        virtual_contact::put_default_policy(&state, &auth.user, contact_id, values).await?,
+    ))
+}
+pub async fn put_vc_friend_policy(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((contact_id, friend_user_id)): ApiPath<(Uuid, Uuid)>,
+    ApiJson(values): ApiJson<FriendPolicyValues>,
+) -> AppResult<Json<PoliciesResponse>> {
+    Ok(Json(
+        virtual_contact::put_friend_policy(&state, &auth.user, contact_id, friend_user_id, values)
+            .await?,
+    ))
+}
+pub async fn delete_vc_friend_policy(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((contact_id, friend_user_id)): ApiPath<(Uuid, Uuid)>,
+) -> AppResult<Json<PoliciesResponse>> {
+    Ok(Json(
+        virtual_contact::delete_friend_policy(&state, &auth.user, contact_id, friend_user_id)
+            .await?,
+    ))
+}
+pub async fn impersonate(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ImpersonateRequest>,
+) -> AppResult<(StatusCode, Json<MessageView>)> {
+    let (view, created) = virtual_contact::impersonate(&state, &auth.user, contact_id, req).await?;
+    Ok((
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(view),
+    ))
+}
+pub async fn list_vc_memories(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<MemoryListQuery>,
+) -> AppResult<Json<MemoryListResponse>> {
+    Ok(Json(
+        virtual_contact::list_memories(&state, &auth.user, contact_id, q).await?,
+    ))
+}
+pub async fn create_vc_memory(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<CreateMemoryRequest>,
+) -> AppResult<(StatusCode, Json<MemoryView>)> {
+    Ok((
+        StatusCode::CREATED,
+        Json(virtual_contact::add_memory(&state, &auth.user, contact_id, req).await?),
+    ))
+}
+pub async fn delete_vc_memory(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((contact_id, memory_id)): ApiPath<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    virtual_contact::delete_memory(&state, &auth.user, contact_id, memory_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn clear_vc_memories(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<ClearMemoriesQuery>,
+) -> AppResult<Json<ClearMemoriesResponse>> {
+    Ok(Json(
+        virtual_contact::clear_memories(&state, &auth.user, contact_id, q.source).await?,
+    ))
+}
+#[derive(Debug, Deserialize, Default)]
+pub struct ClearMemoriesQuery {
+    pub source: Option<MemorySource>,
+}
+pub async fn create_distillation(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<CreateDistillationRequest>,
+) -> AppResult<(StatusCode, Json<DistillationView>)> {
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(virtual_contact::create_distillation(&state, &auth.user, contact_id, req).await?),
+    ))
+}
+pub async fn list_distillations(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<PageQuery>,
+) -> AppResult<Json<DistillationListResponse>> {
+    Ok(Json(
+        virtual_contact::list_distillations(
+            &state,
+            &auth.user,
+            contact_id,
+            q.limit,
+            q.cursor.as_deref(),
+        )
+        .await?,
+    ))
+}
+pub async fn get_distillation(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((contact_id, distillation_id)): ApiPath<(Uuid, Uuid)>,
+) -> AppResult<Json<DistillationView>> {
+    Ok(Json(
+        virtual_contact::get_distillation(&state, &auth.user, contact_id, distillation_id).await?,
+    ))
+}
+pub async fn apply_distillation(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((contact_id, distillation_id)): ApiPath<(Uuid, Uuid)>,
+    ApiJson(req): ApiJson<ApplyDistillationRequest>,
+) -> AppResult<Json<VirtualContactView>> {
+    Ok(Json(
+        virtual_contact::apply_distillation(&state, &auth.user, contact_id, distillation_id, req)
+            .await?,
+    ))
+}
+pub async fn list_runs(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<RunsQuery>,
+) -> AppResult<Json<VcRunListResponse>> {
+    Ok(Json(
+        virtual_contact::list_runs(
+            &state,
+            &auth.user,
+            contact_id,
+            q.status,
+            q.limit,
+            q.cursor.as_deref(),
+        )
+        .await?,
+    ))
+}
+pub async fn get_run(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((contact_id, run_id)): ApiPath<(Uuid, Uuid)>,
+) -> AppResult<Json<VcRunView>> {
+    Ok(Json(
+        virtual_contact::get_run(&state, &auth.user, contact_id, run_id).await?,
+    ))
+}
+pub async fn list_run_events(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((contact_id, run_id)): ApiPath<(Uuid, Uuid)>,
+    ApiQuery(q): ApiQuery<RunEventsQuery>,
+) -> AppResult<Json<VcRunEventListResponse>> {
+    Ok(Json(
+        virtual_contact::list_run_events(
+            &state,
+            &auth.user,
+            contact_id,
+            run_id,
+            q.after_seq,
+            q.kinds.as_deref(),
+            q.limit,
+        )
+        .await?,
+    ))
+}
+pub async fn sandbox_status(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+) -> AppResult<Json<SandboxStatusView>> {
+    Ok(Json(
+        virtual_contact::sandbox_status(&state, &auth.user, contact_id).await?,
+    ))
+}
+pub async fn sandbox_start(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+) -> AppResult<Json<SandboxStatusView>> {
+    Ok(Json(
+        virtual_contact::sandbox_start(&state, &auth.user, contact_id).await?,
+    ))
+}
+pub async fn sandbox_stop(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+) -> AppResult<Json<SandboxStatusView>> {
+    Ok(Json(
+        virtual_contact::sandbox_stop(&state, &auth.user, contact_id).await?,
+    ))
+}
+pub async fn sandbox_restart(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+) -> AppResult<Json<SandboxStatusView>> {
+    Ok(Json(
+        virtual_contact::sandbox_restart(&state, &auth.user, contact_id).await?,
+    ))
+}
+pub async fn sandbox_logs(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<SandboxLogsQuery>,
+) -> AppResult<Json<SandboxLogListResponse>> {
+    Ok(Json(
+        virtual_contact::list_sandbox_logs(&state, &auth.user, contact_id, q).await?,
+    ))
+}
+pub async fn sandbox_exec(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<SandboxExecRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    Ok(Json(
+        virtual_contact::sandbox_exec(&state, &auth.user, contact_id, req).await?,
+    ))
+}
+
+#[allow(dead_code)]
+fn _unused(_: FriendshipStatus, _: Utc) {}

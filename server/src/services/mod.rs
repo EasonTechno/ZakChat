@@ -1,0 +1,318 @@
+//! Business services and shared helpers.
+
+pub mod auth;
+pub mod conversation;
+pub mod friend;
+pub mod group;
+pub mod media;
+pub mod message;
+pub mod moment;
+pub mod reply;
+pub mod sync;
+pub mod user;
+pub mod virtual_contact;
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::error::{AppError, AppResult};
+use crate::models::attachment::{Attachment, AttachmentStatus};
+use crate::models::friend::FriendshipStatus;
+use crate::models::sync::NewSyncEvent;
+use crate::models::user::{Relationship, User, UserSummary};
+use crate::models::virtual_contact::{PolicyValues, VirtualContactPolicy};
+use crate::realtime::RealtimeEnvelope;
+use crate::state::AppState;
+
+pub const DEFAULT_AUTO_REPLY: bool = true;
+pub const DEFAULT_ALLOW_TOOLS: bool = true;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedPolicy {
+    pub auto_reply: bool,
+    pub allow_tools: bool,
+}
+
+impl ResolvedPolicy {
+    pub fn defaults() -> Self {
+        Self {
+            auto_reply: DEFAULT_AUTO_REPLY,
+            allow_tools: DEFAULT_ALLOW_TOOLS,
+        }
+    }
+}
+
+/// `friend override field (non-null) > default policy field > code default`.
+pub fn resolve_policy_rows(
+    default_policy: Option<&VirtualContactPolicy>,
+    friend_policy: Option<&VirtualContactPolicy>,
+) -> ResolvedPolicy {
+    let defaults = ResolvedPolicy::defaults();
+    let auto_reply = friend_policy
+        .and_then(|p| p.auto_reply)
+        .or_else(|| default_policy.and_then(|p| p.auto_reply))
+        .unwrap_or(defaults.auto_reply);
+    let allow_tools = friend_policy
+        .and_then(|p| p.allow_tools)
+        .or_else(|| default_policy.and_then(|p| p.allow_tools))
+        .unwrap_or(defaults.allow_tools);
+    ResolvedPolicy {
+        auto_reply,
+        allow_tools,
+    }
+}
+
+pub async fn effective_policy(
+    state: &AppState,
+    contact_id: Uuid,
+    sender_id: Uuid,
+) -> AppResult<ResolvedPolicy> {
+    let policies = state
+        .repos
+        .virtual_contacts
+        .list_policies(contact_id)
+        .await?;
+    let default_policy = policies.iter().find(|p| p.friend_user_id.is_none());
+    let friend_policy = policies
+        .iter()
+        .find(|p| p.friend_user_id == Some(sender_id));
+    Ok(resolve_policy_rows(default_policy, friend_policy))
+}
+
+pub fn default_policy_values(policies: &[VirtualContactPolicy]) -> PolicyValues {
+    let defaults = ResolvedPolicy::defaults();
+    let row = policies.iter().find(|p| p.friend_user_id.is_none());
+    PolicyValues {
+        auto_reply: row
+            .and_then(|p| p.auto_reply)
+            .unwrap_or(defaults.auto_reply),
+        allow_tools: row
+            .and_then(|p| p.allow_tools)
+            .unwrap_or(defaults.allow_tools),
+    }
+}
+
+pub fn sign_attachment(
+    state: &AppState,
+    attachment: &Attachment,
+) -> (Option<String>, Option<DateTime<Utc>>) {
+    if attachment.status != AttachmentStatus::Ready {
+        return (None, None);
+    }
+    match state.storage.presign_get(
+        &attachment.bucket,
+        &attachment.object_key,
+        state.config.s3.signed_url_ttl_secs,
+    ) {
+        Ok(req) => (
+            Some(req.url),
+            Some(Utc::now() + chrono::Duration::seconds(req.expires_in_secs as i64)),
+        ),
+        Err(err) => {
+            tracing::warn!(error = %err, attachment_id = %attachment.id, "failed to sign attachment url");
+            (None, None)
+        }
+    }
+}
+
+pub async fn user_summaries(
+    state: &AppState,
+    users: &[User],
+) -> AppResult<HashMap<Uuid, UserSummary>> {
+    let avatar_ids: Vec<Uuid> = users
+        .iter()
+        .filter_map(|u| u.avatar_attachment_id)
+        .collect();
+    let attachments = state.repos.attachments.find_many(&avatar_ids).await?;
+    let attachment_map: HashMap<Uuid, Attachment> =
+        attachments.into_iter().map(|a| (a.id, a)).collect();
+    let mut map = HashMap::new();
+    for user in users {
+        let signed = user
+            .avatar_attachment_id
+            .and_then(|id| attachment_map.get(&id))
+            .map(|a| sign_attachment(state, a))
+            .unwrap_or((None, None));
+        map.insert(
+            user.id,
+            UserSummary {
+                id: user.id,
+                rain_id: user.rain_id.clone(),
+                display_name: user.display_name.clone(),
+                avatar_url: signed.0,
+                avatar_url_expires_at: signed.1,
+                bio: user.bio.clone(),
+                is_virtual: user.is_virtual,
+                deleted_at: user.deleted_at,
+            },
+        );
+    }
+    Ok(map)
+}
+
+pub async fn user_summary(state: &AppState, user: &User) -> AppResult<UserSummary> {
+    let map = user_summaries(state, std::slice::from_ref(user)).await?;
+    map.get(&user.id)
+        .cloned()
+        .ok_or_else(|| AppError::internal(anyhow::anyhow!("summary missing")))
+}
+
+pub async fn relationship_with(
+    state: &AppState,
+    me_id: Uuid,
+    target_id: Uuid,
+) -> AppResult<(Relationship, Option<Uuid>)> {
+    if me_id == target_id {
+        return Ok((Relationship::SelfUser, None));
+    }
+    match state.repos.friendships.find_pair(me_id, target_id).await? {
+        Some(f) if f.status == FriendshipStatus::Accepted => Ok((Relationship::Friend, Some(f.id))),
+        Some(f) if f.status == FriendshipStatus::Pending => {
+            if f.addressee_id == me_id {
+                Ok((Relationship::PendingIn, Some(f.id)))
+            } else {
+                Ok((Relationship::PendingOut, Some(f.id)))
+            }
+        }
+        _ => Ok((Relationship::None, None)),
+    }
+}
+
+pub fn make_sync_event(
+    user_ids: Vec<Uuid>,
+    kind: &str,
+    entity_type: &str,
+    entity_id: Option<Uuid>,
+    conversation_id: Option<Uuid>,
+    payload: Value,
+) -> NewSyncEvent {
+    NewSyncEvent {
+        user_ids,
+        kind: kind.to_string(),
+        entity_type: entity_type.to_string(),
+        entity_id,
+        conversation_id,
+        payload,
+    }
+}
+
+/// Best-effort realtime wake-up publish (sync_events remains authoritative).
+pub async fn publish_realtime(
+    state: &AppState,
+    recipients: &[Uuid],
+    event_type: &str,
+    payload: Value,
+    now: DateTime<Utc>,
+) {
+    if recipients.is_empty() {
+        return;
+    }
+    let envelope = RealtimeEnvelope::new(event_type, payload, now);
+    if let Err(err) = state.realtime.publish(recipients, &envelope).await {
+        tracing::warn!(error = %err, event_type, "realtime wake-up publish failed (sync pull remains authoritative)");
+    }
+}
+
+pub fn require_present<T>(value: Option<T>, msg: &str) -> AppResult<T> {
+    value.ok_or_else(|| AppError::internal(anyhow::anyhow!("{msg}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn row(
+        scope: crate::models::virtual_contact::PolicyScope,
+        friend: Option<Uuid>,
+        auto_reply: Option<bool>,
+        allow_tools: Option<bool>,
+    ) -> VirtualContactPolicy {
+        let now = Utc::now();
+        VirtualContactPolicy {
+            id: Uuid::new_v4(),
+            contact_id: Uuid::new_v4(),
+            scope,
+            friend_user_id: friend,
+            auto_reply,
+            allow_tools,
+            updated_by: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn policy_inheritance_covers_all_combinations() {
+        use crate::models::virtual_contact::PolicyScope::*;
+        let d_none = row(Default, None, None, None);
+        let d_true_false = row(Default, None, Some(true), Some(false));
+        let d_false_true = row(Default, None, Some(false), Some(true));
+        let f_none = row(Friend, Some(Uuid::new_v4()), None, None);
+        let f_true_true = row(Friend, Some(Uuid::new_v4()), Some(true), Some(true));
+        let f_false_none = row(Friend, Some(Uuid::new_v4()), Some(false), None);
+        assert_eq!(
+            resolve_policy_rows(None, None),
+            ResolvedPolicy {
+                auto_reply: true,
+                allow_tools: true
+            }
+        );
+        assert_eq!(
+            resolve_policy_rows(Some(&d_none), None),
+            ResolvedPolicy {
+                auto_reply: true,
+                allow_tools: true
+            }
+        );
+        assert_eq!(
+            resolve_policy_rows(Some(&d_true_false), None),
+            ResolvedPolicy {
+                auto_reply: true,
+                allow_tools: false
+            }
+        );
+        assert_eq!(
+            resolve_policy_rows(Some(&d_false_true), None),
+            ResolvedPolicy {
+                auto_reply: false,
+                allow_tools: true
+            }
+        );
+        assert_eq!(
+            resolve_policy_rows(Some(&d_false_true), Some(&f_none)),
+            ResolvedPolicy {
+                auto_reply: false,
+                allow_tools: true
+            }
+        );
+        assert_eq!(
+            resolve_policy_rows(Some(&d_false_true), Some(&f_true_true)),
+            ResolvedPolicy {
+                auto_reply: true,
+                allow_tools: true
+            }
+        );
+        assert_eq!(
+            resolve_policy_rows(Some(&d_true_false), Some(&f_false_none)),
+            ResolvedPolicy {
+                auto_reply: false,
+                allow_tools: false
+            }
+        );
+        assert_eq!(
+            resolve_policy_rows(None, Some(&f_false_none)),
+            ResolvedPolicy {
+                auto_reply: false,
+                allow_tools: true
+            }
+        );
+        assert_eq!(
+            resolve_policy_rows(Some(&d_none), Some(&f_none)),
+            ResolvedPolicy::defaults()
+        );
+    }
+}

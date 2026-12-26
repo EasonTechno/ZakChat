@@ -356,111 +356,106 @@ fun HomeTab(
                     )
                 }
 
-                // 前景大卡 + 四枚浮动液态玻璃胶囊（上下各两枚，悬浮压在主卡上下边缘）
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 28.dp, bottom = 28.dp)
-                            .mochiGuideAnchor("home-focus"),
-                    ) {
-                        MochiBlurCrossfade(
-                            targetState = focusIndex,
-                            modifier = Modifier.fillMaxWidth(),
-                            transition = cardTransition,
-                            direction = slideDirection,
-                            contentAlignment = Alignment.TopCenter,
-                        ) { shownIndex ->
-                            val shownType = types[shownIndex]
-                            HomeFocusCard(
-                                type = shownType,
-                                positionLabel = "${shownIndex + 1} / ${types.size}",
-                                weekPoints = weekData.first,
-                                weekTotal = weekData.second,
-                                todayMessageCount = todayMessages.size,
-                                todayActivityCount = todayActivity.size,
-                                todayMomentCount = todayMoments,
-                                todayContactCount = todayContactsAdded,
-                                todaySent = todaySent,
-                                todayReceived = todayReceived,
-                                unreadCount = totalUnread,
-                                pendingRequests = pendingRequests,
-                                notifyMessages = settings.notifyMessages,
-                                notifySound = settings.notifySound,
-                                groupDnd = settings.groupDnd,
-                                activityRows = todayActivity.take(2).map { (conversation, lastMessage) ->
-                                    Triple(
-                                        conversationTitle(conversation),
-                                        conversationIcon(conversation),
-                                        "${formatGroupStamp(lastMessage.createdAt)} · ${lastMessage.text.ifBlank { "新消息" }.take(18)}",
-                                    )
-                                },
-                                replyRows = buildList {
-                                    if (pendingRequests > 0) add(Triple("好友申请", "user-round-plus", "$pendingRequests 条等待处理"))
-                                    unreadConversations.take(2).forEach { conv ->
-                                        add(Triple(conversationTitle(conv), "message-circle", conv.lastMessagePreview ?: "有新消息"))
-                                    }
-                                },
-                                advice = adviceItems.take(2),
-                                secondaryActions = when (shownType) {
-                                    HomeCardType.Schedule -> listOf("去聊天" to onOpenChats, "看动态" to onOpenMoments)
-                                    HomeCardType.Reply -> listOf("去处理" to onOpenChats, "全部已读" to { markAllRead() })
-                                    HomeCardType.Summary -> listOf("发动态" to { nav.push(Routes.MOMENT_COMPOSE) }, "看消息" to onOpenChats)
-                                    HomeCardType.Advice -> listOf("去消息" to onOpenChats, "添加好友" to { nav.push(Routes.CONTACT_REQUESTS) })
-                                    HomeCardType.Control -> listOf("通知设置" to { nav.push(Routes.SETTINGS_NOTIFICATIONS) }, "全部已读" to { markAllRead() })
-                                },
-                                onNotifyMessages = { graph.settings.setNotifyMessages(it) },
-                                onNotifySound = { graph.settings.setNotifySound(it) },
-                                onGroupDnd = { graph.settings.setGroupDnd(it) },
-                                onAdviceClick = { index -> adviceItems.getOrNull(index)?.onClick?.invoke() },
-                            )
-                        }
-                    }
-
-                    // 上排两枚浮动胶囊
-                    Row(
-                        modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        pillIndices.take(2).forEachIndexed { slot, index ->
-                            Box(
-                                modifier = Modifier.weight(1f).then(
-                                    if (slot == 0) Modifier.mochiGuideAnchor("home-pill") else Modifier,
-                                ),
-                            ) {
-                                MochiBlurCrossfade(
-                                    targetState = index,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    transition = pillTransition,
-                                ) { shown ->
-                                    HomePill(
-                                        index = shown,
-                                        summary = summaries[shown],
-                                        onClick = { selectCard(shown) },
-                                    )
-                                }
+                // 四枚浮动液态玻璃胶囊围绕主卡：上排两枚、主卡、下排两枚，互不重叠；胶囊用阴影 + 玻璃材质呈现悬浮层次
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    pillIndices.take(2).forEachIndexed { slot, index ->
+                        Box(
+                            modifier = Modifier.weight(1f).then(
+                                if (slot == 0) Modifier.mochiGuideAnchor("home-pill") else Modifier,
+                            ),
+                        ) {
+                            MochiBlurCrossfade(
+                                targetState = index,
+                                modifier = Modifier.fillMaxWidth(),
+                                transition = pillTransition,
+                            ) { shown ->
+                                HomePill(
+                                    index = shown,
+                                    summary = summaries[shown],
+                                    onClick = { selectCard(shown) },
+                                )
                             }
                         }
                     }
+                }
 
-                    // 下排两枚浮动胶囊
-                    Row(
-                        modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        pillIndices.drop(2).forEachIndexed { slot, index ->
-                            Box(modifier = Modifier.weight(1f)) {
-                                MochiBlurCrossfade(
-                                    targetState = index,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    transition = pillTransition,
-                                ) { shown ->
-                                    HomePill(
-                                        index = shown,
-                                        summary = summaries[shown],
-                                        onClick = { selectCard(shown) },
-                                    )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .mochiGuideAnchor("home-focus"),
+                ) {
+                    MochiBlurCrossfade(
+                        targetState = focusIndex,
+                        modifier = Modifier.fillMaxWidth(),
+                        transition = cardTransition,
+                        direction = slideDirection,
+                        contentAlignment = Alignment.TopCenter,
+                    ) { shownIndex ->
+                        val shownType = types[shownIndex]
+                        HomeFocusCard(
+                            type = shownType,
+                            positionLabel = "${shownIndex + 1} / ${types.size}",
+                            weekPoints = weekData.first,
+                            weekTotal = weekData.second,
+                            todayMessageCount = todayMessages.size,
+                            todayActivityCount = todayActivity.size,
+                            todayMomentCount = todayMoments,
+                            todayContactCount = todayContactsAdded,
+                            todaySent = todaySent,
+                            todayReceived = todayReceived,
+                            unreadCount = totalUnread,
+                            pendingRequests = pendingRequests,
+                            notifyMessages = settings.notifyMessages,
+                            notifySound = settings.notifySound,
+                            groupDnd = settings.groupDnd,
+                            activityRows = todayActivity.take(2).map { (conversation, lastMessage) ->
+                                Triple(
+                                    conversationTitle(conversation),
+                                    conversationIcon(conversation),
+                                    "${formatGroupStamp(lastMessage.createdAt)} · ${lastMessage.text.ifBlank { "新消息" }.take(18)}",
+                                )
+                            },
+                            replyRows = buildList {
+                                if (pendingRequests > 0) add(Triple("好友申请", "user-round-plus", "$pendingRequests 条等待处理"))
+                                unreadConversations.take(2).forEach { conv ->
+                                    add(Triple(conversationTitle(conv), "message-circle", conv.lastMessagePreview ?: "有新消息"))
                                 }
+                            },
+                            advice = adviceItems.take(2),
+                            secondaryActions = when (shownType) {
+                                HomeCardType.Schedule -> listOf("去聊天" to onOpenChats, "看动态" to onOpenMoments)
+                                HomeCardType.Reply -> listOf("去处理" to onOpenChats, "全部已读" to { markAllRead() })
+                                HomeCardType.Summary -> listOf("发动态" to { nav.push(Routes.MOMENT_COMPOSE) }, "看消息" to onOpenChats)
+                                HomeCardType.Advice -> listOf("去消息" to onOpenChats, "添加好友" to { nav.push(Routes.CONTACT_REQUESTS) })
+                                HomeCardType.Control -> listOf("通知设置" to { nav.push(Routes.SETTINGS_NOTIFICATIONS) }, "全部已读" to { markAllRead() })
+                            },
+                            onNotifyMessages = { graph.settings.setNotifyMessages(it) },
+                            onNotifySound = { graph.settings.setNotifySound(it) },
+                            onGroupDnd = { graph.settings.setGroupDnd(it) },
+                            onAdviceClick = { index -> adviceItems.getOrNull(index)?.onClick?.invoke() },
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    pillIndices.drop(2).forEachIndexed { slot, index ->
+                        Box(modifier = Modifier.weight(1f)) {
+                            MochiBlurCrossfade(
+                                targetState = index,
+                                modifier = Modifier.fillMaxWidth(),
+                                transition = pillTransition,
+                            ) { shown ->
+                                HomePill(
+                                    index = shown,
+                                    summary = summaries[shown],
+                                    onClick = { selectCard(shown) },
+                                )
                             }
                         }
                     }
@@ -496,9 +491,9 @@ private fun HomePill(
                 glow = Color.White.copy(alpha = 0.28f),
             ),
             cornerRadius = 24.dp,
-            minHeight = 64.dp,
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-            modifier = Modifier.fillMaxWidth().height(64.dp),
+            minHeight = 68.dp,
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+            modifier = Modifier.fillMaxWidth().height(68.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -575,7 +570,7 @@ private fun HomeFocusCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 44.dp, bottom = 44.dp),
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(

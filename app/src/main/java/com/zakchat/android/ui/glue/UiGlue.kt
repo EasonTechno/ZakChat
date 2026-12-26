@@ -242,11 +242,9 @@ fun initialsOf(name: String): String {
     val parts = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
     return if (parts.size >= 2) {
         (parts[0].take(1) + parts[1].take(1)).uppercase(Locale.getDefault())
-    } else if (trimmed.first().code <= 0x7F) {
-        trimmed.take(2).uppercase(Locale.getDefault())
     } else {
-        // 中文等非拉丁昵称取前两个字，与 mochi 官方头像组示例（「知夏」）一致
-        trimmed.take(2)
+        // 单字昵称：统一取首字符（中文取首字、英文取首字母大写），圆形头像里更干净
+        trimmed.take(1).uppercase(Locale.getDefault())
     }
 }
 

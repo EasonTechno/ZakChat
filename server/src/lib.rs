@@ -3,6 +3,7 @@ pub mod config;
 pub mod cursor;
 pub mod db;
 pub mod error;
+pub mod gateway;
 pub mod models;
 pub mod realtime;
 pub mod repos;

@@ -73,7 +73,8 @@ pub fn build_execution_runtime_with(
                 cli,
                 sandbox_jwt.clone(),
                 config.sandbox_gateway_url.clone(),
-            );
+            )
+            .with_proxy_url(Some(config.sandbox_proxy_url.clone()));
             Arc::new(PiReplyEngine::with_options(
                 Arc::new(adapter),
                 config.pi_timeout_ms,

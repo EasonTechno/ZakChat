@@ -538,6 +538,7 @@ impl ReplyWorker {
             recent_messages: recent,
             trigger_message: primary.message.clone(),
             group_reply_mode: vcontact.group_reply_mode,
+            network_allowlist: vcontact.network_allowlist.clone(),
         };
 
         let draft_run = VcRun {

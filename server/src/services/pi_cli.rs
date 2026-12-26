@@ -75,6 +75,9 @@ pub struct PiExecRequest {
     pub request_json: String,
     pub sandbox_token: String,
     pub gateway_url: String,
+    /// Optional forward proxy URL (`SANDBOX_PROXY_URL`); the per-run token is
+    /// embedded as Basic username so `curl`/agent tools inherit the whitelist.
+    pub proxy_url: Option<String>,
     pub timeout_ms: u64,
 }
 
@@ -444,6 +447,19 @@ impl PiCliExecutor for LocalPiCliExecutor {
     }
 }
 
+/// Injects the per-run sandbox token into the proxy URL as Basic username
+/// (`http://<token>@sandbox-gateway:3128`) so tools routed through the proxy
+/// authenticate without putting the token in persistent container config.
+fn proxy_url_with_token(proxy_url: Option<&str>, token: &str) -> Option<String> {
+    let raw = proxy_url?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut url = url::Url::parse(raw).ok()?;
+    url.set_username(token).ok()?;
+    Some(url.to_string())
+}
+
 /// Runs the configured CLI inside the contact's sandbox container via
 /// `docker exec -i` (container lifecycle is handled by `SandboxOrchestrator`).
 pub struct DockerExecPiExecutor {
@@ -491,7 +507,19 @@ impl PiCliExecutor for DockerExecPiExecutor {
             .arg("-e")
             .arg(format!("SANDBOX_TOKEN={}", exec.sandbox_token))
             .arg("-e")
-            .arg(format!("GATEWAY_URL={}", exec.gateway_url))
+            .arg(format!("GATEWAY_URL={}", exec.gateway_url));
+        if let Some(proxy_url) =
+            proxy_url_with_token(exec.proxy_url.as_deref(), &exec.sandbox_token)
+        {
+            command
+                .arg("-e")
+                .arg(format!("HTTP_PROXY={proxy_url}"))
+                .arg("-e")
+                .arg(format!("HTTPS_PROXY={proxy_url}"))
+                .arg("-e")
+                .arg("NO_PROXY=sandbox-gateway,localhost,127.0.0.1");
+        }
+        command
             .arg("-e")
             .arg("WORKSPACE=/workspace")
             .arg("-w")
@@ -520,6 +548,7 @@ pub struct AgentCliPiAdapter {
     cli: PiCliSpec,
     sandbox_jwt: SandboxJwtService,
     gateway_url: String,
+    proxy_url: Option<String>,
 }
 
 impl AgentCliPiAdapter {
@@ -534,7 +563,13 @@ impl AgentCliPiAdapter {
             cli,
             sandbox_jwt,
             gateway_url: gateway_url.into(),
+            proxy_url: None,
         }
+    }
+
+    pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
+        self.proxy_url = proxy_url.filter(|u| !u.trim().is_empty());
+        self
     }
 }
 
@@ -565,6 +600,7 @@ impl PiAdapter for AgentCliPiAdapter {
             request_json,
             sandbox_token,
             gateway_url: self.gateway_url.clone(),
+            proxy_url: self.proxy_url.clone(),
             timeout_ms: request.timeout_ms,
         };
         self.executor.execute(exec, &self.cli, events).await
@@ -717,6 +753,7 @@ mod tests {
             request_json: "{}".into(),
             sandbox_token: "tok".into(),
             gateway_url: "http://gw".into(),
+            proxy_url: None,
             timeout_ms: 5_000,
         };
         let result = LocalPiCliExecutor.execute(exec, &cli, tx).await.unwrap();
@@ -742,6 +779,7 @@ mod tests {
             request_json: "{}".into(),
             sandbox_token: "t".into(),
             gateway_url: "http://gw".into(),
+            proxy_url: None,
             timeout_ms: 1_000,
         };
         let err = LocalPiCliExecutor
@@ -766,6 +804,7 @@ mod tests {
             request_json: "{}".into(),
             sandbox_token: "t".into(),
             gateway_url: "http://gw".into(),
+            proxy_url: None,
             timeout_ms: 2_000,
         };
         let result = LocalPiCliExecutor.execute(exec, &cli, tx).await.unwrap();
@@ -790,6 +829,7 @@ mod tests {
             request_json: "{}".into(),
             sandbox_token: "t".into(),
             gateway_url: "http://gw".into(),
+            proxy_url: None,
             timeout_ms: 2_000,
         };
         let err = LocalPiCliExecutor
@@ -814,6 +854,7 @@ mod tests {
             request_json: "{}".into(),
             sandbox_token: "t".into(),
             gateway_url: "http://gw".into(),
+            proxy_url: None,
             timeout_ms: 200,
         };
         let err = LocalPiCliExecutor

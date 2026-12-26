@@ -146,6 +146,9 @@ pub struct ReplyContext {
     pub recent_messages: Vec<Message>,
     pub trigger_message: Message,
     pub group_reply_mode: crate::models::group::GroupReplyMode,
+    /// Per-contact `virtual_contacts.network_allowlist` (merged into the
+    /// short-lived SANDBOX_TOKEN claims).
+    pub network_allowlist: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

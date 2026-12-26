@@ -80,6 +80,7 @@ pub struct Config {
     pub sandbox_image: String,
     pub sandbox_network: String,
     pub sandbox_gateway_url: String,
+    pub sandbox_proxy_url: String,
     pub sandbox_jwt_secret: String,
     pub sandbox_token_ttl_secs: i64,
     pub sandbox_exec_timeout_ms: u64,
@@ -199,6 +200,8 @@ impl Config {
             opt(vars, "SANDBOX_NETWORK").unwrap_or_else(|| "zakchat_sandbox".into());
         let sandbox_gateway_url = opt(vars, "SANDBOX_GATEWAY_URL")
             .unwrap_or_else(|| "http://sandbox-gateway:8090".into());
+        let sandbox_proxy_url =
+            opt(vars, "SANDBOX_PROXY_URL").unwrap_or_else(|| "http://sandbox-gateway:3128".into());
         let sandbox_jwt_secret =
             opt(vars, "SANDBOX_JWT_SECRET").unwrap_or_else(|| format!("sandbox-{jwt_secret}"));
         if sandbox_jwt_secret.len() < 32 {
@@ -297,6 +300,7 @@ impl Config {
             sandbox_image,
             sandbox_network,
             sandbox_gateway_url,
+            sandbox_proxy_url,
             sandbox_jwt_secret,
             sandbox_token_ttl_secs,
             sandbox_exec_timeout_ms,

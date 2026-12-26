@@ -112,6 +112,15 @@ impl PiRunRequest {
                 .cloned()
                 .collect()
         };
+        let mut network_allowlist: Vec<String> = context
+            .network_allowlist
+            .iter()
+            .chain(network_allowlist.iter())
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        network_allowlist.sort();
+        network_allowlist.dedup();
         let memories = context
             .memories
             .iter()
@@ -487,6 +496,7 @@ mod tests {
             recent_messages: vec![trigger.clone()],
             trigger_message: trigger,
             group_reply_mode: GroupReplyMode::MentionOnly,
+            network_allowlist: Vec::new(),
         }
     }
 

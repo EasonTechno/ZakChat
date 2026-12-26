@@ -68,7 +68,7 @@ app/src/main/java/com/zakchat/android/
 │                                接口 + Local* 本地实现（StateFlow + SQLite 写穿）
 ├── domain/VirtualContactEngine.kt  本地规则自动回复 + 代它说话（impersonation）
 └── ui/
-    ├── ZakChatApp.kt            MochiTheme + mochiGlassMaterials + MochiPrivacyScreen + MochiNavHost + MochiTabScaffold
+    ├── ZakChatApp.kt            MochiTheme（外观/种子色/液态玻璃开关）+ MochiPrivacyScreen + MochiNavHost + MochiTabScaffold
     ├── glue/UiGlue.kt           Routes / 本地图片解码接线（BitmapFactory→ImageBitmap）/ 时间与字节格式化
     └── screens/                 全部页面
 ```
@@ -112,6 +112,9 @@ app/src/main/java/com/zakchat/android/
 - **G3 附件 tray**：使用发布组件 `MochiListSection` + `MochiListRow`（相册/图片/拍摄/文件），未复制官方 demo 的私有 `ComposerAttachmentGrid`。
 - **G5 语音消息**：按 G5「不做，不出现入口」处理——`MochiComposerBar` 未放语音按钮，气泡仍保留 Voice 类型渲染（兼容未来历史数据）。
 - **G8 文件预览**：文件消息显示文件名/大小（`MochiLucideIcon("file-text")`）；不自建预览器。
-- **主题材质**：根 `MochiTheme(controller, materials = mochiGlassMaterials())`（API 33+ AGSL 液态玻璃，低版本自动回退），`MochiPrivacyScreen` 保护后台切换，`ProvideMochiOverscroll` + `ProvideMochiTextToolbar` 根级接线；顶栏 `MochiTitleBar` 带 backdrop 采样。
+- **主题材质**：根 `MochiTheme(controller, materials = …)` 默认使用实色材质（与官方 demo 默认 `glass=false` 一致，保留 G2 连续圆角、弹簧转场、列表项动画、`MochiToast`/`MochiDialog`/`MochiSheet` 动效与 `MochiTabs` morph）；在「我的 → 外观 → 材质 → 液态玻璃」开启后切换为 `mochiGlassMaterials()`（API 33+ AGSL 液态玻璃，低版本自动回退）。模拟器 SwiftShader 渲染 AGSL 会在 HWUI RenderThread 触发 SIGSEGV，因此 `ZakChatApp` 检测到模拟器时强制实色回退；真机硬件 GPU 可开启。`MochiPrivacyScreen` 保护后台切换，`ProvideMochiOverscroll` + `ProvideMochiTextToolbar` 根级接线；顶栏 `MochiTitleBar` 带 backdrop 采样。
 - **未使用 `mochi-nav-typed`**：路由为 `MochiNavHost` 字符串路由（mochi-compose 自带），未引入 `kotlinx-serialization`；如需要可后续切换为 typed routes。
-- **深色/浅色/跟随系统**：外观页三张 `MochiSelectFrame` 实时 `MochiMiniature` 预览；真实切换由根 `ThemeController.colorSchemeMode`（Monet 模式）+ 种子色生效。
+- **深色/浅色/跟随系统**：外观页三张 `MochiSelectFrame` 实时 `MochiMiniature` 预览；真实切换由根 `ThemeController.colorSchemeMode`（Monet 模式）+ 种子色生效；已实机验证切到「深色」后全应用即时切换并带颜色动画。
+- **验证记录（emulator-5554，API 35）**：安装 `ZakChat-debug.apk` 后实测通过：四 Tab 切换与滚动收起/展开、新建虚拟联系人（表单校验/开关/回复风格）、资料页四个 Tab（策略/记忆/日志）、自动回复（本地规则 + AI 记忆 + 活动日志）、群聊创建 + 系统消息 + `@` 提及候选 + 群内自动回复、长按消息 `MochiContextMenu`（复制/引用/转发/撤回/删除）、附件 tray、朋友圈发布 + 点赞 + 评论、外观页三预览卡 + 深色切换 + 液态玻璃开关、`MochiCardStack` 数据卡、`MochiBarChart` 近 7 天统计、组件展示页（按钮/Chip/Segmented/Switch/Stepper/输入/反馈等）。截图存于 `~/orca-artifacts/zakchat-p1/`（工作区外）。
+- **已知限制**：`MochiIndexBar` 在联系人页为「按字母筛选」（而非滚动定位）；`MochiComposerBar` 发送按钮在键盘弹起时随 IME 位置上移；系统相册/文件选择器导入并在 `MochiComposerBar` 生成附件 chip 已实测，但模拟器相册为空，多图 `MochiCarousel` + `MochiLightbox` 的真实图片消息与朋友圈多图网格未在模拟器走完（逻辑与聊天附件共用 `MediaRepository`，带图片时由 `MochiEditableGrid`/`MochiLightbox` 承载）。
+- `./gradlew lintDebug`：**0 errors / 15 warnings**（仅依赖版本、GradleDependency、5 条 `MochiDefaultClickable` 提示等；`MochiDotJoinedText` 等 mochi lint 已清零）；无 `androidx.compose.material3` / `material.icons` / 其它 UI 库引用。

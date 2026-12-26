@@ -2,8 +2,10 @@
 
 pub mod auth;
 pub mod conversation;
+pub mod email_code;
 pub mod friend;
 pub mod group;
+pub mod mail;
 pub mod media;
 pub mod message;
 pub mod moment;

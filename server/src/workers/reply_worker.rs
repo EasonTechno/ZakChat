@@ -540,8 +540,15 @@ impl ReplyWorker {
             requester_id: primary_sender_id,
             conversation_id: conversation.id,
             group_id: conversation.group_id,
+            virtual_contact_name: vuser.display_name.clone(),
             persona: vcontact.persona.clone(),
-            distilled_persona: vcontact.distilled_persona.clone(),
+            distilled_persona: vcontact
+                .distilled_persona
+                .as_deref()
+                .map(|raw| {
+                    crate::models::persona::render_distilled_persona_text(raw, &vuser.display_name)
+                })
+                .filter(|text| !text.trim().is_empty()),
             memories,
             policy: primary_policy,
             tools,

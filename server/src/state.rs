@@ -8,6 +8,7 @@ use crate::auth::JwtService;
 use crate::config::Config;
 use crate::realtime::{RealtimeTransport, WsHub};
 use crate::repos::Repos;
+use crate::services::ai::AiService;
 use crate::services::mail::EmailSender;
 use crate::services::reply::{ReplyEngine, ToolRegistry};
 use crate::services::sandbox::SandboxOrchestrator;
@@ -35,6 +36,8 @@ pub struct AppState {
     pub sandbox_jwt: SandboxJwtService,
     /// Transactional email sender (Resend in production; fake in tests).
     pub email_sender: Arc<dyn EmailSender>,
+    /// User-level BYOK AI service (encrypted keys, LLM client, suggestions).
+    pub ai: Arc<AiService>,
 }
 
 impl AppState {
@@ -59,6 +62,7 @@ impl AppState {
             &config.im_jwt_secret,
             config.access_token_ttl_secs,
         );
+        let ai = Arc::new(AiService::from_config(&config, repos.clone()));
         Self {
             config,
             repos,
@@ -74,6 +78,7 @@ impl AppState {
             contact_lock,
             sandbox_jwt,
             email_sender,
+            ai,
         }
     }
 }

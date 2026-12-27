@@ -4,6 +4,7 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::models::group::GroupReplyMode;
+use crate::models::persona::PersonaView;
 use crate::models::user::UserSummary;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
@@ -107,6 +108,24 @@ pub struct PersonaDistillation {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// `manual` (API triggered) or `auto` (debounced after new messages).
+    pub trigger_source: String,
+    /// LLM provider/model used for this distillation (None when failed before a call).
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    /// Number of LLM attempts made (invalid-output retry increments this).
+    pub attempt_count: i32,
+}
+
+/// Row of `vc_persona_distill_jobs`: debounced per-contact automatic
+/// re-distillation queue (`due_at` resets on every new message).
+#[derive(Debug, Clone, FromRow)]
+pub struct PersonaDistillJob {
+    pub contact_id: Uuid,
+    pub owner_id: Uuid,
+    pub due_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
@@ -288,6 +307,9 @@ pub struct VirtualContactView {
     pub owner_id: Option<Uuid>,
     pub persona: Option<String>,
     pub distilled_persona: Option<String>,
+    /// Structured 7-dim view of `distilled_persona` (owner only; None for
+    /// legacy plain-text distillation results).
+    pub distilled_persona_data: Option<PersonaView>,
     pub tagline: String,
     pub greeting: String,
     pub group_reply_mode: GroupReplyMode,
@@ -439,8 +461,15 @@ pub struct DistillationView {
     pub requested_by: Uuid,
     pub mode: String,
     pub status: DistillationStatus,
+    pub trigger_source: String,
     pub message_count: i32,
     pub result_persona: Option<String>,
+    /// Structured 7-dim persona (dims + labels + summary + catchphrases + topics
+    /// + quirks + source_version) parsed from `result_persona`.
+    pub persona: Option<PersonaView>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub attempt_count: i32,
     pub error_code: Option<String>,
     pub applied_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -450,14 +479,24 @@ pub struct DistillationView {
 
 impl From<&PersonaDistillation> for DistillationView {
     fn from(d: &PersonaDistillation) -> Self {
+        let persona = d
+            .result_persona
+            .as_deref()
+            .and_then(|raw| crate::models::persona::parse_stored_persona(raw, ""))
+            .map(|p| PersonaView::from(&p));
         Self {
             id: d.id,
             contact_id: d.contact_id,
             requested_by: d.requested_by,
             mode: d.mode.clone(),
             status: d.status,
+            trigger_source: d.trigger_source.clone(),
             message_count: d.message_count,
             result_persona: d.result_persona.clone(),
+            persona,
+            provider: d.provider.clone(),
+            model: d.model.clone(),
+            attempt_count: d.attempt_count,
             error_code: d.error_code.clone(),
             applied_at: d.applied_at,
             created_at: d.created_at,
@@ -477,6 +516,9 @@ pub struct DistillationListResponse {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateDistillationRequest {
     pub mode: Option<String>,
+    /// Force an immediate fresh distillation (cancels any pending auto job).
+    #[serde(default)]
+    pub force: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

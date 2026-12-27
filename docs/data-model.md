@@ -33,6 +33,8 @@ erDiagram
     users ||--o{ virtual_contact_policies : "policy of contact"
     users ||--o{ memories : "global memory of contact"
     users ||--o{ persona_distillations : "distills"
+    users ||--o| user_ai_settings : "byok ai config"
+    users ||--o{ vc_persona_distill_jobs : "distill debounce"
     users ||--o{ vc_triggers : "trigger for contact"
     messages ||--o{ vc_triggers : "triggered by"
     users ||--o{ vc_runs : "runs for contact"
@@ -209,6 +211,25 @@ CREATE TABLE email_codes (
 CREATE INDEX email_codes_lookup_idx  ON email_codes (email, purpose, created_at DESC, id DESC);
 CREATE INDEX email_codes_rate_idx    ON email_codes (email, created_at DESC);
 CREATE INDEX email_codes_ip_rate_idx ON email_codes (ip, created_at DESC) WHERE ip IS NOT NULL;
+```
+
+**user_ai_settings（0.1.3，migration `20261227000001_ai_byok_and_persona.sql`）**：用户级 BYOK 统一 AI 配置（一次配置，智能建议 / 虚拟联系人回复 / 人格蒸馏共用），主键 `user_id` 一人一行（仅真人账号；虚拟联系人不可登录）。`api_key_encrypted` 为 AES-256-GCM 密文（`v1:<base64(nonce)>:<base64(ciphertext+tag)>`，随机 12 字节 nonce，密钥由私有环境变量 `AI_CONFIG_SECRET` ≥32 字符经 SHA-256 派生；未配置时拒绝保存返回 503 `ai_config_secret_not_configured`）；`api_key_last4` 仅用于掩码展示；API/日志/错误永不含明文或密文 key。
+
+```sql
+-- 3.1.6 user_ai_settings：用户级 BYOK AI 配置（AES-256-GCM 加密存储）
+CREATE TABLE user_ai_settings (
+  user_id           uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  provider          text NOT NULL CHECK (provider IN ('openai', 'anthropic', 'deepseek', 'openrouter', 'custom')),
+  base_url          text CHECK (base_url IS NULL OR char_length(base_url) <= 512),
+  model             text NOT NULL CHECK (char_length(model) BETWEEN 1 AND 128),
+  api_key_encrypted text NOT NULL CHECK (char_length(api_key_encrypted) >= 16),
+  api_key_last4     text NOT NULL CHECK (char_length(api_key_last4) BETWEEN 1 AND 8),
+  key_version       smallint NOT NULL DEFAULT 1 CHECK (key_version >= 1),
+  created_at        timestamptz NOT NULL DEFAULT now(),
+  updated_at        timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT user_ai_settings_custom_url CHECK (provider <> 'custom' OR base_url IS NOT NULL)
+);
+```
 
 ### 3.2 好友与群组
 
@@ -428,7 +449,7 @@ CREATE INDEX moment_comments_moment_idx ON moment_comments (moment_id, created_a
 CREATE TABLE virtual_contacts (
   user_id           uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   persona           text NOT NULL CHECK (char_length(persona) BETWEEN 1 AND 8000),
-  distilled_persona text CHECK (distilled_persona IS NULL OR char_length(distilled_persona) <= 4000),
+  distilled_persona text CHECK (distilled_persona IS NULL OR char_length(distilled_persona) <= 4000), -- 0.1.3: 七维人格 JSON 文本（immortal-skill）；手工 persona 不变
   tagline           text NOT NULL DEFAULT '' CHECK (char_length(tagline) <= 80),
   greeting          text NOT NULL DEFAULT '' CHECK (char_length(greeting) <= 500),
   group_reply_mode  vc_group_reply_mode NOT NULL DEFAULT 'mention_only',
@@ -502,9 +523,24 @@ CREATE TABLE persona_distillations (
   applied_by     uuid REFERENCES users(id),
   created_at     timestamptz NOT NULL DEFAULT now(),
   started_at     timestamptz,
-  finished_at    timestamptz
+  finished_at    timestamptz,
+  trigger_source text NOT NULL DEFAULT 'manual' CHECK (trigger_source IN ('manual', 'auto')), -- 0.1.3：手动/新消息去抖自动
+  provider       text,                            -- 0.1.3：本次蒸馏使用的 BYOK provider
+  model          text,                            -- 0.1.3：本次蒸馏使用的模型
+  attempt_count  integer NOT NULL DEFAULT 0 CHECK (attempt_count >= 0) -- 0.1.3：LLM 尝试次数（脏输出重试）
 );
 CREATE INDEX persona_distillations_contact_idx ON persona_distillations (contact_id, created_at DESC);
+CREATE INDEX persona_distillations_contact_status_idx ON persona_distillations (contact_id, status, created_at DESC);
+
+-- 3.5.4.1 vc_persona_distill_jobs：每条新消息落库后按联系人 15s 去抖的自动重蒸馏队列
+CREATE TABLE vc_persona_distill_jobs (
+  contact_id uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  owner_id   uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  due_at     timestamptz NOT NULL,                -- 最近一条新消息时间 + DISTILL_DEBOUNCE_MS（默认 15000ms）
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX vc_persona_distill_jobs_due_idx ON vc_persona_distill_jobs (due_at);
 
 -- 3.5.5 vc_runs：一次 AI 推理（每个联系人同一时刻最多一个 running，DB 唯一索引兜底）
 CREATE TABLE vc_runs (
@@ -709,6 +745,8 @@ ALTER TABLE users
 | 记忆全局检索 | `SELECT id, content, source, importance FROM memories WHERE contact_id=$1 ORDER BY (embedding IS NULL) ASC, embedding <=> $2 ASC LIMIT 12`；无向量降级 `ORDER BY importance DESC, created_at DESC LIMIT 12` | `memories_contact_created_idx` / `memories_embedding_hnsw_idx` |
 | 记忆去重 | `INSERT ... ON CONFLICT (contact_id, content_hash) DO NOTHING` | `memories_contact_hash_key` |
 | 蒸馏语料 | `SELECT content FROM messages WHERE sender_id=$1 AND source='impersonation' AND actor_id=$2 AND content_type='text' AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 200` | `messages_impersonation_idx` |
+| 自动蒸馏去抖队列 | `DELETE FROM vc_persona_distill_jobs WHERE due_at <= now() ORDER BY due_at ASC LIMIT $n FOR UPDATE SKIP LOCKED RETURNING ...` | `vc_persona_distill_jobs_due_idx` |
+| 用户 BYOK 配置 | `SELECT ... FROM user_ai_settings WHERE user_id=$1`；保存 `INSERT ... ON CONFLICT (user_id) DO UPDATE` | `user_ai_settings` PK |
 | 待处理触发（兜底扫表） | `WHERE status='queued' AND created_at < now() - interval '5 seconds' ORDER BY created_at ASC LIMIT 100` | `vc_triggers_queued_idx` |
 | 我的 Run 列表 | `WHERE contact_id=$1 ORDER BY created_at DESC, id DESC`（keyset 分页） | `vc_runs_contact_created_idx` |
 | 思考日志分页 | `WHERE run_id=$1 AND seq > $after_seq ORDER BY seq ASC`（可加 `kind = ANY($kinds)`） | `vc_run_events` PK / `vc_run_events_run_kind_idx` |
@@ -750,12 +788,15 @@ ALTER TABLE users
 | AI 回复写回（worker） | 二次策略校验 → `INSERT messages(source='ai', client_msg_id=run_id)`（冲突则复用已有）→ `UPDATE conversations.last_seq/...` → `INSERT sync_events(message.new)` → `UPDATE vc_runs(succeeded, output_message_id, tokens, finished_at)` → `UPDATE vc_triggers(succeeded, run_id)` → `UPDATE sandbox_sessions.last_active_at` | 实时 outbox；`XADD zakchat:vc:memory` |
 | Run 领取（防并发） | `INSERT vc_runs(status='running')`（`vc_runs_one_running_per_contact` 冲突则延迟重试） | Redis 锁 `vc:lock:{contact_id}` 为第一道保护 |
 | 记忆清空 | `DELETE FROM memories WHERE contact_id=$1 [AND source=$2] RETURNING id` → `INSERT vc_audit_logs(memory_clear)` → `sync_events(virtual_contact.memory.updated → owner)` | 写 Redis `vc:memory:cleared:{contact_id}=cleared_at`，通知抽取 worker 丢弃旧 Run |
+| BYOK 配置保存 | `INSERT INTO user_ai_settings ... ON CONFLICT (user_id) DO UPDATE`（`api_key_encrypted` 密文 + `api_key_last4`） | 请求内完成 AES-256-GCM 加密；明文 key 仅在内存中用于一次模型调用 |
+| 新消息触发自动蒸馏（去抖） | 消息落库提交后 `INSERT INTO vc_persona_distill_jobs ... ON CONFLICT (contact_id) DO UPDATE SET due_at=now()+debounce`（best-effort，失败仅告警不阻塞发消息） | 到点由 `DistillationWorker` 领取并创建 `trigger_source='auto'`、`mode='apply'` 的 `persona_distillations` |
+| 蒸馏成功/应用 | `UPDATE persona_distillations(status='succeeded', result_persona=七维 JSON, provider, model, attempt_count, finished_at)`；`mode='apply'` 时 `UPDATE virtual_contacts.distilled_persona` + `applied_at/by` + `vc_audit_logs` + `sync_events` | 失败记录 `status='failed', error_code` 且**不修改** `virtual_contacts.distilled_persona`（保留旧人格） |
 | 隔离级别 | 默认 `READ COMMITTED`；`/sync/bootstrap` 与资料快照用 `REPEATABLE READ`；`seq` 分配依赖 `UPDATE ... RETURNING` 行锁；Run 写回与撤回以 `SELECT ... FOR UPDATE` 校验触发消息状态 | — |
 
 ## 7. 迁移与容量
 
 - 迁移文件命名：`server/migrations/0001_init.sql`（本文件 §2–§3 全量 DDL，按 §3.7 末尾顺序建表）、后续按功能 `NNNN_<slug>.sql`；CI 在空库重放全部迁移并跑 `sqlx prepare` 校验。
-- 现有迁移：`20261226000001_init.sql`（26 表/20 ENUM）、`20261226000002_p2_runtime.sql`（`vc_triggers.available_at` 与索引）、`20261226000003_email_auth.sql`（email/avatar_url 兼容、约束与索引修复）、`20261226000004_email_codes.sql`（`email_code_purpose` ENUM 与 `email_codes` 表/索引）、`20261226000005_zak_id_and_vc_auto_accept.sql`（`users.zak_id` 重命名 + `virtual_contact_policies.auto_accept_friends`）；均已包含在本仓库，空库按版本顺序执行（当前共 27 张业务表 + `_sqlx_migrations`）。
+- 现有迁移：`20261226000001_init.sql`（26 表/20 ENUM）、`20261226000002_p2_runtime.sql`（`vc_triggers.available_at` 与索引）、`20261226000003_email_auth.sql`（email/avatar_url 兼容、约束与索引修复）、`20261226000004_email_codes.sql`（`email_code_purpose` ENUM 与 `email_codes` 表/索引）、`20261226000005_zak_id_and_vc_auto_accept.sql`（`users.zak_id` 重命名 + `virtual_contact_policies.auto_accept_friends`）、`20261227000001_ai_byok_and_persona.sql`（`user_ai_settings`、`persona_distillations` 扩展 `trigger_source/provider/model/attempt_count`、`vc_persona_distill_jobs` 去抖队列）；均已包含在本仓库，空库按版本顺序执行（当前共 29 张业务表 + `_sqlx_migrations` = 30 张表）。
 - 分区评估：`sync_events`、`sandbox_logs`、`vc_run_events` 增长最快；P3 前单表 + 清理任务足够（预估 100 DAU、50 条消息/人/日 → `sync_events` 约 1.5 万行/日，30 天约 45 万行）；超过 5000 万行时按 `created_at` 月度分区。
 - `memories.embedding` 维度：当前 `VECTOR(1536)`；若供应商 embedding 维度不同（1024/3072 等），在 P2 开工前按选定模型调整迁移，并增加 `embedding_model text` 记录维度来源，检索时按当前模型过滤。**待 owner 确认模型后定稿**。
 - `pg_trgm` 仅用于 `users.display_name` 模糊搜索；消息/朋友圈全文检索不在 P0–P3 范围。

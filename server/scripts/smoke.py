@@ -94,8 +94,19 @@ for _ in range(40):
     s,dis,_=call('GET',f'/api/v1/virtual-contacts/{vid}/persona/distillations/{dis["id"]}',at)
     if s==200 and dis.get('status') in ('succeeded','failed'): break
     time.sleep(0.25)
-expect(s==200 and dis['status']=='succeeded' and dis['message_count']==3 and 'jasmine tea' in dis['result_persona'],'async distill succeeded',(s,dis))
-applied=req_json('POST',f'/api/v1/virtual-contacts/{vid}/persona/distillations/{dis["id"]}/apply',at,{'mode':'replace'},200); expect(applied['distilled_persona']==dis['result_persona'],'apply distill',applied)
+# No BYOK key configured yet -> LLM distillation must fail explicitly (no fake persona).
+expect(s==200 and dis['status']=='failed' and dis['message_count']==3 and dis.get('error_code')=='ai_not_configured' and dis.get('result_persona') is None,'async distill fails without ai key',(s,dis))
+s,b,_=call('POST',f'/api/v1/virtual-contacts/{vid}/persona/distillations/{dis["id"]}/apply',at,{'mode':'replace'}); expect(s==409 and b['error']['code']=='distillation_not_ready','apply failed distill rejected',(s,b))
+# BYOK unified AI config smoke (no real paid model call).
+s,cfg,_=call('GET','/api/v1/me/ai-config',at); expect(s==200 and cfg['configured']==False and cfg['has_key']==False,'ai config empty',(s,cfg))
+s,sug,_=call('POST','/api/v1/ai/suggestions',at,{}); expect(s==200 and sug['status']=='ai_not_configured' and sug['degraded'] and sug['items']==[],'suggestions no key',(s,sug))
+s,c,_=call('PUT','/api/v1/me/ai-config',at,{'provider':'custom','base_url':'http://127.0.0.1:9/v1','model':'smoke-model','api_key':'sk-smoke-secret-abcd1234'}); expect(s==200 and c['has_key'] and c['api_key_last4']=='1234' and 'sk-smoke-secret' not in json.dumps(c) and 'api_key_encrypted' not in json.dumps(c),'ai config save masked',(s,c))
+s,c2,_=call('GET','/api/v1/me/ai-config',at); expect(s==200 and c2['configured'] and c2['api_key_last4']=='1234' and 'sk-smoke-secret' not in json.dumps(c2),'ai config get masked',(s,c2))
+s,t,_=call('POST','/api/v1/me/ai-config/test',at); expect(s==200 and t.get('ok')==False and t.get('code') and 'sk-smoke-secret' not in json.dumps(t),'ai config test friendly failure',(s,t))
+s,sug,_=call('POST','/api/v1/ai/suggestions',at,{'refresh':True}); expect(s==200 and sug['status']=='ai_error' and sug['degraded'] and sug['items']==[],'suggestions degraded on provider failure',(s,sug))
+s,_,_=call('DELETE','/api/v1/me/ai-config',at); expect(s==204,'ai config delete',s)
+s,sug,_=call('POST','/api/v1/ai/suggestions',at,{}); expect(s==200 and sug['status']=='ai_not_configured','suggestions no key after delete',(s,sug))
+print('PASS BYOK config/test/suggestions smoke')
 # non-owner 403 not_virtual_owner
 s,b,h=call('GET',f'/api/v1/virtual-contacts/{vid}/memories',bt); expect(s==403 and b['error']['code']=='not_virtual_owner' and b['error']['request_id'] and h.get('x-request-id')==b['error']['request_id'],'not_virtual_owner',(s,b))
 # trigger: bob sends to virtual (direct conv bob-virtual) -> queued then worker stub (running in server) marks skipped

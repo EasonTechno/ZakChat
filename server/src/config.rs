@@ -56,6 +56,17 @@ pub struct Config {
     /// Resend API endpoint (`RESEND_API_URL`, override for mock tests).
     pub resend_api_url: String,
 
+    /// AES-256-GCM master secret for encrypting user BYOK API keys
+    /// (`AI_CONFIG_SECRET`, >=32 chars). Missing = saving a key is rejected.
+    pub ai_config_secret: Option<String>,
+    /// Timeout for unified LLM calls (suggestions / BYOK replies / distillation).
+    pub ai_request_timeout_ms: u64,
+    /// Short-lived in-memory cache for AI suggestions per user (0 = disabled).
+    pub ai_suggestions_cache_secs: u64,
+    /// Virtual contact reply engine: `auto` (byok for stub runner, pi otherwise),
+    /// `byok` (host-side BYOK LLM), `pi` (agent CLI sandbox) or `stub`.
+    pub reply_engine: String,
+
     /// Optional Redis for P2 execution queues (`zakchat:vc:trigger`, `zakchat:vc:distill`)
     /// and the per-contact distributed lock. Empty = process-local fallback.
     pub redis_url: Option<String>,
@@ -80,6 +91,10 @@ pub struct Config {
     pub distill_poll_interval_ms: u64,
     pub distill_batch_size: i64,
     pub distill_lock_timeout_secs: i64,
+    /// Debounce window (ms) for auto re-distillation after new messages (~15s).
+    pub distill_debounce_ms: u64,
+    /// Max LLM attempts within one distillation task (invalid-output retry).
+    pub distill_max_attempts: u32,
 
     pub max_upload_size_bytes: i64,
     pub message_recall_window_secs: i64,
@@ -212,6 +227,21 @@ impl Config {
         if !(resend_api_url.starts_with("http://") || resend_api_url.starts_with("https://")) {
             bail!("RESEND_API_URL must be an http(s) URL");
         }
+        let ai_config_secret = opt(vars, "AI_CONFIG_SECRET");
+        if let Some(secret) = &ai_config_secret {
+            if secret.len() < 32 {
+                bail!("AI_CONFIG_SECRET must be at least 32 characters long");
+            }
+        }
+        let ai_request_timeout_ms = parse_or(vars, "AI_REQUEST_TIMEOUT_MS", 20_000u64)?;
+        if !(1_000..=120_000).contains(&ai_request_timeout_ms) {
+            bail!("AI_REQUEST_TIMEOUT_MS must be between 1000 and 120000");
+        }
+        let ai_suggestions_cache_secs = parse_or(vars, "AI_SUGGESTIONS_CACHE_SECS", 120u64)?;
+        let reply_engine = opt(vars, "REPLY_ENGINE").unwrap_or_else(|| "auto".to_string());
+        if !matches!(reply_engine.as_str(), "auto" | "byok" | "pi" | "stub") {
+            bail!("REPLY_ENGINE must be auto, byok, pi or stub");
+        }
         let reply_worker_enabled = parse_bool_or(vars, "REPLY_WORKER_ENABLED", true)?;
         let reply_poll_interval_ms = parse_or(vars, "REPLY_POLL_INTERVAL_MS", 500u64)?;
         let reply_batch_size = parse_or(vars, "REPLY_BATCH_SIZE", 10i64)?;
@@ -228,6 +258,11 @@ impl Config {
         let distill_poll_interval_ms = parse_or(vars, "DISTILL_POLL_INTERVAL_MS", 500u64)?;
         let distill_batch_size = parse_or(vars, "DISTILL_BATCH_SIZE", 5i64)?;
         let distill_lock_timeout_secs = parse_or(vars, "DISTILL_LOCK_TIMEOUT_SECS", 120i64)?;
+        let distill_debounce_ms = parse_or(vars, "DISTILL_DEBOUNCE_MS", 15_000u64)?;
+        let distill_max_attempts = parse_or(vars, "DISTILL_MAX_ATTEMPTS", 2u32)?;
+        if !(1..=5).contains(&distill_max_attempts) {
+            bail!("DISTILL_MAX_ATTEMPTS must be between 1 and 5");
+        }
 
         let max_upload_size_bytes = parse_or(vars, "MAX_UPLOAD_SIZE_BYTES", 104_857_600i64)?;
         let message_recall_window_secs = parse_or(vars, "MESSAGE_RECALL_WINDOW_SECS", 120i64)?;
@@ -326,6 +361,10 @@ impl Config {
             resend_api_key,
             mail_from,
             resend_api_url,
+            ai_config_secret,
+            ai_request_timeout_ms,
+            ai_suggestions_cache_secs,
+            reply_engine,
             reply_worker_enabled,
             reply_poll_interval_ms,
             reply_batch_size,
@@ -341,6 +380,8 @@ impl Config {
             distill_poll_interval_ms,
             distill_batch_size,
             distill_lock_timeout_secs,
+            distill_debounce_ms,
+            distill_max_attempts,
             max_upload_size_bytes,
             message_recall_window_secs,
             sync_events_retention_days,
@@ -415,6 +456,10 @@ impl Config {
             "zakchat-test-sandbox-secret-0123456789".to_string(),
         );
         vars.insert("MAIL_ENABLED".to_string(), "false".to_string());
+        vars.insert(
+            "AI_CONFIG_SECRET".to_string(),
+            "zakchat-test-ai-config-secret-0123456789abcdef".to_string(),
+        );
         vars.insert(
             "REGISTER_GRANTS_ELITE".to_string(),
             if register_grants_elite {

@@ -473,6 +473,7 @@ mod tests {
             progress: None,
             trigger_id: Uuid::new_v4(),
             virtual_contact_id: Uuid::new_v4(),
+            virtual_contact_name: "Mochi".into(),
             owner_id: Uuid::new_v4(),
             requester_id: Uuid::new_v4(),
             conversation_id: conv,

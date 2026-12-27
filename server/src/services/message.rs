@@ -302,6 +302,21 @@ pub async fn persist_outgoing(
     );
     state.repos.sync.append_events(&[event], input.now).await?;
     publish_realtime(state, &recipients, "message.new", payload, input.now).await;
+    // Debounced auto persona re-distillation: best-effort, never blocks/fails
+    // message sending. Only `user` / `impersonation` messages schedule jobs
+    // (AI replies are excluded to avoid self-reinforcement).
+    let member_ids: Vec<Uuid> = input.active_members.iter().map(|m| m.user_id).collect();
+    if let Err(err) = crate::services::persona::schedule_auto_distill_for_message(
+        &state.repos,
+        state.config.distill_debounce_ms,
+        &member_ids,
+        &saved,
+        input.now,
+    )
+    .await
+    {
+        tracing::warn!(error = %err, message_id = %saved.id, "failed to schedule auto persona distillation");
+    }
     Ok((saved, view, true, recipients))
 }
 

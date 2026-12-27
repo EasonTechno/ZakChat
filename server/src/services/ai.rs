@@ -1,0 +1,1343 @@
+//! User-level BYOK AI service: encrypted API key storage (AES-256-GCM),
+//! provider presets (OpenAI-compatible + Anthropic Messages), unified
+//! `LlmClient`, smart suggestions, and the host-side BYOK reply engine.
+//!
+//! Secrets never leave the process: plaintext keys are only held in memory for
+//! the duration of an outbound provider call, are never logged, never returned
+//! by any API, and never placed in sandbox/Pi containers.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use chrono::{DateTime, Utc};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use crate::config::Config;
+use crate::error::{AppError, AppResult};
+use crate::models::ai::{
+    AiConfigTestResponse, AiConfigView, PutAiConfigRequest, SuggestionItem, SuggestionsResponse,
+    UserAiSetting,
+};
+use crate::models::friend::FriendshipStatus;
+use crate::models::message::{Message, MessageSource};
+use crate::models::persona;
+use crate::models::user::User;
+use crate::models::virtual_contact::Memory;
+use crate::repos::Repos;
+use crate::services::reply::{
+    ReplyContext, ReplyEngine, ReplyEngineError, ReplyGeneration, ToolSpec,
+};
+
+pub const AI_CONFIG_CIPHER_VERSION: &str = "v1";
+
+/// Supported BYOK providers. DeepSeek/OpenRouter/OpenAI-compatible gateways use
+/// `/chat/completions`; Anthropic uses `/messages`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProvider {
+    Openai,
+    Anthropic,
+    Deepseek,
+    Openrouter,
+    Custom,
+}
+
+impl AiProvider {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai" => Some(Self::Openai),
+            "anthropic" => Some(Self::Anthropic),
+            "deepseek" => Some(Self::Deepseek),
+            "openrouter" => Some(Self::Openrouter),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Openai => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Deepseek => "deepseek",
+            Self::Openrouter => "openrouter",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn preset_base_url(&self) -> Option<&'static str> {
+        match self {
+            Self::Openai => Some("https://api.openai.com/v1"),
+            Self::Anthropic => Some("https://api.anthropic.com/v1"),
+            Self::Deepseek => Some("https://api.deepseek.com/v1"),
+            Self::Openrouter => Some("https://openrouter.ai/api/v1"),
+            Self::Custom => None,
+        }
+    }
+
+    pub fn uses_anthropic_messages(&self) -> bool {
+        matches!(self, Self::Anthropic)
+    }
+}
+
+/// Decrypted runtime config (plaintext key exists only in memory and is never
+/// logged/serialized in errors).
+#[derive(Debug, Clone)]
+pub struct ResolvedAiConfig {
+    pub user_id: Uuid,
+    pub provider: AiProvider,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+}
+
+impl ResolvedAiConfig {
+    pub fn provider_name(&self) -> &'static str {
+        self.provider.as_str()
+    }
+
+    /// Redacts the API key from arbitrary provider/network error text.
+    pub fn redact(&self, text: &str) -> String {
+        if self.api_key.is_empty() {
+            return text.to_string();
+        }
+        text.replace(&self.api_key, "[redacted]")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: content.into(),
+        }
+    }
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+        }
+    }
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".to_string(),
+            content: content.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LlmRequest {
+    pub messages: Vec<ChatMessage>,
+    pub max_tokens: u32,
+    pub temperature: Option<f32>,
+    /// Ask providers to emit a JSON object when supported.
+    pub json: bool,
+}
+
+impl LlmRequest {
+    pub fn new(messages: Vec<ChatMessage>, max_tokens: u32) -> Self {
+        Self {
+            messages,
+            max_tokens,
+            temperature: None,
+            json: false,
+        }
+    }
+    pub fn with_json(mut self, json: bool) -> Self {
+        self.json = json;
+        self
+    }
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmResponse {
+    pub text: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub prompt_tokens: u32,
+    #[serde(default)]
+    pub completion_tokens: u32,
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum LlmError {
+    #[error("AI provider is not configured")]
+    NotConfigured,
+    #[error("AI_CONFIG_SECRET is not configured on the server")]
+    SecretMissing,
+    #[error("stored API key could not be decrypted")]
+    DecryptFailed,
+    #[error("invalid AI configuration: {0}")]
+    InvalidConfig(String),
+    #[error("AI provider request timed out")]
+    Timeout,
+    #[error("AI provider rate limited the request")]
+    RateLimited,
+    #[error("AI provider rejected the API key (HTTP {0})")]
+    AuthFailed(u16),
+    #[error("AI provider returned HTTP {status}: {message}")]
+    ProviderError { status: u16, message: String },
+    #[error("AI provider network error: {0}")]
+    Network(String),
+    #[error("AI provider returned an empty or malformed response")]
+    InvalidResponse,
+}
+
+impl LlmError {
+    /// Stable error code used in suggestions responses, distillation failure
+    /// records and reply trigger errors.
+    pub fn code(&self) -> &'static str {
+        match self {
+            LlmError::NotConfigured => "ai_not_configured",
+            LlmError::SecretMissing => "ai_config_secret_not_configured",
+            LlmError::DecryptFailed => "ai_config_unreadable",
+            LlmError::InvalidConfig(_) => "ai_config_invalid",
+            LlmError::Timeout => "llm_timeout",
+            LlmError::RateLimited => "llm_rate_limited",
+            LlmError::AuthFailed(_) => "llm_auth_failed",
+            LlmError::ProviderError { .. } | LlmError::Network(_) | LlmError::InvalidResponse => {
+                "llm_error"
+            }
+        }
+    }
+
+    /// Friendly, key-free Chinese message safe to return to clients.
+    pub fn friendly_message(&self) -> String {
+        match self {
+            LlmError::NotConfigured => {
+                "尚未配置 AI Key，请先在「我的 → AI 配置」中填写".to_string()
+            }
+            LlmError::SecretMissing => {
+                "服务端未配置 AI_CONFIG_SECRET，暂无法读取或保存 AI Key".to_string()
+            }
+            LlmError::DecryptFailed => {
+                "已保存的 AI Key 无法解密，请在「我的 → AI 配置」中重新填写".to_string()
+            }
+            LlmError::InvalidConfig(msg) => format!("AI 配置无效：{msg}"),
+            LlmError::Timeout => "模型服务响应超时，请稍后重试".to_string(),
+            LlmError::RateLimited => "模型服务请求过于频繁，请稍后重试".to_string(),
+            LlmError::AuthFailed(_) => "模型服务认证失败，请检查 API Key 是否正确".to_string(),
+            LlmError::ProviderError { status, .. } => {
+                format!("模型服务暂时不可用（HTTP {status}），请稍后重试")
+            }
+            LlmError::Network(_) => "无法连接到模型服务，请检查 Base URL 或网络".to_string(),
+            LlmError::InvalidResponse => "模型服务返回了无法解析的内容，请稍后重试".to_string(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AES-256-GCM encryption for API keys
+// ---------------------------------------------------------------------------
+
+fn derive_encryption_key(secret: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"zakchat-ai-config-v1:");
+    hasher.update(secret.as_bytes());
+    hasher.finalize().into()
+}
+
+/// Encrypts a plaintext API key as `v1:<base64(nonce)>:<base64(ciphertext+tag)>`.
+pub fn encrypt_api_key(secret: &str, plaintext: &str) -> Result<String, String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{aead::Nonce, Aes256Gcm};
+    if secret.len() < 32 {
+        return Err("AI_CONFIG_SECRET must be at least 32 characters".to_string());
+    }
+    let key = derive_encryption_key(secret);
+    let cipher =
+        Aes256Gcm::new_from_slice(&key).map_err(|_| "invalid encryption key".to_string())?;
+    let mut nonce_bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce =
+        Nonce::<Aes256Gcm>::try_from(&nonce_bytes[..]).map_err(|_| "invalid nonce".to_string())?;
+    let ciphertext = cipher
+        .encrypt(&nonce, plaintext.as_bytes())
+        .map_err(|_| "encryption failed".to_string())?;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    Ok(format!(
+        "{AI_CONFIG_CIPHER_VERSION}:{}:{}",
+        b64.encode(nonce_bytes),
+        b64.encode(ciphertext)
+    ))
+}
+
+pub fn decrypt_api_key(secret: &str, stored: &str) -> Result<String, String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{aead::Nonce, Aes256Gcm};
+    let mut parts = stored.splitn(3, ':');
+    let version = parts.next().unwrap_or("");
+    let nonce_b64 = parts.next().unwrap_or("");
+    let ct_b64 = parts.next().unwrap_or("");
+    if version != AI_CONFIG_CIPHER_VERSION || nonce_b64.is_empty() || ct_b64.is_empty() {
+        return Err("unsupported ciphertext format".to_string());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let nonce_bytes = b64
+        .decode(nonce_b64)
+        .map_err(|_| "invalid nonce".to_string())?;
+    let ciphertext = b64
+        .decode(ct_b64)
+        .map_err(|_| "invalid ciphertext".to_string())?;
+    let key = derive_encryption_key(secret);
+    let cipher =
+        Aes256Gcm::new_from_slice(&key).map_err(|_| "invalid encryption key".to_string())?;
+    let nonce =
+        Nonce::<Aes256Gcm>::try_from(&nonce_bytes[..]).map_err(|_| "invalid nonce".to_string())?;
+    let plaintext = cipher
+        .decrypt(&nonce, ciphertext.as_slice())
+        .map_err(|_| "decryption failed".to_string())?;
+    String::from_utf8(plaintext).map_err(|_| "invalid plaintext".to_string())
+}
+
+pub fn key_last4(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    let start = chars.len().saturating_sub(4);
+    chars[start..].iter().collect()
+}
+
+// ---------------------------------------------------------------------------
+// Validation + unified LLM client
+// ---------------------------------------------------------------------------
+
+pub fn validate_base_url(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.chars().count() > 512 {
+        return Err(AppError::validation(
+            "base_url",
+            "base_url 必须是有效的 http(s) 地址（≤512 字符）",
+        ));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| AppError::validation("base_url", "base_url 必须是有效的 http(s) 地址"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::validation(
+            "base_url",
+            "base_url 仅支持 http/https",
+        ));
+    }
+    if parsed.host_str().map(|h| h.is_empty()).unwrap_or(true) {
+        return Err(AppError::validation("base_url", "base_url 缺少主机名"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::validation(
+            "base_url",
+            "base_url 不能包含用户名或密码",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn resolve_base_url(provider: AiProvider, custom_base_url: Option<&str>) -> AppResult<String> {
+    match custom_base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => validate_base_url(raw),
+        None => match provider.preset_base_url() {
+            Some(url) => Ok(url.to_string()),
+            None => Err(AppError::validation(
+                "base_url",
+                "provider=custom 时必须填写 base_url",
+            )),
+        },
+    }
+}
+
+fn validate_model(raw: &str) -> AppResult<String> {
+    let model = raw.trim();
+    if model.is_empty() || model.chars().count() > 128 {
+        return Err(AppError::validation(
+            "model",
+            "model 不能为空且不超过 128 字符",
+        ));
+    }
+    if model.contains(['\r', '\n', '\t']) {
+        return Err(AppError::validation("model", "model 不能包含控制字符"));
+    }
+    Ok(model.to_string())
+}
+
+/// Unified LLM client used by smart suggestions, virtual contact replies and
+/// persona distillation. Key stays on the host; sandboxes never see it.
+pub struct LlmClient {
+    http: reqwest::Client,
+    timeout: Duration,
+}
+
+impl LlmClient {
+    pub fn new(timeout: Duration) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(timeout)
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { http, timeout }
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    pub async fn complete(
+        &self,
+        config: &ResolvedAiConfig,
+        request: &LlmRequest,
+    ) -> Result<LlmResponse, LlmError> {
+        if config.provider.uses_anthropic_messages() {
+            self.complete_anthropic(config, request).await
+        } else {
+            self.complete_openai_compatible(config, request).await
+        }
+    }
+
+    async fn complete_openai_compatible(
+        &self,
+        config: &ResolvedAiConfig,
+        request: &LlmRequest,
+    ) -> Result<LlmResponse, LlmError> {
+        let endpoint = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
+        let mut body = json!({
+            "model": config.model,
+            "messages": request.messages,
+            "max_tokens": request.max_tokens,
+        });
+        if let Some(t) = request.temperature {
+            body["temperature"] = json!(t);
+        }
+        if request.json {
+            body["response_format"] = json!({"type": "json_object"});
+        }
+        let resp = self
+            .http
+            .post(&endpoint)
+            .header("authorization", format!("Bearer {}", config.api_key))
+            .header("content-type", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| map_reqwest_error(config, e))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| map_reqwest_error(config, e))?;
+        if !status.is_success() {
+            return Err(map_http_error(config, status.as_u16(), &text));
+        }
+        let parsed: Value = serde_json::from_str(&text).map_err(|_| LlmError::InvalidResponse)?;
+        let content = parsed
+            .pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                // Some OpenAI-compatible providers return content as segments.
+                parsed
+                    .pointer("/choices/0/message/content")
+                    .and_then(|v| v.as_array())
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("")
+                    })
+            })
+            .unwrap_or_default();
+        if content.trim().is_empty() {
+            return Err(LlmError::InvalidResponse);
+        }
+        Ok(LlmResponse {
+            text: content,
+            model: parsed
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            prompt_tokens: parsed
+                .pointer("/usage/prompt_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+            completion_tokens: parsed
+                .pointer("/usage/completion_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+        })
+    }
+
+    async fn complete_anthropic(
+        &self,
+        config: &ResolvedAiConfig,
+        request: &LlmRequest,
+    ) -> Result<LlmResponse, LlmError> {
+        let endpoint = format!("{}/messages", config.base_url.trim_end_matches('/'));
+        let mut system_parts: Vec<String> = Vec::new();
+        let mut messages: Vec<Value> = Vec::new();
+        for msg in &request.messages {
+            if msg.role == "system" {
+                system_parts.push(msg.content.clone());
+            } else {
+                let role = if msg.role == "assistant" {
+                    "assistant"
+                } else {
+                    "user"
+                };
+                messages.push(json!({"role": role, "content": msg.content}));
+            }
+        }
+        if messages.is_empty() {
+            messages.push(json!({"role": "user", "content": "ping"}));
+        }
+        let mut body = json!({
+            "model": config.model,
+            "max_tokens": request.max_tokens,
+            "messages": messages,
+        });
+        if !system_parts.is_empty() {
+            body["system"] = json!(system_parts.join("\n\n"));
+        }
+        if let Some(t) = request.temperature {
+            body["temperature"] = json!(t);
+        }
+        let resp = self
+            .http
+            .post(&endpoint)
+            .header("x-api-key", &config.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| map_reqwest_error(config, e))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| map_reqwest_error(config, e))?;
+        if !status.is_success() {
+            return Err(map_http_error(config, status.as_u16(), &text));
+        }
+        let parsed: Value = serde_json::from_str(&text).map_err(|_| LlmError::InvalidResponse)?;
+        let content = parsed
+            .get("content")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        if item.get("type").and_then(|t| t.as_str()) == Some("text") {
+                            item.get("text").and_then(|t| t.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default();
+        if content.trim().is_empty() {
+            return Err(LlmError::InvalidResponse);
+        }
+        Ok(LlmResponse {
+            text: content,
+            model: parsed
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            prompt_tokens: parsed
+                .pointer("/usage/input_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+            completion_tokens: parsed
+                .pointer("/usage/output_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+        })
+    }
+}
+
+fn map_reqwest_error(config: &ResolvedAiConfig, err: reqwest::Error) -> LlmError {
+    if err.is_timeout() {
+        LlmError::Timeout
+    } else {
+        let sanitized = config.redact(&err.without_url().to_string());
+        LlmError::Network(sanitized)
+    }
+}
+
+fn map_http_error(config: &ResolvedAiConfig, status: u16, body: &str) -> LlmError {
+    let provider_message = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/error/message")
+                .and_then(|m| m.as_str())
+                .or_else(|| v.get("message").and_then(|m| m.as_str()))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| body.chars().take(200).collect());
+    let message = config.redact(provider_message.trim());
+    match status {
+        401 | 403 => LlmError::AuthFailed(status),
+        429 => LlmError::RateLimited,
+        _ => LlmError::ProviderError { status, message },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AiService
+// ---------------------------------------------------------------------------
+
+type SuggestionsCache = Arc<Mutex<HashMap<Uuid, (DateTime<Utc>, SuggestionsResponse)>>>;
+
+pub struct AiService {
+    repos: Repos,
+    secret: Option<String>,
+    client: LlmClient,
+    suggestions_cache_secs: u64,
+    cache: SuggestionsCache,
+}
+
+impl AiService {
+    pub fn from_config(config: &Config, repos: Repos) -> Self {
+        Self {
+            repos,
+            secret: config.ai_config_secret.clone(),
+            client: LlmClient::new(Duration::from_millis(config.ai_request_timeout_ms)),
+            suggestions_cache_secs: config.ai_suggestions_cache_secs,
+            cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn client(&self) -> &LlmClient {
+        &self.client
+    }
+
+    pub fn secret_configured(&self) -> bool {
+        self.secret.is_some()
+    }
+
+    pub async fn get_config_view(&self, user_id: Uuid) -> AppResult<AiConfigView> {
+        let row = self.repos.ai_settings.find_ai_setting(user_id).await?;
+        Ok(match row {
+            Some(row) => AiConfigView::from_setting(&row),
+            None => AiConfigView::empty(),
+        })
+    }
+
+    pub async fn put_config(
+        &self,
+        user_id: Uuid,
+        req: PutAiConfigRequest,
+    ) -> AppResult<AiConfigView> {
+        let provider = AiProvider::parse(&req.provider).ok_or_else(|| {
+            AppError::validation(
+                "provider",
+                "provider 必须是 openai/anthropic/deepseek/openrouter/custom",
+            )
+        })?;
+        let model = validate_model(&req.model)?;
+        let base_url = resolve_base_url(provider, req.base_url.as_deref())?;
+        let existing = self.repos.ai_settings.find_ai_setting(user_id).await?;
+        let now = Utc::now();
+
+        let new_key = req
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (encrypted, last4) = if let Some(key) = new_key {
+            if key.chars().count() < 3 || key.chars().count() > 512 {
+                return Err(AppError::validation(
+                    "api_key",
+                    "api_key 长度必须在 3 到 512 字符之间",
+                ));
+            }
+            if key.contains(['\r', '\n']) {
+                return Err(AppError::validation("api_key", "api_key 不能包含换行"));
+            }
+            let secret = self.secret.as_deref().ok_or_else(|| {
+                AppError::unavailable_code(
+                    "ai_config_secret_not_configured",
+                    "服务端未配置 AI_CONFIG_SECRET，拒绝保存 API Key",
+                )
+            })?;
+            let encrypted = encrypt_api_key(secret, key)
+                .map_err(|e| AppError::internal(anyhow::anyhow!("encrypt api key failed: {e}")))?;
+            (encrypted, key_last4(key))
+        } else {
+            let Some(existing) = &existing else {
+                return Err(AppError::validation(
+                    "api_key",
+                    "首次保存 AI 配置必须提供 api_key",
+                ));
+            };
+            (
+                existing.api_key_encrypted.clone(),
+                existing.api_key_last4.clone(),
+            )
+        };
+
+        let row = UserAiSetting {
+            user_id,
+            provider: provider.as_str().to_string(),
+            base_url: Some(base_url),
+            model,
+            api_key_encrypted: encrypted,
+            api_key_last4: last4,
+            key_version: existing.as_ref().map(|e| e.key_version).unwrap_or(1),
+            created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
+            updated_at: now,
+        };
+        let saved = self.repos.ai_settings.upsert_ai_setting(row).await?;
+        Ok(AiConfigView::from_setting(&saved))
+    }
+
+    pub async fn delete_config(&self, user_id: Uuid) -> AppResult<()> {
+        self.repos.ai_settings.delete_ai_setting(user_id).await?;
+        self.cache.lock().await.remove(&user_id);
+        Ok(())
+    }
+
+    /// Loads + decrypts the user's config. `Ok(None)` = no config saved.
+    pub async fn resolved_config(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Option<ResolvedAiConfig>, LlmError> {
+        let Some(row) = self
+            .repos
+            .ai_settings
+            .find_ai_setting(user_id)
+            .await
+            .map_err(|e| LlmError::InvalidConfig(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let Some(secret) = self.secret.as_deref() else {
+            return Err(LlmError::SecretMissing);
+        };
+        let provider = AiProvider::parse(&row.provider).ok_or_else(|| {
+            LlmError::InvalidConfig(format!("unsupported provider {}", row.provider))
+        })?;
+        let base_url = resolve_base_url(provider, row.base_url.as_deref())
+            .map_err(|e| LlmError::InvalidConfig(e.to_string()))?;
+        let api_key =
+            decrypt_api_key(secret, &row.api_key_encrypted).map_err(|_| LlmError::DecryptFailed)?;
+        Ok(Some(ResolvedAiConfig {
+            user_id,
+            provider,
+            base_url,
+            model: row.model,
+            api_key,
+        }))
+    }
+
+    /// Completes a request using the user's BYOK config.
+    pub async fn complete_for_user(
+        &self,
+        user_id: Uuid,
+        request: &LlmRequest,
+    ) -> Result<LlmResponse, LlmError> {
+        let Some(config) = self.resolved_config(user_id).await? else {
+            return Err(LlmError::NotConfigured);
+        };
+        self.client.complete(&config, request).await
+    }
+
+    /// `POST /api/v1/me/ai-config/test`: makes one lightweight real completion
+    /// call. Upstream failures return `ok=false` + friendly code/message (never
+    /// the key); missing config is a 400 `ai_not_configured`.
+    pub async fn test_config(&self, user_id: Uuid) -> AppResult<AiConfigTestResponse> {
+        let row = self.repos.ai_settings.find_ai_setting(user_id).await?;
+        let Some(row) = row else {
+            return Err(AppError::bad_request_code(
+                "ai_not_configured",
+                "尚未配置 AI Key，请先保存配置",
+            ));
+        };
+        let config = match self.resolved_config(user_id).await {
+            Ok(Some(config)) => config,
+            Ok(None) => {
+                return Err(AppError::bad_request_code(
+                    "ai_not_configured",
+                    "尚未配置 AI Key，请先保存配置",
+                ))
+            }
+            Err(err) => {
+                return Ok(AiConfigTestResponse {
+                    ok: false,
+                    provider: Some(row.provider.clone()),
+                    model: Some(row.model.clone()),
+                    latency_ms: None,
+                    code: Some(err.code().to_string()),
+                    message: Some(err.friendly_message()),
+                });
+            }
+        };
+        let started = Instant::now();
+        let request = LlmRequest::new(vec![ChatMessage::user("ping")], 8).with_temperature(0.0);
+        match self.client.complete(&config, &request).await {
+            Ok(_) => Ok(AiConfigTestResponse {
+                ok: true,
+                provider: Some(config.provider_name().to_string()),
+                model: Some(config.model.clone()),
+                latency_ms: Some(started.elapsed().as_millis() as u64),
+                code: None,
+                message: Some("连接成功".to_string()),
+            }),
+            Err(err) => Ok(AiConfigTestResponse {
+                ok: false,
+                provider: Some(config.provider_name().to_string()),
+                model: Some(config.model.clone()),
+                latency_ms: Some(started.elapsed().as_millis() as u64),
+                code: Some(err.code().to_string()),
+                message: Some(err.friendly_message()),
+            }),
+        }
+    }
+
+    /// `POST /api/v1/ai/suggestions`: collects real context server-side and
+    /// asks the user's BYOK model for personalized suggestions. Never
+    /// fabricates items on failure and never accepts sensitive client fields.
+    pub async fn suggestions(
+        &self,
+        user: &User,
+        context_hint: Option<&str>,
+        refresh: bool,
+    ) -> AppResult<SuggestionsResponse> {
+        let now = Utc::now();
+        if !refresh && self.suggestions_cache_secs > 0 {
+            let cache = self.cache.lock().await;
+            if let Some((at, cached)) = cache.get(&user.id) {
+                if cached.status == "ok"
+                    && now.signed_duration_since(*at).num_seconds()
+                        < self.suggestions_cache_secs as i64
+                {
+                    let mut hit = cached.clone();
+                    hit.cached = true;
+                    hit.generated_at = *at;
+                    return Ok(hit);
+                }
+            }
+        }
+
+        let config = match self.resolved_config(user.id).await {
+            Ok(Some(config)) => config,
+            Ok(None) | Err(LlmError::NotConfigured) => {
+                return Ok(self.degraded(
+                    now,
+                    "ai_not_configured",
+                    "尚未配置 AI Key，请先在「我的 → AI 配置」中填写",
+                ))
+            }
+            Err(err) => {
+                return Ok(self.degraded(now, err.code(), &err.friendly_message()));
+            }
+        };
+
+        let facts = self.collect_suggestion_context(user, context_hint).await?;
+        let system = suggestions_system_prompt();
+        let user_prompt = build_suggestions_user_prompt(&facts, context_hint);
+        let request = LlmRequest::new(
+            vec![ChatMessage::system(system), ChatMessage::user(user_prompt)],
+            512,
+        )
+        .with_temperature(0.4)
+        .with_json(true);
+
+        let mut last_error: Option<LlmError> = None;
+        for _attempt in 0..2 {
+            match self.client.complete(&config, &request).await {
+                Ok(resp) => match parse_suggestions(&resp.text) {
+                    Some(items) if !items.is_empty() => {
+                        let response = SuggestionsResponse {
+                            status: "ok".to_string(),
+                            degraded: false,
+                            items,
+                            generated_at: now,
+                            cached: false,
+                            error_code: None,
+                            message: None,
+                        };
+                        if self.suggestions_cache_secs > 0 {
+                            self.cache
+                                .lock()
+                                .await
+                                .insert(user.id, (now, response.clone()));
+                        }
+                        return Ok(response);
+                    }
+                    _ => {
+                        last_error = Some(LlmError::InvalidResponse);
+                    }
+                },
+                Err(err) => {
+                    last_error = Some(err.clone());
+                    if matches!(err, LlmError::AuthFailed(_) | LlmError::NotConfigured) {
+                        break;
+                    }
+                }
+            }
+        }
+        let err = last_error.unwrap_or(LlmError::InvalidResponse);
+        Ok(self.degraded(now, err.code(), &err.friendly_message()))
+    }
+
+    fn degraded(&self, now: DateTime<Utc>, code: &str, message: &str) -> SuggestionsResponse {
+        SuggestionsResponse {
+            status: if code == "ai_not_configured" {
+                "ai_not_configured".to_string()
+            } else {
+                "ai_error".to_string()
+            },
+            degraded: true,
+            items: Vec::new(),
+            generated_at: now,
+            cached: false,
+            error_code: Some(code.to_string()),
+            message: Some(message.to_string()),
+        }
+    }
+
+    async fn collect_suggestion_context(
+        &self,
+        user: &User,
+        _context_hint: Option<&str>,
+    ) -> AppResult<String> {
+        let now = Utc::now();
+        let unread = self
+            .repos
+            .messages
+            .count_all_unread(user.id)
+            .await
+            .unwrap_or(0);
+
+        let pending_requests = self
+            .repos
+            .friendships
+            .list_for_user(user.id, Some(true), Some(FriendshipStatus::Pending), 20, 0)
+            .await
+            .map(|(rows, _)| rows.len())
+            .unwrap_or(0);
+
+        let friends = self
+            .repos
+            .friendships
+            .list_accepted_with_users(user.id)
+            .await?;
+        let friend_ids: Vec<Uuid> = friends
+            .iter()
+            .map(|(f, _u)| {
+                if f.requester_id == user.id {
+                    f.addressee_id
+                } else {
+                    f.requester_id
+                }
+            })
+            .filter(|id| *id != user.id)
+            .collect();
+        let moments = self
+            .repos
+            .moments
+            .list_feed(user.id, &friend_ids, None, 30)
+            .await
+            .unwrap_or_default();
+        let today = now.date_naive();
+        let today_moments: Vec<String> = moments
+            .iter()
+            .filter(|m| m.deleted_at.is_none() && m.created_at.date_naive() == today)
+            .take(5)
+            .map(|m| {
+                let preview: String = m.content.chars().take(40).collect();
+                format!("动态：{preview}")
+            })
+            .collect();
+
+        let (owned, _) = self
+            .repos
+            .virtual_contacts
+            .list_owned(user.id, false, 20, 0)
+            .await
+            .unwrap_or_default();
+        let vc_lines: Vec<String> = owned
+            .iter()
+            .take(5)
+            .map(|(u, vc)| format!("虚拟联系人「{}」：{}", u.display_name, vc.tagline))
+            .collect();
+
+        let (conversations, _) = self
+            .repos
+            .conversations
+            .list_user_conversations(user.id, 10, 0)
+            .await
+            .unwrap_or_default();
+        let mut unread_conversations: Vec<String> = Vec::new();
+        for (conv, member) in conversations.iter().take(5) {
+            let count = self
+                .repos
+                .messages
+                .count_unread(conv.id, user.id, member.last_read_seq)
+                .await
+                .unwrap_or(0);
+            if count > 0 {
+                unread_conversations.push(format!("会话 {} 有 {} 条未读", conv.id, count));
+            }
+        }
+        // Do not leak raw conversation IDs to suggestions; only counts matter.
+        let unread_conv_count = unread_conversations.len();
+
+        let mut lines: Vec<String> = Vec::new();
+        lines.push(format!("当前时间（UTC）：{}", now.format("%Y-%m-%d %H:%M")));
+        lines.push(format!("未读消息总数：{unread}"));
+        lines.push(format!("有未读的会话数：{unread_conv_count}"));
+        lines.push(format!("待处理好友申请：{pending_requests}"));
+        lines.push(format!("今日动态数：{}", today_moments.len()));
+        for m in &today_moments {
+            lines.push(format!("- {}", m));
+        }
+        lines.push(format!("我创建的虚拟联系人：{}", owned.len()));
+        for v in &vc_lines {
+            lines.push(format!("- {}", v));
+        }
+        if today_moments.is_empty() && owned.is_empty() && unread == 0 && pending_requests == 0 {
+            lines.push("暂无未读消息、待处理申请或今日动态。".to_string());
+        }
+        Ok(lines.join("\n"))
+    }
+}
+
+fn suggestions_system_prompt() -> String {
+    [
+        "你是 ZakChat 的个人助理，请根据下面提供的真实用户数据，给出最多 3 条可执行的个性化建议。",
+        "只能依据提供的事实，不要编造不存在的数据或人名；没有值得建议的内容时返回空数组。",
+        "输出必须且只能是一个 JSON 对象，不要解释、不要 markdown 代码块、不要任何多余文字。",
+        r#"格式：{"items":[{"title":string,"detail":string,"action":string}]}"#,
+        "要求：",
+        "- title：不超过 20 字的简短标题。",
+        "- detail：不超过 60 字的具体说明，引用真实事实。",
+        "- action：可选，一句话可执行动作（如「回复未读会话」「处理好友申请」「查看今日动态」）。",
+        "- 最多 3 条，按优先级排序。",
+    ]
+    .join("\n")
+}
+
+fn build_suggestions_user_prompt(facts: &str, context_hint: Option<&str>) -> String {
+    let mut out = String::new();
+    out.push_str("以下是服务端收集到的当前用户数据：\n");
+    out.push_str(facts);
+    if let Some(hint) = context_hint.map(str::trim).filter(|h| !h.is_empty()) {
+        let clipped: String = hint.chars().take(200).collect();
+        out.push_str("\n\n用户补充关注点：");
+        out.push_str(&clipped);
+    }
+    out.push_str("\n\n请只输出 JSON 对象。");
+    out
+}
+
+/// Parses + validates suggestions JSON. Returns `None` when the output does
+/// not satisfy the schema (caller retries / degrades; never fabricates items).
+pub fn parse_suggestions(text: &str) -> Option<Vec<SuggestionItem>> {
+    let parsed = persona::extract_json_object(text)?;
+    let items = parsed.get("items")?.as_array()?;
+    let mut out = Vec::new();
+    for item in items.iter().take(3) {
+        let Some(title) = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let detail = item
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let action = item
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(80).collect::<String>());
+        out.push(SuggestionItem {
+            title: title.chars().take(60).collect(),
+            detail: detail.chars().take(200).collect(),
+            action,
+        });
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Host-side BYOK reply engine (virtual contacts use the owner's key)
+// ---------------------------------------------------------------------------
+
+/// Virtual contact `ReplyEngine` backed by the owner's unified BYOK config.
+///
+/// The key never enters a sandbox/Pi container: the host builds the system
+/// prompt (manual persona + distilled 7-dim persona + memories + recent
+/// messages) and calls the provider directly. Missing key => existing no-model
+/// path (`NoReply`), never a fabricated reply.
+pub struct ByokReplyEngine {
+    ai: Arc<AiService>,
+    timeout_ms: u64,
+}
+
+impl ByokReplyEngine {
+    pub fn new(ai: Arc<AiService>) -> Self {
+        let timeout_ms = ai.client().timeout().as_millis() as u64;
+        Self { ai, timeout_ms }
+    }
+}
+
+pub fn build_byok_system_prompt(context: &ReplyContext) -> String {
+    let name = if context.virtual_contact_name.trim().is_empty() {
+        "虚拟联系人"
+    } else {
+        context.virtual_contact_name.trim()
+    };
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(persona::render_default_prompt(name));
+    parts.push(format!(
+        "\n## 角色设定（创建者手写）\n{}",
+        context.persona.trim()
+    ));
+    if let Some(distilled) = context
+        .distilled_persona
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("\n## 表达人格（七维蒸馏）\n{distilled}"));
+    }
+    if !context.memories.is_empty() {
+        let memories = context
+            .memories
+            .iter()
+            .take(12)
+            .map(|m| format!("- {}", m.content.trim()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        parts.push(format!("\n## 相关记忆\n{memories}"));
+    }
+    parts.push(format!(
+        "\n## 工具能力\n- allow_tools={}",
+        context.policy.allow_tools
+    ));
+    parts.join("\n")
+}
+
+fn render_transcript(context: &ReplyContext, messages: &[Message]) -> String {
+    let virtual_id = context.virtual_contact_id;
+    let mut lines = Vec::new();
+    for m in messages {
+        if m.deleted_at.is_some() {
+            continue;
+        }
+        let Some(content) = m
+            .content
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let is_self = m.sender_id == Some(virtual_id) || m.source == MessageSource::Ai;
+        let speaker = if is_self { "我" } else { "对方" };
+        lines.push(format!("{speaker}：{content}"));
+    }
+    lines.join("\n")
+}
+
+#[async_trait]
+impl ReplyEngine for ByokReplyEngine {
+    async fn generate_reply(
+        &self,
+        context: ReplyContext,
+    ) -> Result<ReplyGeneration, ReplyEngineError> {
+        let owner_id = context.owner_id;
+        let config = match self.ai.resolved_config(owner_id).await {
+            Ok(Some(config)) => config,
+            Ok(None) => {
+                return Ok(ReplyGeneration::NoReply {
+                    reason: "reply_engine_not_configured: ai_not_configured: 虚拟联系人创建者尚未配置 AI Key"
+                        .to_string(),
+                })
+            }
+            Err(err) => {
+                let code = err.code();
+                if matches!(err, LlmError::NotConfigured) {
+                    return Ok(ReplyGeneration::NoReply {
+                        reason: format!(
+                            "reply_engine_not_configured: ai_not_configured: {}",
+                            err.friendly_message()
+                        ),
+                    });
+                }
+                return Err(ReplyEngineError(format!(
+                    "{code}: {}",
+                    err.friendly_message()
+                )));
+            }
+        };
+
+        let mut transcript_messages = context.recent_messages.clone();
+        if !transcript_messages
+            .iter()
+            .any(|m| m.id == context.trigger_message.id)
+        {
+            transcript_messages.push(context.trigger_message.clone());
+        }
+        let name = if context.virtual_contact_name.trim().is_empty() {
+            "虚拟联系人".to_string()
+        } else {
+            context.virtual_contact_name.trim().to_string()
+        };
+        let transcript = render_transcript(&context, &transcript_messages);
+        let system = build_byok_system_prompt(&context);
+        let user_prompt = format!(
+            "以下是最近的聊天记录（我=你，对方=正在和你聊天的人）：\n{transcript}\n\n请以「{name}」的身份回复最后一条消息，只输出要发送的消息正文。"
+        );
+        let request = LlmRequest::new(
+            vec![ChatMessage::system(system), ChatMessage::user(user_prompt)],
+            512,
+        )
+        .with_temperature(0.8);
+        let _ = self.timeout_ms;
+        match self.ai.client().complete(&config, &request).await {
+            Ok(resp) => {
+                let text = resp.text.trim().trim_matches('"').trim().to_string();
+                if text.is_empty() {
+                    Ok(ReplyGeneration::NoReply {
+                        reason: "ai_empty_reply".to_string(),
+                    })
+                } else {
+                    Ok(ReplyGeneration::Reply { content: text })
+                }
+            }
+            Err(err) => Err(ReplyEngineError(format!(
+                "{}: {}",
+                err.code(),
+                err.friendly_message()
+            ))),
+        }
+    }
+}
+
+// Convenience re-exports for tests/other modules.
+pub use crate::models::ai::SuggestionsRequest as AiSuggestionsRequest;
+
+#[allow(dead_code)]
+fn _unused(_: &[Memory], _: &[ToolSpec], _: &dyn Fn() -> Value) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encrypt_roundtrip_and_random_nonce() {
+        let secret = "test-ai-config-secret-0123456789abcdef";
+        let enc1 = encrypt_api_key(secret, "sk-secret-value-1234").unwrap();
+        let enc2 = encrypt_api_key(secret, "sk-secret-value-1234").unwrap();
+        assert_ne!(enc1, enc2, "nonce must be random per encryption");
+        assert!(!enc1.contains("sk-secret-value"));
+        assert!(enc1.starts_with("v1:"));
+        assert_eq!(
+            decrypt_api_key(secret, &enc1).unwrap(),
+            "sk-secret-value-1234"
+        );
+        assert_eq!(
+            decrypt_api_key(secret, &enc2).unwrap(),
+            "sk-secret-value-1234"
+        );
+        // Wrong secret fails
+        assert!(decrypt_api_key("other-secret-0123456789abcdefgh", &enc1).is_err());
+        assert!(decrypt_api_key(secret, "garbage").is_err());
+        assert_eq!(key_last4("sk-secret-value-1234"), "1234");
+        assert_eq!(key_last4("abc"), "abc");
+    }
+
+    #[test]
+    fn provider_presets_and_base_url_resolution() {
+        assert_eq!(
+            AiProvider::Openai.preset_base_url(),
+            Some("https://api.openai.com/v1")
+        );
+        assert_eq!(
+            AiProvider::Anthropic.preset_base_url(),
+            Some("https://api.anthropic.com/v1")
+        );
+        assert_eq!(
+            AiProvider::Deepseek.preset_base_url(),
+            Some("https://api.deepseek.com/v1")
+        );
+        assert_eq!(
+            AiProvider::Openrouter.preset_base_url(),
+            Some("https://openrouter.ai/api/v1")
+        );
+        assert_eq!(AiProvider::Custom.preset_base_url(), None);
+        assert_eq!(
+            resolve_base_url(AiProvider::Deepseek, None).unwrap(),
+            "https://api.deepseek.com/v1"
+        );
+        assert_eq!(
+            resolve_base_url(AiProvider::Openai, Some("http://127.0.0.1:9999/v1/")).unwrap(),
+            "http://127.0.0.1:9999/v1"
+        );
+        assert!(resolve_base_url(AiProvider::Custom, None).is_err());
+        assert!(resolve_base_url(AiProvider::Custom, Some("ftp://x")).is_err());
+        assert!(
+            validate_base_url("http://user:pass@example.com/v1").is_err(),
+            "credentials in URL must be rejected"
+        );
+    }
+
+    #[test]
+    fn parse_suggestions_validates_schema() {
+        let ok = r#"```json
+{"items":[{"title":"回复未读","detail":"有 2 条未读消息","action":"打开会话"},{"title":"处理申请","detail":"1 个好友申请"}]}
+```"#;
+        let items = parse_suggestions(ok).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "回复未读");
+        assert_eq!(items[0].action.as_deref(), Some("打开会话"));
+        assert!(items[1].action.is_none());
+        assert!(parse_suggestions("not json").is_none());
+        assert!(parse_suggestions("{\"items\":[{\"detail\":\"x\"}]}")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn llm_error_codes_and_messages_hide_key() {
+        let cfg = ResolvedAiConfig {
+            user_id: Uuid::new_v4(),
+            provider: AiProvider::Openai,
+            base_url: "http://localhost".into(),
+            model: "m".into(),
+            api_key: "sk-very-secret-key".into(),
+        };
+        assert_eq!(
+            cfg.redact("bad key sk-very-secret-key rejected"),
+            "bad key [redacted] rejected"
+        );
+        assert_eq!(LlmError::NotConfigured.code(), "ai_not_configured");
+        assert_eq!(LlmError::Timeout.code(), "llm_timeout");
+        assert!(!LlmError::AuthFailed(401).friendly_message().contains("sk-"));
+    }
+}

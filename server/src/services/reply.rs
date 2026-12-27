@@ -134,6 +134,8 @@ pub struct ReplyContext {
     pub progress: Option<tokio::sync::mpsc::Sender<ReplyProgressEvent>>,
     pub trigger_id: Uuid,
     pub virtual_contact_id: Uuid,
+    /// Virtual contact display name (used by BYOK/prompt construction).
+    pub virtual_contact_name: String,
     pub owner_id: Uuid,
     pub requester_id: Uuid,
     pub conversation_id: Uuid,

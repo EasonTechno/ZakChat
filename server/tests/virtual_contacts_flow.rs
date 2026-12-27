@@ -746,6 +746,22 @@ async fn impersonation_memories_and_distillation() {
     }))).await;
     assert_eq!(imp3.status, StatusCode::CREATED);
 
+    // BYOK config + mock LLM returning the 7-dimension persona JSON.
+    let mock = MockLlm::start(vec![mock_persona_response(
+        "I love jasmine tea；hello from the owner chat；speaks quietly and warmly",
+    )])
+    .await;
+    let cfg = configure_byok(
+        &app,
+        &owner.token,
+        &mock.base_url,
+        "openai",
+        "mock-model",
+        "sk-owner-distill-key",
+    )
+    .await;
+    assert_eq!(cfg.status, StatusCode::OK, "{}", cfg.body);
+
     let distill = app
         .post(
             &format!("{base}/persona/distillations"),

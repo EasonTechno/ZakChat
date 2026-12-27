@@ -90,10 +90,10 @@ Schema 验证：
 ```sh
 docker compose exec postgres psql -U zakchat -d zakchat -Atc \
   "select count(*) from information_schema.tables where table_schema='public';"
-# 28（27 张业务表 + _sqlx_migrations）
+# 30（29 张业务表 + _sqlx_migrations）
 docker compose exec postgres psql -U zakchat -d zakchat -c \
   "select version, description from _sqlx_migrations order by version;"
-# 20261226000001 init / 02 p2 runtime / 03 email auth / 04 email codes / 05 zak_id + vc auto accept
+# 20261226000001 init / 02 p2 runtime / 03 email auth / 04 email codes / 05 zak_id + vc auto accept / 06 20261227000001 ai byok + persona
 ```
 
 ## 4. 端到端冒烟与安全校验

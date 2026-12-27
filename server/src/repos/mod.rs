@@ -9,7 +9,7 @@ use std::sync::Arc;
 pub use traits::{
     AttachmentRepo, ConversationRepo, EmailCodeRepo, FriendshipRepo, GroupBundle, MessageRepo,
     MomentRepo, NewAuditLog, NewMessageBundle, NewMomentBundle, NewSandboxLog,
-    NewVirtualContactBundle, SyncRepo, UserRepo, VirtualContactRepo,
+    NewVirtualContactBundle, SyncRepo, UserAiSettingsRepo, UserRepo, VirtualContactRepo,
 };
 
 #[derive(Clone)]
@@ -26,6 +26,7 @@ pub struct Repos {
     /// No: kept on a separate handle alias for readability.
     pub groups: Arc<dyn GroupRepo>,
     pub email_codes: Arc<dyn EmailCodeRepo>,
+    pub ai_settings: Arc<dyn UserAiSettingsRepo>,
 }
 
 #[async_trait::async_trait]
@@ -96,6 +97,7 @@ impl Repos {
             sync: Arc::new(pg.sync.clone()),
             groups: Arc::new(pg.groups.clone()),
             email_codes: Arc::new(pg.email_codes.clone()),
+            ai_settings: Arc::new(pg.ai_settings.clone()),
         }
     }
 

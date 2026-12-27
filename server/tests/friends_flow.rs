@@ -246,12 +246,12 @@ async fn self_unknown_deleted_target_and_validation() {
         "validation_error",
     );
 
-    // By rain_id works too.
+    // By zak_id works too.
     let by_rain = app
         .post(
             "/api/v1/friends/requests",
             Some(&alice.token),
-            Some(json!({"rain_id": bob.rain_id})),
+            Some(json!({"zak_id": bob.zak_id})),
         )
         .await;
     assert_eq!(by_rain.status, StatusCode::CREATED, "{}", by_rain.body);
@@ -289,12 +289,172 @@ async fn self_unknown_deleted_target_and_validation() {
 }
 
 #[tokio::test]
-async fn virtual_contact_friend_request_auto_approves() {
+async fn virtual_contact_friend_request_is_pending_until_owner_approves() {
     let app = test_app().await;
     let owner = user(&app, "owner_01", "Owner").await;
     let friend = user(&app, "friend_01", "Friend").await;
     let contact_id = create_virtual(&app, &owner, "Mochi").await;
 
+    let req = app
+        .post(
+            "/api/v1/friends/requests",
+            Some(&friend.token),
+            Some(json!({"user_id": contact_id, "message": "hi mochi"})),
+        )
+        .await;
+    assert_eq!(req.status, StatusCode::CREATED, "{}", req.body);
+    assert_eq!(req.body["status"], "pending");
+    assert_eq!(req.body["auto_accepted"], false);
+    assert!(req.body["responded_at"].is_null());
+    assert_eq!(req.body["addressee"]["id"], contact_id);
+    let req_id = req.id().to_string();
+
+    // Not auto-approved: friend list does not include the virtual contact yet.
+    let friends = app.get("/api/v1/friends", Some(&friend.token)).await;
+    assert!(!friends.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["user"]["id"] == contact_id));
+
+    let base = format!("/api/v1/virtual-contacts/{contact_id}");
+    // Owner approval queue lists the pending request.
+    let incoming = app
+        .get(
+            &format!("{base}/friend-requests?direction=incoming&status=pending"),
+            Some(&owner.token),
+        )
+        .await;
+    assert_eq!(incoming.status, StatusCode::OK, "{}", incoming.body);
+    assert_eq!(incoming.arr("items").len(), 1);
+    assert_eq!(incoming.body["items"][0]["id"], req_id);
+    assert_eq!(incoming.body["items"][0]["requester"]["id"], friend.id);
+    assert_eq!(incoming.body["items"][0]["addressee"]["id"], contact_id);
+
+    // Non-owner cannot list or approve.
+    assert_error(
+        &app.get(&format!("{base}/friend-requests"), Some(&friend.token))
+            .await,
+        StatusCode::FORBIDDEN,
+        "not_virtual_owner",
+    );
+    assert_error(
+        &app.post(
+            &format!("{base}/friend-requests/{req_id}/accept"),
+            Some(&friend.token),
+            None,
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        "not_virtual_owner",
+    );
+
+    let accepted = app
+        .post(
+            &format!("{base}/friend-requests/{req_id}/accept"),
+            Some(&owner.token),
+            None,
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
+    assert_eq!(accepted.body["status"], "accepted");
+    assert!(accepted.body["responded_at"].is_string());
+    let accept_again = app
+        .post(
+            &format!("{base}/friend-requests/{req_id}/accept"),
+            Some(&owner.token),
+            None,
+        )
+        .await;
+    assert_error(&accept_again, StatusCode::CONFLICT, "conflict");
+
+    // Friend list + direct conversation now exist.
+    let friends = app.get("/api/v1/friends", Some(&friend.token)).await;
+    assert!(friends.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["user"]["id"] == contact_id && i["is_virtual"] == true));
+    let convs = app.get("/api/v1/conversations", Some(&friend.token)).await;
+    assert!(convs.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["peer"]["id"] == contact_id));
+
+    // Reject path.
+    let other = user(&app, "other_01", "Other").await;
+    let req2 = app
+        .post(
+            "/api/v1/friends/requests",
+            Some(&other.token),
+            Some(json!({"user_id": contact_id})),
+        )
+        .await;
+    assert_eq!(req2.status, StatusCode::CREATED, "{}", req2.body);
+    let req2_id = req2.id().to_string();
+    let rejected = app
+        .post(
+            &format!("{base}/friend-requests/{req2_id}/reject"),
+            Some(&owner.token),
+            None,
+        )
+        .await;
+    assert_eq!(rejected.status, StatusCode::OK, "{}", rejected.body);
+    assert_eq!(rejected.body["status"], "rejected");
+    assert!(!app
+        .get("/api/v1/friends", Some(&other.token))
+        .await
+        .arr("items")
+        .iter()
+        .any(|i| i["user"]["id"] == contact_id));
+
+    // Owner is auto-friend with own virtual contact at creation.
+    let owner_friends = app.get("/api/v1/friends", Some(&owner.token)).await;
+    assert!(owner_friends.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["user"]["id"] == contact_id));
+
+    // After the virtual contact is soft-deleted, adding it returns 409.
+    app.delete(&base, Some(&owner.token)).await;
+    let deleted = app
+        .post(
+            "/api/v1/friends/requests",
+            Some(&other.token),
+            Some(json!({"user_id": contact_id})),
+        )
+        .await;
+    assert_error(&deleted, StatusCode::CONFLICT, "virtual_contact_deleted");
+}
+
+#[tokio::test]
+async fn virtual_contact_auto_accept_friends_policy_switch() {
+    let app = test_app().await;
+    let owner = user(&app, "owner_01", "Owner").await;
+    let contact_id = create_virtual(&app, &owner, "Mochi").await;
+    let base = format!("/api/v1/virtual-contacts/{contact_id}");
+
+    // Default off.
+    let policies = app
+        .get(&format!("{base}/policies"), Some(&owner.token))
+        .await;
+    assert_eq!(policies.status, StatusCode::OK);
+    assert_eq!(policies.body["default"]["auto_accept_friends"], false);
+
+    // Enable auto-accept.
+    let enabled = app
+        .put(
+            &format!("{base}/policies/default"),
+            Some(&owner.token),
+            json!({"auto_reply": true, "allow_tools": true, "auto_accept_friends": true}),
+        )
+        .await;
+    assert_eq!(enabled.status, StatusCode::OK, "{}", enabled.body);
+    assert_eq!(enabled.body["default"]["auto_accept_friends"], true);
+
+    let friend = user(&app, "friend_01", "Friend").await;
     let res = app
         .post(
             "/api/v1/friends/requests",
@@ -313,29 +473,77 @@ async fn virtual_contact_friend_request_auto_approves() {
     assert!(res.body["responded_at"].is_string());
     assert_eq!(res.body["addressee"]["id"], contact_id);
 
-    let friends = app.get("/api/v1/friends", Some(&friend.token)).await;
-    assert!(friends.body["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|i| i["user"]["id"] == contact_id && i["is_virtual"] == true));
-
-    // Owner is auto-friend with own virtual contact at creation.
-    let owner_friends = app.get("/api/v1/friends", Some(&owner.token)).await;
-    assert!(owner_friends.body["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|i| i["user"]["id"] == contact_id));
-
-    // A direct conversation was auto-created by the auto-accept.
+    // Auto-approved requests create the direct conversation immediately.
     let convs = app.get("/api/v1/conversations", Some(&friend.token)).await;
     assert!(convs.body["items"]
         .as_array()
         .unwrap()
         .iter()
         .any(|c| c["peer"]["id"] == contact_id));
+    // Owner approval queue has no pending requests.
+    let pending = app
+        .get(
+            &format!("{base}/friend-requests?direction=incoming&status=pending"),
+            Some(&owner.token),
+        )
+        .await;
+    assert!(pending.arr("items").is_empty());
 
+    // Disable auto-accept -> next request stays pending.
+    let disabled = app
+        .put(
+            &format!("{base}/policies/default"),
+            Some(&owner.token),
+            json!({"auto_reply": true, "allow_tools": true, "auto_accept_friends": false}),
+        )
+        .await;
+    assert_eq!(disabled.status, StatusCode::OK);
+    assert_eq!(disabled.body["default"]["auto_accept_friends"], false);
+    let other = user(&app, "other_01", "Other").await;
+    let pending_res = app
+        .post(
+            "/api/v1/friends/requests",
+            Some(&other.token),
+            Some(json!({"user_id": contact_id})),
+        )
+        .await;
+    assert_eq!(
+        pending_res.status,
+        StatusCode::CREATED,
+        "{}",
+        pending_res.body
+    );
+    assert_eq!(pending_res.body["status"], "pending");
+    assert_eq!(pending_res.body["auto_accepted"], false);
+
+    // Creating with policy.auto_accept_friends=true also auto-accepts.
+    let auto_vc = app
+        .post(
+            "/api/v1/virtual-contacts",
+            Some(&owner.token),
+            Some(json!({
+                "display_name": "Auto", "persona": "P",
+                "policy": {"auto_reply": true, "allow_tools": true, "auto_accept_friends": true}
+            })),
+        )
+        .await;
+    assert_eq!(auto_vc.status, StatusCode::CREATED, "{}", auto_vc.body);
+    assert_eq!(auto_vc.body["policy"]["auto_accept_friends"], true);
+    let auto_id = auto_vc.body["user"]["id"].as_str().unwrap().to_string();
+    let third = user(&app, "third_01", "Third").await;
+    let auto_res = app
+        .post(
+            "/api/v1/friends/requests",
+            Some(&third.token),
+            Some(json!({"zak_id": auto_vc.body["user"]["zak_id"]})),
+        )
+        .await;
+    assert_eq!(auto_res.status, StatusCode::OK, "{}", auto_res.body);
+    assert_eq!(auto_res.body["status"], "accepted");
+    assert_eq!(auto_res.body["auto_accepted"], true);
+    let _ = auto_id;
+
+    // Self is already owner-friend -> conflict.
     let again = app
         .post(
             "/api/v1/friends/requests",
@@ -344,20 +552,4 @@ async fn virtual_contact_friend_request_auto_approves() {
         )
         .await;
     assert_error(&again, StatusCode::CONFLICT, "already_friends");
-
-    // After the virtual contact is soft-deleted, adding it returns 409.
-    app.delete(
-        &format!("/api/v1/virtual-contacts/{contact_id}"),
-        Some(&owner.token),
-    )
-    .await;
-    let other = user(&app, "other_01", "Other").await;
-    let deleted = app
-        .post(
-            "/api/v1/friends/requests",
-            Some(&other.token),
-            Some(json!({"user_id": contact_id})),
-        )
-        .await;
-    assert_error(&deleted, StatusCode::CONFLICT, "virtual_contact_deleted");
 }

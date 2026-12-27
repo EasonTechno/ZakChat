@@ -38,6 +38,7 @@ use crate::state::AppState;
 
 pub const DEFAULT_AUTO_REPLY: bool = true;
 pub const DEFAULT_ALLOW_TOOLS: bool = true;
+pub const DEFAULT_AUTO_ACCEPT_FRIENDS: bool = false;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedPolicy {
@@ -101,6 +102,9 @@ pub fn default_policy_values(policies: &[VirtualContactPolicy]) -> PolicyValues 
         allow_tools: row
             .and_then(|p| p.allow_tools)
             .unwrap_or(defaults.allow_tools),
+        auto_accept_friends: row
+            .and_then(|p| p.auto_accept_friends)
+            .unwrap_or(DEFAULT_AUTO_ACCEPT_FRIENDS),
     }
 }
 
@@ -160,7 +164,7 @@ pub async fn user_summaries(
             user.id,
             UserSummary {
                 id: user.id,
-                rain_id: user.rain_id.clone(),
+                zak_id: user.zak_id.clone(),
                 display_name: user.display_name.clone(),
                 avatar_url: signed.0,
                 avatar_url_expires_at: signed.1,
@@ -259,6 +263,7 @@ mod tests {
             friend_user_id: friend,
             auto_reply,
             allow_tools,
+            auto_accept_friends: None,
             updated_by: None,
             created_at: now,
             updated_at: now,

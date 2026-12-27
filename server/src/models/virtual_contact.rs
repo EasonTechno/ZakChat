@@ -37,6 +37,9 @@ pub struct VirtualContactPolicy {
     pub friend_user_id: Option<Uuid>,
     pub auto_reply: Option<bool>,
     pub allow_tools: Option<bool>,
+    /// Default scope only: auto-accept incoming friend requests on behalf of the
+    /// virtual contact (false by default; requests stay pending for owner review).
+    pub auto_accept_friends: Option<bool>,
     pub updated_by: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -264,6 +267,13 @@ pub struct SandboxLog {
 pub struct PolicyValues {
     pub auto_reply: bool,
     pub allow_tools: bool,
+    #[serde(default)]
+    pub auto_accept_friends: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PovStartConversationRequest {
+    pub user_id: Uuid,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

@@ -85,7 +85,7 @@ async fn setup_app(app: &TestApp) -> (TestUser, TestUser, String, String) {
     let owner = user(app, "owner_01", "Owner").await;
     let friend = user(app, "friend_01", "Friend").await;
     let contact_id = create_virtual(app, &owner, "Mochi").await;
-    add_virtual_friend(app, &friend, &contact_id).await;
+    add_virtual_friend(app, &owner, &friend, &contact_id).await;
     let (conv_id, _) = start_direct(app, &friend, &contact_id).await;
     (owner, friend, contact_id, conv_id)
 }
@@ -372,7 +372,7 @@ async fn trigger_and_distillation_enqueue_to_vc_queue_and_distill_apply_runs_asy
     let contact_id = create_virtual(&app, &owner, "Mochi").await;
     let contact_uuid = Uuid::parse_str(&contact_id).unwrap();
     let base = format!("/api/v1/virtual-contacts/{contact_id}");
-    add_virtual_friend(&app, &friend, &contact_id).await;
+    add_virtual_friend(&app, &owner, &friend, &contact_id).await;
     let (conv_id, _) = start_direct(&app, &friend, &contact_id).await;
 
     // Message send enqueues the trigger to zakchat:vc:trigger (when queued).

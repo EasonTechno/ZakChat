@@ -9,10 +9,10 @@
 | 术语 | 定义 |
 |---|---|
 | 真人用户 | `users.is_virtual = false` 的账号，可登录、加好友、私聊、群聊、发朋友圈。 |
-| 虚拟联系人 | `users.is_virtual = true` 的正式用户，拥有 `userId` 与 `rainId`，与真人共用 `users` 表、好友关系、会话、消息、群成员模型。唯一区别：**只有创建者能让它开口**；不能登录。 |
+| 虚拟联系人 | `users.is_virtual = true` 的正式用户，拥有 `userId` 与 `zakId`，与真人共用 `users` 表、好友关系、会话、消息、群成员模型。唯一区别：**只有创建者能让它开口**；不能登录。 |
 | 创建者（owner） | `users.owner_id = 创建者 userId` 的真人用户。 |
-| Elite | `users.is_elite = true` 的真人用户，可创建虚拟联系人（P2 由后台/数据库开通，无自助购买）。 |
-| rainId | 每个用户（含虚拟联系人）唯一、不可变、可搜索的短 ID，格式 `^[a-z0-9_]{4,24}$`。 |
+| Elite（历史字段） | `users.is_elite` 字段保留以兼容旧数据/响应，但 **0.1.2 起不再作为任何门槛**：创建虚拟联系人仅要求已登录。 |
+| zakId | 每个用户（含虚拟联系人）唯一、不可变、可搜索的短 ID，格式 `^[a-z0-9_]{4,24}$`。 |
 | 直接会话 | `conversations.type = 'direct'`，两个成员的一对一会话。 |
 | 群会话 | `conversations.type = 'group'`，与 `groups` 一一对应。 |
 | 代发（impersonation） | 创建者以虚拟联系人的身份发出消息，`messages.source = 'impersonation'`、`actor_id = 创建者 id`。 |
@@ -33,7 +33,7 @@
 
 ## 1. 产品定位与原则
 
-1. **独立产品**：ZakChat 完全独立于 RainChat，全新服务端（Rust，不依赖 `rainchat-server`）与全新 Android 客户端，云端数据 + 本地缓存，Android 先行。
+1. **独立产品**：ZakChat 为独立品牌（历史背景：自旧项目另起炉灶），全新服务端（Rust，不依赖外部旧服务）与全新 Android 客户端，云端数据 + 本地缓存，Android 先行。
 2. **界面与交互**：全部界面由 mochi-compose 0.7.1 组件构建，强调协调、丝滑、深色/浅色与旧系统回退（Android 6+ / minSdk 23 / compileSdk 36 / Kotlin 2.3）。**质量验收标准：达到 mochi 官方 demo app（`mochi-showcase` / `example` / 官方 demo APK）同等效果**，逐页对照官方 demo 的组件用法、动效与完成度，优先直接复用官方 demo 的组件组合（逐屏验收见 [mochi-components.md](mochi-components.md)、[roadmap.md](roadmap.md)）。
 3. **聊天基础设施**：采用成熟开源 IM SDK 的传输能力（推荐方案见 `architecture.md` ADR-003），消息真相源、业务、虚拟联系人全部在 Rust 核心。
 4. **虚拟联系人是一等用户**：不是特殊会话、不是 bot 字段，而是 `users` 表中的正式用户；对外表现与真人一致（头像、气泡、群成员、好友、朋友圈可见作者资料），除「只有创建者能让它开口、不能登录」外不设差异。
@@ -47,12 +47,12 @@
 
 | 功能 | 说明 |
 |---|---|
-| 注册 | `POST /api/v1/auth/register`：`username`（3–32，`[a-z0-9_]`）、`password`（8–72）、`display_name`（1–32）、设备信息；自动生成 `rainId`；首个设备自动登记。 |
-| 登录 | `POST /api/v1/auth/login`：`identifier` 为 `username` 或 `rainId` + `password` + `device`。成功返回 `access_token`、`refresh_token`、`user`、`im` 凭证。 |
+| 注册 | `POST /api/v1/auth/register`：`username`（3–32，`[a-z0-9_]`）、`password`（8–72）、`display_name`（1–32）、设备信息；自动生成 `zakId`；首个设备自动登记。 |
+| 登录 | `POST /api/v1/auth/login`：`identifier` 为 `username` 或 `zakId` + `password` + `device`。成功返回 `access_token`、`refresh_token`、`user`、`im` 凭证。 |
 | 刷新 | `POST /api/v1/auth/refresh`：`refresh_token` + `device_id`。旋转 refresh token；检测到已使用过的旧 token 再次出现时判定重用，吊销整个 token family 并返回 401 `refresh_token_reused`。 |
 | 登出 | `POST /api/v1/auth/logout`：吊销当前会话 refresh token 与设备会话，清理推送 token。 |
 | IM 凭证 | `POST /api/v1/auth/im-token`：为当前设备重新签发 `im` 登录凭证（`im_user_id`、短期 `token`、网关地址），用于实时通道重连。 |
-| 账号属性 | `is_elite`、`rainId`、`displayName`、头像、简介。 |
+| 账号属性 | `is_elite`（兼容字段，不再作为权限门槛）、`zakId`、`displayName`、头像、简介。 |
 | 虚拟账号限制 | 虚拟联系人无 `username`/`password_hash`，登录接口若命中虚拟账号一律 `403 virtual_login_forbidden`；不可调用注册/登录/刷新/登出之外的任何账号安全接口（改密码、设备管理等）。 |
 
 ### 2.2 状态机
@@ -71,7 +71,7 @@
 ### 2.3 交互流程
 
 1. 启动 → 读本地 DataStore：有 refresh token 则先展示缓存界面并后台刷新；无则进登录页。
-2. 登录页：用户名/rainId + 密码，`MochiLoadingButton` 防连点；成功后写入 token、连接实时通道、拉取 `/sync/bootstrap`。
+2. 登录页：用户名/zakId + 密码，`MochiLoadingButton` 防连点；成功后写入 token、连接实时通道、拉取 `/sync/bootstrap`。
 3. 刷新失败（401 `refresh_token_invalid`/`refresh_token_reused`）：清本地 token 与实时连接，`MochiToast` 提示「登录已失效，请重新登录」，跳转登录页。
 
 ### 2.4 空态 / 异常态
@@ -83,12 +83,12 @@
 | 账号已注销/禁用 | 403 `account_disabled`。 |
 | 弱网/超时 | 输入保留，错误提示可重试；不自动重复提交密码。 |
 | 刷新并发 | 单飞（single-flight）：同一时刻只发一次 refresh，其余请求等待结果；失败统一登出。 |
-| 注册用户名/rainId 冲突 | 409 `username_taken` / `rain_id_taken`，表单内联报错。 |
+| 注册用户名/zakId 冲突 | 409 `username_taken` / `zak_id_taken`，表单内联报错。 |
 
 ### 2.5 验收标准
 
-- 注册后自动登录并进入主壳；`rainId` 唯一且可被其他账号通过 `/users/by-rain-id/{rain_id}` 查到。
-- 虚拟联系人凭 `rainId`（或任何标识）调用 `/auth/login` 返回 403 `virtual_login_forbidden`。
+- 注册后自动登录并进入主壳；`zakId` 唯一且可被其他账号通过 `/users/by-zak-id/{zak_id}` 查到。
+- 虚拟联系人凭 `zakId`（或任何标识）调用 `/auth/login` 返回 403 `virtual_login_forbidden`。
 - 同一 refresh token 第二次使用返回 401 `refresh_token_reused`，该设备链下所有 refresh token 立即失效。
 - access token 过期后首个请求自动 refresh 并无感重试，成功不跳登录页。
 - 登出后 refresh token 失效、实时连接断开、该设备不再收到推送。
@@ -102,8 +102,8 @@
 | 读取自己 | `GET /api/v1/me`（含 `is_elite`、未读数汇总） |
 | 修改资料 | `PATCH /api/v1/me`：`display_name`、`avatar_attachment_id`、`bio`（≤ 200） |
 | 修改密码 | `PUT /api/v1/me/password`：`old_password`、`new_password`（成功后吊销其他设备会话） |
-| 查看他人资料 | `GET /api/v1/users/{user_id}`、`GET /api/v1/users/by-rain-id/{rain_id}`；返回 `is_virtual`、`deleted_at`、与我的关系 `relationship`（`none|friend|pending_in|pending_out|self`） |
-| 搜索用户 | `GET /api/v1/users/search?q=`：按 `rain_id` 精确或 `display_name` 前缀/包含（不区分大小写），排除 `deleted_at IS NOT NULL`；包含虚拟联系人 |
+| 查看他人资料 | `GET /api/v1/users/{user_id}`、`GET /api/v1/users/by-zak-id/{zak_id}`；返回 `is_virtual`、`deleted_at`、与我的关系 `relationship`（`none|friend|pending_in|pending_out|self`） |
+| 搜索用户 | `GET /api/v1/users/search?q=`：按 `zak_id` 精确或 `display_name` 前缀/包含（不区分大小写），排除 `deleted_at IS NOT NULL`；包含虚拟联系人 |
 | 设备管理 | `PUT /api/v1/me/devices/{device_id}`（名称、`push_provider`、`push_token`）、`DELETE /api/v1/me/devices/{device_id}`（移除设备并踢下线） |
 
 ### 3.2 多端规则
@@ -126,8 +126,8 @@
 
 | 功能 | 接口 | 说明 |
 |---|---|---|
-| 发送好友申请 | `POST /api/v1/friends/requests`：`{user_id}` 或 `{rain_id}`，可选 `message`（≤ 100） | 唯一键 `(requester_id, addressee_id)` 活跃记录。 |
-| 自动通过规则 | — | **目标用户 `is_virtual = true` 且未删除（`deleted_at IS NULL`）→ 立即创建 `accepted` 关系，响应 200 `{status:"accepted", auto_accepted:true, friendship}`；** 目标为真人 → 201 `{status:"pending"}`。创建者与自己的虚拟联系人建号时自动成为好友。 |
+| 发送好友申请 | `POST /api/v1/friends/requests`：`{user_id}` 或 `{zak_id}`（历史输入别名 `rain_id` 兼容），可选 `message`（≤ 100） | 唯一键 `(requester_id, addressee_id)` 活跃记录。 |
+| 自动通过规则 | — | 0.1.2 起**默认创建 `pending`（201，`auto_accepted=false`）**；目标为虚拟联系人时，仅当该虚拟联系人默认策略 `auto_accept_friends=true` 才自动创建 `accepted`（200，`auto_accepted=true`）并创建直达会话；否则由创建者通过 `/virtual-contacts/{id}/friend-requests/{request_id}/accept|reject` 审批。创建者与自己的虚拟联系人建号时自动成为好友。 |
 | 收到的申请 | `GET /api/v1/friends/requests?direction=incoming|outgoing&status=pending` | 分页。 |
 | 接受 / 拒绝 | `POST /api/v1/friends/requests/{id}/accept`、`/reject` | 仅 `addressee_id == 自己` 且 `status='pending'` 可操作。 |
 | 好友列表 | `GET /api/v1/friends?q=` | 返回 `user` 摘要 + `is_virtual` + `friend_since`；按 `display_name` 排序。 |
@@ -139,36 +139,37 @@
 - 不能加自己（422 `validation_error`）；目标不存在或已删除 → 404 `not_found`；目标虚拟联系人已删除 → 409 `virtual_contact_deleted`。
 - 已有 `pending`（任一方向）或 `accepted` → 409 `already_friends`（若已有反向 `pending`，客户端应引导去「接受申请」）。
 - 被拒绝后允许重新申请：复用原行，更新 `requester_id/addressee_id`、`status='pending'`、`responded_at=NULL`。
-- 删除好友后 `DELETE /friends/{user_id}` 硬删关系行；再次申请需重新走流程（虚拟联系人仍自动通过）。
-- 虚拟联系人**不能**主动发起好友申请（无登录态，不存在对应接口）。
+- 删除好友后 `DELETE /friends/{user_id}` 硬删关系行；再次申请需重新走流程（虚拟联系人仍按 `auto_accept_friends` 策略处理）。
+- 虚拟联系人不能登录自行发起好友申请；创建者可通过 POV `POST /virtual-contacts/{id}/pov/friends/requests` 代其发起（目标收到正常的 pending 申请）。
 
 ### 4.2 状态机
 
 ```
 none --发送申请(真人)--> pending --接受--> accepted --删除好友--> none
 pending --拒绝--> rejected --重新申请--> pending
-none --发送申请(虚拟联系人且未删除)--> accepted (auto_accepted=true)
+none --发送申请--> pending (201；目标为虚拟联系人且 default policy auto_accept_friends=false 时由创建者审批)
+none --发送申请(目标虚拟联系人且 auto_accept_friends=true)--> accepted (auto_accepted=true, 200)
 ```
 
 ### 4.3 交互流程
 
 1. 搜索页/资料页点击「加好友」→ 调 `POST /friends/requests`。
-2. 若 `auto_accepted=true`：直接进入「已是好友」态，`MochiToast`「已添加，开始聊天吧」，并出现「发消息」按钮；同时服务端已建好（或复用）直接会话。
+2. 若 `auto_accepted=true`（仅目标虚拟联系人开启 `auto_accept_friends=true`）：直接进入「已是好友」态，`MochiToast`「已添加，开始聊天吧」，并出现「发消息」按钮；同时服务端已建好（或复用）直接会话。默认 `pending` 时申请人等待对方/虚拟联系人创建者通过。
 3. 若 `pending`：资料页按钮变「等待验证」，对方收到 `friend.requested` 同步事件与本地通知。
 
 ### 4.4 空态 / 异常态
 
-- 好友列表为空：`MochiEmptyState`「还没有好友」+「搜索用户 / 通过 rainId 添加」按钮。
+- 好友列表为空：`MochiEmptyState`「还没有好友」+「搜索用户 / 通过 zakId 添加」按钮。
 - 申请列表为空：`MochiEmptyState`「暂无好友申请」。
 - 虚拟联系人已删除：资料页显示墓碑态（昵称 + 「该用户已注销」），「加好友」按钮禁用，直接调用接口返回 409 `virtual_contact_deleted`。
 - 网络失败：按钮恢复可点，`MochiToast` 错误提示。
 
 ### 4.5 验收标准
 
-- 任意真人用户对未删除的虚拟联系人发起好友申请，无需对方确认即变为 `accepted`，且返回码为 200 而非 201。
+- 任意真人用户对未删除的虚拟联系人发起好友申请：默认 `pending`（201，`auto_accepted=false`），创建者可用审批接口或面板通过/拒绝；仅当虚拟联系人默认策略 `auto_accept_friends=true` 时自动变为 `accepted`（200）。
 - 同一对用户重复申请返回 409 `already_friends`，不产生重复行（数据库唯一索引兜底）。
 - 接受申请后双方 `GET /friends` 均出现对方，且双方所有在线设备收到 `friend.accepted` 事件。
-- 删除好友后 `relationship` 变 `none`；对虚拟联系人再次申请仍自动通过。
+- 删除好友后 `relationship` 变 `none`；对虚拟联系人再次申请按当前 `auto_accept_friends` 策略处理（默认 pending）。
 
 ## 5. 会话与消息
 
@@ -363,7 +364,7 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 
 ## 7.5 主页：AI 建议卡片（owner 新增，2026-12-26）
 
-- **定位**：底部第 1 个 Tab「主页」，RainChat 风格的 AI 建议卡片聚合页；**所有 UI 100% 使用 mochi 现成组件**；固定 5 张卡片，顺序不可变：① 智能日程 ② 待处理消息 ③ 今日总结 ④ 智能建议 ⑤ 智能控制。
+- **定位**：底部第 1 个 Tab「主页」，独立品牌风格的 AI 建议卡片聚合页（历史调研参考，非 Rain 品牌）；**所有 UI 100% 使用 mochi 现成组件**；固定 5 张卡片，顺序不可变：① 智能日程 ② 待处理消息 ③ 今日总结 ④ 智能建议 ⑤ 智能控制。
 - **无演示数据（硬要求）**：任何构建（含 P1 静态壳与 P2/P3 上线版本）都**不得**用假数据/示例日程/示例消息/示例建议填充卡片；无真实数据或接口未接入时，每张卡片必须显示空状态。`showcase` 组件演示区不属于主页业务数据，不得被主页复用。
 - **卡片通用规范**：
   - 卡片头像/标识一律使用 **mochi 图标**（`MochiLucideIcon` 承托于 `MochiListIconTile`）；**不得使用文字、首字母/文字头像、emoji 或自绘图形**；不得用 `MochiAvatar` 文字头像作为卡片标识。
@@ -377,7 +378,7 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 | 2 | **待处理消息** | `inbox` | 未读会话、被 @ 的消息、待处理好友申请 | 本地 Room + `/sync/*`（未读数、mentions、好友申请） | 「没有待处理的消息」 | 点条目跳会话/好友申请 |
 | 3 | **今日总结** | `sparkles` | 今日统计：收到/发出消息数、活跃会话数、AI 回复数、新动态数（`MochiStatRow`/`MochiStat`） | 本地缓存聚合（真实统计，零新接口） | 「今天还没有聊天记录」 | 展开今日摘要 |
 | 4 | **智能建议** | `lightbulb` | 基于真实上下文的建议动作 ≤ 3 条（回复某会话、查看新动态、调整某虚拟联系人 autoReply 等） | P2：规则推导（来自真实未读/@/好友申请/虚拟联系人状态）；P3 可选 AI（待 LLM 决策） | 「暂时没有建议」 | 点建议执行或跳转 |
-| 5 | **智能控制** | `sliders-horizontal` | 快捷控制：勿扰/免打扰概览、我的虚拟联系人（autoReply 概览）、创建虚拟联系人入口 | 本地设置 + `GET /virtual-contacts/mine` | 「还没有可控制的智能功能」+ `MochiButton("创建虚拟联系人")`（仅 Elite；非 Elite 显示说明） | 切换开关/跳转虚拟联系人列表 |
+| 5 | **智能控制** | `sliders-horizontal` | 快捷控制：勿扰/免打扰概览、我的虚拟联系人（autoReply 概览）、创建虚拟联系人入口 | 本地设置 + `GET /virtual-contacts/mine` | 「还没有可控制的智能功能」+ `MochiButton("创建虚拟联系人")`（任意已登录用户可创建；0.1.2 取消 Elite 门槛） | 切换开关/跳转虚拟联系人列表 |
 
 - **状态机**：每卡 `loading → (empty | data | error)`；下拉刷新重新进入 loading；无数据时保持 empty，**永不回退到演示数据**；网络失败且有缓存时展示缓存 + 顶部 `MochiNotificationHost` 提示；无缓存则 error 态可重试。加载超过 3 秒超时进入 error/empty，不得骨架永久停留。
 - **空态 / 异常态**：P1 静态壳（未接后端）五卡全部显示空态；离线且无缓存时显示空态或错误重试，不崩溃；未登录不进入主页（走登录流程）。
@@ -447,9 +448,9 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 
 ### 9.1 统一定义
 
-- 虚拟联系人**就是** `users` 表中的正式用户：拥有 `userId`（UUID）、`rainId`、`display_name`、头像、简介、`is_virtual = true`、`owner_id`（创建者 userId）、`deleted_at`（墓碑）。
+- 虚拟联系人**就是** `users` 表中的正式用户：拥有 `userId`（UUID）、`zakId`、`display_name`、头像、简介、`is_virtual = true`、`owner_id`（创建者 userId）、`deleted_at`（墓碑）。
 - 与真人**唯一区别**：**只有创建者能让它开口**（AI 触发回复、代发）；不能登录。
-- 和真人完全一样的能力：被搜索、加好友（申请自动通过）、私聊、被拉进群、@、收发文字/图片/文件、被撤回、在群成员/好友/会话资料中展示；真人好友给它发消息、发图片、发文件、拉群均正常。
+- 和真人完全一样的能力：被搜索、加好友（默认 pending，由创建者审批或 `auto_accept_friends=true` 自动通过）、私聊、被拉进群、@、收发文字/图片/文件、被撤回、在群成员/好友/会话资料中展示；真人好友给它发消息、发图片、发文件、拉群均正常。创建者可通过 POV 接口以虚拟联系人视角查看好友/会话/申请、代其加好友与代发消息。
 - 任何真人用户可加它为好友、私聊、拉群；给它发文字/图片/文件是好友/群成员的正常聊天能力。
 - 创建者额外能力（其他人一律没有）：编辑资料/人格、策略配置、代发（impersonation）、查看思考/调用日志、沙箱查看与排障（exec）、人格蒸馏、记忆管理（列表/新增/清空）、删除；非创建者访问任何控制面接口返回 **403 `not_virtual_owner`**。
 
@@ -479,13 +480,14 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 
 ### 9.5 创建与管理
 
-- **创建（Elite）**：`POST /api/v1/virtual-contacts`，需 `is_elite=true`，否则 403 `elite_required`。字段：`display_name`（1–32，必填）、`avatar_attachment_id?`、`persona`（1–8000，必填）、`tagline?`（≤ 80）、`greeting?`（≤ 500）、`group_reply_mode?`（`mention_only` 默认 | `all`）、`policy?`（`auto_reply=true`、`allow_tools=true`）。服务端：
-  1. 创建 `users` 行：`is_virtual=true`、`owner_id=创建者`、`username/email/password_hash=NULL`、生成唯一 `rainId`；
+- **创建（0.1.2 起任意已登录用户）**：`POST /api/v1/virtual-contacts`，无 Elite 门槛（`is_elite` 字段保留兼容但不再校验）。字段：`display_name`（1–32，必填）、`avatar_attachment_id?`、`persona`（1–8000，必填）、`tagline?`（≤ 80）、`greeting?`（≤ 500）、`group_reply_mode?`（`mention_only` 默认 | `all`）、`policy?`（`auto_reply=true`、`allow_tools=true`、`auto_accept_friends=false`）。服务端：
+  1. 创建 `users` 行：`is_virtual=true`、`owner_id=创建者`、`username/email/password_hash=NULL`、生成唯一 `zakId`；
   2. 创建 `virtual_contacts` 行与默认策略行（`scope='default'`）；
   3. 自动建立创建者 ↔ 虚拟联系人的 `accepted` 好友关系；
   4. 写 `sync_events`（owner 设备可见）；
   5. 不预启动沙箱（首次触发时懒启动）。
-- **任何人加好友**：自动通过（见 §4.1），无人数上限（可配置）。
+- **好友申请（0.1.2 调整）**：默认**不自动通过**，创建 `pending` 申请；创建者可在虚拟联系人面板通过 `GET /virtual-contacts/{id}/friend-requests?direction=incoming&status=pending` 查看，并用 `POST /virtual-contacts/{id}/friend-requests/{request_id}/accept|reject` 处理。仅当默认策略 `auto_accept_friends=true` 时自动通过（`auto_accepted=true`、200），无人数上限（可配置）。
+- **虚拟联系人视角（POV，仅创建者）**：`GET /virtual-contacts/{id}/pov/friends`、`GET/POST /virtual-contacts/{id}/pov/conversations`（`{user_id}` 打开/发起直达会话）、`GET/POST /virtual-contacts/{id}/pov/friends/requests`（以虚拟联系人身份收发申请）；代发沿用 `POST /virtual-contacts/{id}/impersonate`（虚拟联系人是会话成员即可，创建者无需是成员；落库 `source=impersonation`、`sender_id=虚拟联系人`、`actor_id=创建者`）。
 - **私聊 / 拉群 / 发消息**：与真人一致；好友或群成员发给它的文字/图片/文件正常落库。
 - **编辑（创建者）**：`PATCH /api/v1/virtual-contacts/{id}` 可改 `display_name`、`avatar_attachment_id`、`bio`、`tagline`、`greeting`、`persona`、`group_reply_mode`；修改写 `vc_audit_logs` 与 `sync_events`（好友看到昵称/头像变更）。
 - **删除（创建者，软删墓碑）**：`DELETE /api/v1/virtual-contacts/{id}`：
@@ -525,14 +527,15 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 | 操作 | 未登录 | 普通真人用户 | 虚拟联系人的好友 | 与虚拟联系人同群的成员 | 创建者（owner） |
 |---|---|---|---|---|---|
 | 查看虚拟联系人公开资料（昵称/头像/tagline/greeting/是否已注销） | 401 | ✅ | ✅ | ✅ | ✅ |
-| 搜索到虚拟联系人 / 加好友（自动通过） | 401 | ✅ | ✅（已好友返回 409 `already_friends`） | ✅ | ✅（已是好友） |
+| 搜索到虚拟联系人 / 加好友（默认 pending，由创建者审批） | 401 | ✅ | ✅（已好友返回 409 `already_friends`） | ✅ | ✅（已是好友） |
 | 私聊 / 群聊给它发文字、图片、文件 | 401 | ❌ 需先成为好友（直接会话要求好友；群内需在群） | ✅ | ✅ | ✅ |
 | 被它回复（命中 autoReply 与触发规则） | — | — | ✅ | ✅（群内按 `group_reply_mode`） | ✅ |
 | 拉它进群 | 401 | ✅（任意群活跃成员可拉人） | ✅ | ✅ | ✅ |
 | 查看它的 AI 回复、历史消息 | 401 | 仅所在会话历史 | ✅ | ✅ | ✅ |
-| 创建虚拟联系人 | 401 | 仅 Elite（否则 403 `elite_required`） | — | — | — |
+| 创建虚拟联系人 | 401 | ✅ | ✅ | ✅ | ✅ |
 | 编辑资料 / 人格 / 分组策略 | 401 | ❌ 403 `not_virtual_owner` | ❌ 403 `not_virtual_owner` | ❌ 403 `not_virtual_owner` | ✅ |
-| 代发（impersonation） | 401 | ❌ 403 `not_virtual_owner` | ❌ 403 `not_virtual_owner` | ❌ 403 `not_virtual_owner` | ✅（且创建者须为该会话成员） |
+| 代发（impersonation） | 401 | ❌ 403 `not_virtual_owner` | ❌ 403 `not_virtual_owner` | ❌ 403 `not_virtual_owner` | ✅（虚拟联系人须为该会话活跃成员） |
+| 好友申请审批 / POV 好友·会话·申请 | 401 | ❌ 403 `not_virtual_owner` | ❌ 403 `not_virtual_owner` | ❌ 403 `not_virtual_owner` | ✅ |
 | 看思考/调用日志、Run 列表 | 401 | ❌ 403 `not_virtual_owner` | ❌ 403 `not_virtual_owner` | ❌ 403 `not_virtual_owner` | ✅ |
 | 沙箱状态/日志/exec/启停 | 401 | ❌ 403 `not_virtual_owner` | ❌ 403 `not_virtual_owner` | ❌ 403 `not_virtual_owner` | ✅ |
 | 记忆列表 / 新增 / 清空 | 401 | ❌ 403 `not_virtual_owner` | ❌ 403 `not_virtual_owner` | ❌ 403 `not_virtual_owner` | ✅ |
@@ -600,8 +603,7 @@ friend override 字段(非 NULL) > default policy 字段 > 代码默认值(auto_
 
 | 场景 | 期望表现 |
 |---|---|
-| 创建面板无虚拟联系人 | `MochiEmptyState`「还没有虚拟联系人」+「创建」按钮（非 Elite 显示「Elite 用户可用」说明）。 |
-| 非 Elite 点击创建 | 客户端提示 + 接口 403 `elite_required`。 |
+| 创建面板无虚拟联系人 | `MochiEmptyState`「还没有虚拟联系人」+「创建」按钮（任意已登录用户均可创建，无 Elite 提示）。 |
 | 好友列表为空（面板内） | 「还没有人添加它」。 |
 | 无 Run / 无思考日志 / 无沙箱日志 / 无记忆 | 对应 Tab 内 `MochiEmptyState` + 说明文字（如「关闭 autoReply 时不会产生运行记录」）。 |
 | `autoReply=false` | 聊天页正常收发文字（仅真人发），不出现「正在输入」；面板显示「自动回复已关闭」。 |
@@ -622,7 +624,7 @@ friend override 字段(非 NULL) > default policy 字段 > 代码默认值(auto_
 ### 9.12 虚拟联系人验收标准
 
 **统一与社交能力**
-1. 创建出的虚拟联系人在 `users` 表可查到，`is_virtual=true`、`owner_id=创建者`、`rain_id` 合法；`GET /users/{id}` 返回与真人一致的字段结构。
+1. 创建出的虚拟联系人在 `users` 表可查到，`is_virtual=true`、`owner_id=创建者`、`zak_id` 合法；`GET /users/{id}` 返回与真人一致的字段结构。
 2. 任意真人对其调用 `POST /friends/requests` 返回 200 且 `status='accepted'`，无需创建者确认；之后可 `POST /conversations` 建直接会话并发送文字、图片、文件。
 3. 任意群成员可把未删除虚拟联系人拉入群，成员列表可见，群消息可 @ 它。
 4. 虚拟联系人调用 `/auth/login`、`/auth/refresh`、`/auth/register` 均无法获得会话（登录 403 `virtual_login_forbidden`）。
@@ -632,7 +634,7 @@ friend override 字段(非 NULL) > default policy 字段 > 代码默认值(auto_
 6. 任意一条回复在所有在线设备上消息 id 与 `seq` 相同；离线设备上线后分页拉取到的是同一条消息而非重复副本。
 
 **可控与权限**
-7. 非创建者（包括好友、群友、其他 Elite 用户）调用以下接口全部返回 403 且 `error.code='not_virtual_owner'`：`PATCH/DELETE /virtual-contacts/{id}`、`PUT/DELETE policies`、`POST impersonate`、`GET runs/events`、`GET sandbox`、`POST sandbox/exec/start/stop/restart`、`GET/POST/DELETE memories`、`POST persona distillations`、`apply`。返回体不得泄露任何控制面数据。
+7. 非创建者（包括好友、群友、其他用户）调用以下接口全部返回 403 且 `error.code='not_virtual_owner'`：`PATCH/DELETE /virtual-contacts/{id}`、`PUT/DELETE policies`、`POST impersonate`、`GET runs/events`、`GET sandbox`、`POST sandbox/exec/start/stop/restart`、`GET/POST/DELETE memories`、`POST persona distillations`、`apply`、`/friend-requests`（审批）、`/pov/friends`、`/pov/conversations`、`/pov/friends/requests`。返回体不得泄露任何控制面数据。
 8. `autoReply=false`（全局或对某好友）时：好友发消息成功落库（201），1 分钟内无 AI 回复、无 Run、无新记忆、触发器 `skipped(auto_reply_off)`；重新开启后下一条消息正常触发。
 9. `allowTools=false` 时：Run 的 `vc_run_events` 不出现 `tool_call`/`tool_result`；沙箱进程无法调用 bash 工具；直接向宿主网关伪造工具请求被拒绝（`403 tool_not_allowed`）。
 10. 创建者代发文字/图片/文件：消息 `sender_id=虚拟联系人`、`source='impersonation'`、`actor_id=创建者`；其他成员看到的是虚拟联系人的普通消息；代发不触发 AI 回复；历史查询与同步事件一致。
@@ -658,7 +660,7 @@ friend override 字段(非 NULL) > default policy 字段 > 代码默认值(auto_
 
 ### 10.2 页面结构（Tab / 区块）
 
-1. **概览**：头像、昵称、`rainId`、`tagline`、创建时间、好友数、当前沙箱状态、`autoReply` 开关（默认策略）、`allowTools` 开关（默认策略）、群回复模式分段控件（`mention_only` / `all`）、最近 5 条 Run。
+1. **概览**：头像、昵称、`zakId`、`tagline`、创建时间、好友数、当前沙箱状态、`autoReply` 开关（默认策略）、`allowTools` 开关（默认策略）、群回复模式分段控件（`mention_only` / `all`）、最近 5 条 Run。
 2. **人格**：`persona` 编辑（多行输入，保存前确认）、`distilled_persona` 只读/清空、人格蒸馏按钮（预览 → 应用）、历史蒸馏记录。
 3. **策略**：默认策略 + 按好友覆盖列表（添加好友覆盖：选择好友、`autoReply` 跟随/开/关、`allowTools` 跟随/开/关、移除覆盖）。
 4. **运行与思考日志**：Run 列表（状态、耗时、tokens、触发消息摘要）→ Run 详情（事件时间线：thought / tool_call / tool_result / llm / error / final）；进行中 Run 可实时刷新/轮询。
@@ -685,7 +687,6 @@ friend override 字段(非 NULL) > default policy 字段 > 代码默认值(auto_
 | 401 | `refresh_token_invalid` / `refresh_token_reused` | refresh 失效/重用 |
 | 403 | `forbidden` | 已登录但无权执行（非成员、非发送者撤回、普通成员改群等） |
 | 403 | `not_virtual_owner` | 非创建者访问虚拟联系人控制面（含代发、策略、日志、沙箱、记忆、蒸馏、编辑、删除） |
-| 403 | `elite_required` | 非 Elite 创建虚拟联系人 |
 | 403 | `virtual_login_forbidden` | 虚拟联系人尝试登录/刷新 |
 | 403 | `account_disabled` | 账号已注销/禁用；目标用户不可用 |
 | 403 | `not_in_conversation` | 非会话成员读写会话 |
@@ -695,7 +696,7 @@ friend override 字段(非 NULL) > default policy 字段 > 代码默认值(auto_
 | 403 | `group_dissolved` | 群已解散 |
 | 404 | `not_found` | 资源不存在或不可见 |
 | 409 | `conflict` | 通用状态冲突 |
-| 409 | `username_taken` / `rain_id_taken` | 注册冲突 |
+| 409 | `username_taken` / `zak_id_taken` | 注册冲突 |
 | 409 | `already_friends` / `friend_request_exists` | 好友关系已存在/申请中 |
 | 409 | `already_member` | 已在群内/已是会话成员（幂等接口可返回 200 的场景除外） |
 | 409 | `virtual_contact_deleted` | 虚拟联系人已软删墓碑 |
@@ -735,10 +736,10 @@ friend override 字段(非 NULL) > default policy 字段 > 代码默认值(auto_
 ## 13. 范围边界（不做 / 延后）
 
 - **不做**：端到端加密（P0–P3 使用传输层加密 + 服务端可检索存储，便于记忆与多端；E2EE 作为后续评估项）、语音/视频通话、直播/短视频、红包/支付、小程序、Web/iOS 客户端（P3 仅 Android）。
-- **不做**：虚拟联系人主动发起好友申请、主动私聊非好友、主动发朋友圈；虚拟联系人拥有自己的设备/登录态。
+- **不做**：虚拟联系人自主（无创建者操作）发起好友申请/私聊非好友/发朋友圈；虚拟联系人拥有自己的设备/登录态（0.1.2 起创建者可经 POV 接口代其发起申请/会话/发言）。
 - **已决策（2026-12-26）**：App 内图片编辑采用方案 C（mochi 外壳 + 自写 Compose Canvas 画布，唯一特批豁免，见 §8.3）；图片加载允许 Coil 仅作非 UI 基础设施；实时通信采用 MobileIMSDK 方案 A（S2C 唤醒通道）；沙箱 Pi 运行时使用现成 agent CLI（选型 P2 定）。
 - **待 owner 决策前不做**：应用内相机拍摄 UI（G4）、语音消息录制/播放（G5）、视频消息（G6）、二维码/扫码（G7）、文件内嵌预览（G8）等（见 [mochi-components.md](mochi-components.md) §6；当前按「系统选择器/系统能力」执行，不自写组件）。
-- **P2 简化**：群邀请无需对方同意（直接拉入）；Elite 仅后台开通；朋友圈不含视频；账号注册不含短信/邮箱验证码（上线前可补）。
+- **P2 简化**：群邀请无需对方同意（直接拉入）；朋友圈不含视频；账号注册已接入邮箱验证码（Resend）；0.1.2 起取消 Elite 创建门槛。
 - **明确延后**：消息编辑、消息转发（P2 用 `MochiShareSheet` 选好友转发，接口复用发送消息）、消息搜索（服务端全文检索）、端到端加密、厂商离线推送完整接入（P3 先接一个通道并保留 no-op/log 提供方）、管理后台。
 
 ## 14. owner 决策记录与待确认问题
@@ -750,17 +751,24 @@ friend override 字段(非 NULL) > default policy 字段 > 代码默认值(auto_
 3. **实时通信 = MobileIMSDK 方案 A 确认**：Android 使用 MobileIMSDK 官方 SDK（`MobileIMSDK4a_tcp`）+ 服务端 Java/Netty sidecar（`MobileIMSDKServer_Open`），**仅作 S2C 唤醒/推送通道**；消息真相源为 Rust REST + PostgreSQL + `sync_events` 游标拉取（详见 `architecture.md` ADR-003）。版本锁定 v6.4 开源版（Apache-2.0）。**生产 TCP TLS 与端口细节仍待定**（见 §14.2）。
 4. **沙箱 Pi 运行时 = 使用现成 agent CLI**：具体 CLI 选型在 **P2** 确定；**P1 保留并冻结 `pi-runtime` 适配器契约**（JSON RunRequest 输入 / NDJSON 事件流输出，fake runtime 跑通链路）。约束：CLI 必须被适配器封装、沙箱内无模型密钥、工具受 `allowTools` 控制、仅经 `GATEWAY_URL` 访问模型（详见 §9.7、`architecture.md` ADR-007）。
 5. **默认启用 mochi 液态玻璃（2026-12-26）**：根 `MochiTheme(materials = mochiGlassMaterials(...))` 默认开启，按官方 demo 效果；仅当运行时检测到模拟器 SwiftShader 不可用时在启动阶段回退为非玻璃材质（`MochiMaterials()`），真机始终保持液态玻璃；页面不得做外观/玻璃分支。规格见 §1 原则 6、§12，组件接线见 `mochi-components.md` §1、`architecture.md` ADR-010。
-6. **新增主页 Tab：AI 建议卡片页（2026-12-26）**：RainChat 风格，UI 全部 mochi 组件；固定五卡（顺序：智能日程 / 待处理消息 / 今日总结 / 智能建议 / 智能控制）；每卡必须有加载/空/错误/数据四态；头像/标识只用 mochi 图标（`MochiLucideIcon` + `MochiListIconTile`），不用文字头像；**无演示数据**。规格见 §7.5，映射见 `mochi-components.md` S16。
+6. **新增主页 Tab：AI 建议卡片页（2026-12-26）**：独立品牌风格（历史调研参考），UI 全部 mochi 组件；固定五卡（顺序：智能日程 / 待处理消息 / 今日总结 / 智能建议 / 智能控制）；每卡必须有加载/空/错误/数据四态；头像/标识只用 mochi 图标（`MochiLucideIcon` + `MochiListIconTile`），不用文字头像；**无演示数据**。规格见 §7.5，映射见 `mochi-components.md` S16。
 7. **聊天与联系人合并为「消息」页（2026-12-26）**：底部 Tab 改为 **主页 / 消息 / 朋友圈 / 我的**；「消息」页顶部标题栏下方放 mochi 切换控件（`MochiSegmentedControl` 或 `MochiTabRow`）在 聊天/联系人 间切换，各自保留滚动/筛选状态。规格见 §5.1，映射见 `mochi-components.md` S03/S04/S10。
+
+### 14.1.1 0.1.2 owner 决策
+
+1. **ZakID 品牌统一（0.1.2）**：ZakChat 独立品牌，RainID / rainId / rain_id 全部改为 ZakID / zakId / zak_id；API 字段/响应/文档/错误码只用 `zak_id`（错误码 `zak_id_taken`），路径 `/users/by-zak-id/{zak_id}`；DB 列/约束/索引由 migration 005 迁移；旧输入别名 `rain_id` 与 `/users/by-rain-id/{zak_id}` 仅作历史兼容。
+2. **删除 Elite 门槛（0.1.2）**：`users.is_elite` 字段保留兼容，但不再作为创建虚拟联系人或任何其他操作的权限门槛；移除 `elite_required` 错误与提示。
+3. **虚拟联系人好友申请（0.1.2）**：不再默认自动通过；好友申请默认 `pending`，由创建者在面板/审批接口通过或拒绝；默认策略新增 `auto_accept_friends`（默认 false），开启后自动通过。创建者拥有虚拟联系人 POV 接口（好友/会话/好友申请）并可代其发起申请/私聊/代发。
 
 ### 14.2 仍待 owner 确认（保持待定）
 
-1. **模型供应商与配额**：使用哪家 LLM（或 OpenAI 兼容网关）？模型名、上下文窗口、是否支持工具调用/视觉（图片消息是否需要模型看图）、embedding 维度（当前迁移预留 `VECTOR(1536)`）、每联系人/每日 token 预算与限流策略。
-2. **Elite 开通方式**：P2 阶段是否仅通过数据库/运维脚本设置 `users.is_elite=true`？编辑/删除权限在 Elite 被撤销后是否保留（当前规格：保留，仅创建需要 Elite）。
-3. **mochi 其余缺口决策**（`mochi-components.md` §6，G1/G2 已决）：**G3** 附件 tray 组合（默认用发布库组件等价组合，不走 example 私有 helper）、**G4** 应用内相机（默认系统相机 Intent）、**G10** Compose 布局原语边界（默认按 P1 开工）、**G5–G9 / G11**（语音、视频、二维码、文件内嵌预览、地图、权限引导，默认不做/系统能力）；如 owner 有不同意见请逐项批注。
-4. **离线推送通道**：国内厂商推送（华为/小米/OPPO/vivo/荣耀）与 FCM 的账号/证书由谁提供、先接哪一家？是否接受 P3 之前以「下次打开/重连拉取」兜底（无离线通知）。
-5. **MobileIMSDK TLS 与部署细节**：生产是否启用 TCP TLS（证书与 8901 端口规划），还是先由内网/反代保护？single-host 部署的 sidecar 资源上限（默认 384MB）确认。
-6. **服务器 82.156.99.214 条件**：是否允许直接暴露 80/443、8901 端口？是否已有域名与 TLS 证书？CPU/内存/磁盘规格（决定 sandbox 并发上限与 `--cpus/--memory`）、是否有对象存储（COS/OSS）可用或先用本地 MinIO。
-7. **注册与账号**：P2 是否只开放用户名+密码注册（无短信/邮箱验证）？是否需要邀请码？
-8. **群规则**：拉人是否免对方同意？虚拟联系人每群上限 10、群成员上限 500 是否合适？
-9. **数据保留**：虚拟联系人删除后控制面数据 30 天物理清理、普通用户软删保留策略是否符合预期？
+1. **Pi 运行时/CLI 具体选型**：`Pi` 具体指哪个运行时/二进制或镜像、基于哪个现成 agent CLI（`PI_CLI_*` 契约已冻结，见 §14.1 第 4 条）；需要提供来源/版本/调用方式与是否支持 `thought`/工具事件流。
+2. **模型供应商与配额**：使用哪家 LLM（或 OpenAI 兼容网关）？模型名、上下文窗口、是否支持工具调用/视觉（图片消息是否需要模型看图）、embedding 维度（当前迁移预留 `VECTOR(1536)`）、每联系人/每日 token 预算与限流策略。
+3. **Elite 开通方式（已决议，0.1.2）**：0.1.2 起 owner 决定删除 Elite 门槛，`users.is_elite` 仅保留字段兼容，不再影响任何权限。
+4. **mochi 其余缺口决策**（`mochi-components.md` §6，G1/G2 已决）：**G3** 附件 tray 组合（默认用发布库组件等价组合，不走 example 私有 helper）、**G4** 应用内相机（默认系统相机 Intent）、**G10** Compose 布局原语边界（默认按 P1 开工）、**G5–G9 / G11**（语音、视频、二维码、文件内嵌预览、地图、权限引导，默认不做/系统能力）；如 owner 有不同意见请逐项批注。
+5. **离线推送通道**：国内厂商推送（华为/小米/OPPO/vivo/荣耀）与 FCM 的账号/证书由谁提供、先接哪一家？是否接受 P3 之前以「下次打开/重连拉取」兜底（无离线通知）。
+6. **MobileIMSDK TLS 与部署细节**：生产是否启用 TCP TLS（证书与 8901 端口规划），还是先由内网/反代保护？single-host 部署的 sidecar 资源上限（默认 384MB）确认。
+7. **服务器 82.156.99.214 条件**：是否允许直接暴露 80/443、8901 端口？是否已有域名与 TLS 证书？CPU/内存/磁盘规格（决定 sandbox 并发上限与 `--cpus/--memory`）、是否有对象存储（COS/OSS）可用或先用本地 MinIO。
+8. **注册与账号**：0.1.2 已上线邮箱验证码注册/找回密码（Resend，生产 `MAIL_ENABLED=true`）；是否保留旧 username 注册兼容、是否需要邀请码待确认。
+9. **群规则**：拉人是否免对方同意？虚拟联系人每群上限 10、群成员上限 500 是否合适？
+10. **数据保留**：虚拟联系人删除后控制面数据 30 天物理清理、普通用户软删保留策略是否符合预期？

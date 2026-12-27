@@ -94,9 +94,9 @@
 **5.1.1 认证与账号（`/auth/*`、`/me*`）**
 
 - 注册→登录→刷新→登出闭环；refresh 轮换 + 重用检测（旧 refresh 第二次使用返回 401 `refresh_token_reused` 并吊销 family）；access 过期刷新无感。
-- **虚拟账号不可登录**：`users.is_virtual=true` 用 `rain_id` 调用 `/auth/login` → 403 `virtual_login_forbidden`；`/auth/refresh` 不产生虚拟用户会话；`POST /auth/register` 无法创建 `is_virtual=true` 用户。
+- **虚拟账号不可登录**：`users.is_virtual=true` 用 `zak_id` 调用 `/auth/login` → 403 `virtual_login_forbidden`；`/auth/refresh` 不产生虚拟用户会话；`POST /auth/register` 无法创建 `is_virtual=true` 用户。
 - 多设备登录与移除设备（`DELETE /me/devices/{device_id}` 吊销会话并踢下线）；修改密码吊销其他设备。
-- 验收：集成测试覆盖以上 + 登录限流 429；`rain_id` 唯一可查。
+- 验收：集成测试覆盖以上 + 登录限流 429；`zak_id` 唯一可查。
 
 **5.1.2 好友与自动通过（`/friends/*`）**
 
@@ -136,7 +136,7 @@
 
 **5.1.8 虚拟联系人控制面（核心，`/virtual-contacts/*`）**
 
-- 创建：Elite 校验（非 Elite 403 `elite_required`）；`users(is_virtual)` + `virtual_contacts` + 默认策略 + 创建者好友 + 审计；`rainId` 生成。
+- 创建：任意已登录用户可创建（0.1.2 起取消 Elite / `elite_required`）；`users(is_virtual)` + `virtual_contacts` + 默认策略 + 创建者好友 + 审计；`zakId` 生成。
 - 编辑/删除：owner 校验；软删墓碑（`deleted_at`、取消触发/Run、沙箱清理、群系统消息、历史不悬空）；非 owner 一律 403 `not_virtual_owner`。
 - 策略：默认 `auto_reply`/`allow_tools` + 按好友覆盖（null 继承）；有效策略解析函数（override 非空 > default > 代码默认）单元测试覆盖 9 种组合。
 - 代发：owner + 双方会话成员校验；消息 `sender_id=contact, source='impersonation', actor_id=owner`；不触发 AI；幂等。
@@ -166,7 +166,7 @@
 - 交付：`mochi-components.md` §4 全部页面 S02–S16 接通真实接口；Room 缓存 + Outbox + SyncEngine + `MobileImSdkTransport`；图片加载接入 Coil（G2 已批准，仅非 UI 基础设施：下载/解码/缓存为 `ImageBitmap`，展示一律走 mochi 内容槽）；**图片编辑器 S15**（G1 已批准方案 C：mochi 外壳 + 自写 Compose Canvas 画布，裁剪/旋转/翻转/滤镜/涂鸦/导出，自写代码仅限 `app/feature/media/editor/canvas/`）；**主页 S16**（固定五卡、真实数据/空态、无演示数据）；**「消息」页合并**（顶部标题栏下 `MochiSegmentedControl`/`MochiTabRow` 在 聊天/联系人 间切换）；默认液态玻璃（`mochiGlassMaterials`，仅模拟器 SwiftShader 启动时运行时回退）；可安装 debug APK。
 - **逐页验收**：按 `mochi-components.md` §4 每屏「验收点」逐条通过，并逐屏与官方 demo 并排对照（截图/录屏记录）。
 - 关键场景（对应 `spec.md` §9.12）：
-  1. 创建虚拟联系人（Elite）→ 好友自动通过 → 发消息 → 1 条 AI 回复出现并在第二台设备同一 `id/seq`；离线设备上线补齐同一条；
+  1. 创建虚拟联系人 → 好友申请由创建者审批（或 default policy `auto_accept_friends=true` 自动通过）→ 发消息 → 1 条 AI 回复出现并在第二台设备同一 `id/seq`；离线设备上线补齐同一条；
   2. 关闭 autoReply（全局 & 按好友）→ 好友发消息落库无回复、无 Run；重开恢复；
   3. 关闭 allowTools → Run 事件无 `tool_call`/`tool_result`；
   4. 代发文字/图片/文件 → 其他成员看到虚拟联系人消息，owner 见代发标记；不触发 AI；

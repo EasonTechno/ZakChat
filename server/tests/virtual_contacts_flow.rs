@@ -38,7 +38,7 @@ async fn owner_control_plane_crud_and_permission_matrix() {
     assert_eq!(created.body["user"]["display_name"], "Mochi");
     assert_eq!(created.body["user"]["is_virtual"], true);
     assert_eq!(created.body["user"]["bio"], "likes tea");
-    assert!(created.body["user"]["rain_id"]
+    assert!(created.body["user"]["zak_id"]
         .as_str()
         .unwrap()
         .starts_with("vc_"));
@@ -50,7 +50,7 @@ async fn owner_control_plane_crud_and_permission_matrix() {
     assert_eq!(created.body["is_owner"], true);
     assert_eq!(
         created.body["policy"],
-        json!({"auto_reply": true, "allow_tools": false})
+        json!({"auto_reply": true, "allow_tools": false, "auto_accept_friends": false})
     );
     assert_eq!(created.body["distilling"], false);
 
@@ -340,7 +340,9 @@ async fn policies_inheritance_and_trigger_decisions() {
     let stranger = user(&app, "stranger_01", "Stranger").await;
     let contact_id = create_virtual(&app, &owner, "Mochi").await;
     assert_eq!(
-        add_virtual_friend(&app, &friend, &contact_id).await.status,
+        add_virtual_friend(&app, &owner, &friend, &contact_id)
+            .await
+            .status,
         StatusCode::OK
     );
     let (conv_id, _) = start_direct(&app, &friend, &contact_id).await;
@@ -353,7 +355,7 @@ async fn policies_inheritance_and_trigger_decisions() {
     assert_eq!(initial.body["contact_id"], contact_id);
     assert_eq!(
         initial.body["default"],
-        json!({"auto_reply": true, "allow_tools": true})
+        json!({"auto_reply": true, "allow_tools": true, "auto_accept_friends": false})
     );
     assert!(initial.body["overrides"].as_array().unwrap().is_empty());
 
@@ -409,7 +411,7 @@ async fn policies_inheritance_and_trigger_decisions() {
     assert_eq!(set_default.status, StatusCode::OK, "{}", set_default.body);
     assert_eq!(
         set_default.body["default"],
-        json!({"auto_reply": false, "allow_tools": false})
+        json!({"auto_reply": false, "allow_tools": false, "auto_accept_friends": false})
     );
 
     // Per-friend override: only auto_reply overridden (true); allow_tools inherits false.
@@ -513,7 +515,7 @@ async fn impersonation_memories_and_distillation() {
     let owner = user(&app, "owner_01", "Owner").await;
     let friend = user(&app, "friend_01", "Friend").await;
     let contact_id = create_virtual(&app, &owner, "Mochi").await;
-    add_virtual_friend(&app, &friend, &contact_id).await;
+    add_virtual_friend(&app, &owner, &friend, &contact_id).await;
 
     // Group where owner, friend and the virtual contact are all members -> owner may impersonate.
     let group = app
@@ -569,9 +571,29 @@ async fn impersonation_memories_and_distillation() {
     assert_eq!(history.body["items"][0]["source"], "impersonation");
     assert_eq!(history.body["items"][0]["sender_id"], contact_id);
 
-    // Owner not in friend<->virtual conversation -> rejected; non-owner -> 403 not_virtual_owner.
+    // Virtual contact not in the conversation -> rejected; non-owner -> 403 not_virtual_owner.
+    // (0.1.2: owner may impersonate in any conversation the virtual contact belongs to,
+    // including friend<->virtual direct chats — covered by virtual_contact_pov_flow.rs.)
+    let outsider = user(&app, "outsider_01", "Outsider").await;
+    let other_group = app
+        .post(
+            "/api/v1/groups",
+            Some(&owner.token),
+            Some(json!({"name": "NoMochi", "member_ids": [outsider.id]})),
+        )
+        .await;
+    assert_eq!(
+        other_group.status,
+        StatusCode::CREATED,
+        "{}",
+        other_group.body
+    );
+    let other_group_conv = other_group.body["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let not_member = app.post(&format!("{base}/impersonate"), Some(&owner.token), Some(json!({
-        "client_msg_id": Uuid::new_v4().to_string(), "conversation_id": friend_conv, "content_type": "text", "content": "sneaky"
+        "client_msg_id": Uuid::new_v4().to_string(), "conversation_id": other_group_conv, "content_type": "text", "content": "sneaky"
     }))).await;
     assert_error(&not_member, StatusCode::FORBIDDEN, "not_in_conversation");
     assert_not_virtual_owner(&app.post(&format!("{base}/impersonate"), Some(&friend.token), Some(json!({
@@ -916,7 +938,7 @@ async fn reply_worker_runs_events_tools_and_sandbox_logs() {
     let owner = user(&app, "owner_01", "Owner").await;
     let friend = user(&app, "friend_01", "Friend").await;
     let contact_id = create_virtual(&app, &owner, "Mochi").await;
-    add_virtual_friend(&app, &friend, &contact_id).await;
+    add_virtual_friend(&app, &owner, &friend, &contact_id).await;
     let (conv_id, _) = start_direct(&app, &friend, &contact_id).await;
     let base = format!("/api/v1/virtual-contacts/{contact_id}");
     let contact_uuid = Uuid::parse_str(&contact_id).unwrap();
@@ -1237,7 +1259,7 @@ async fn deleting_virtual_contact_tombstone_and_readonly_controls() {
     let owner = user(&app, "owner_01", "Owner").await;
     let friend = user(&app, "friend_01", "Friend").await;
     let contact_id = create_virtual(&app, &owner, "Mochi").await;
-    add_virtual_friend(&app, &friend, &contact_id).await;
+    add_virtual_friend(&app, &owner, &friend, &contact_id).await;
     let (conv_id, _) = start_direct(&app, &friend, &contact_id).await;
     assert_eq!(
         send_text(&app, &friend.token, &conv_id, "goodbye mochi")

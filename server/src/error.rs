@@ -174,10 +174,6 @@ impl AppError {
         }
     }
 
-    pub fn elite_required() -> Self {
-        Self::forbidden("elite_required", "只有 Elite 用户可以创建虚拟联系人")
-    }
-
     pub fn not_found() -> Self {
         Self::NotFound {
             message: "resource not found or not visible".into(),
@@ -417,7 +413,6 @@ mod tests {
     #[test]
     fn error_codes_map_to_contract_statuses() {
         assert_eq!(AppError::bad_request("x").status(), StatusCode::BAD_REQUEST);
-        assert_eq!(AppError::elite_required().status(), StatusCode::FORBIDDEN);
         assert_eq!(
             AppError::too_many_attachments("too many").status(),
             StatusCode::PAYLOAD_TOO_LARGE

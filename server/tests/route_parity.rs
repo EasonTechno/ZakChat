@@ -25,6 +25,7 @@ async fn every_openapi_operation_is_registered_and_auth_gated() {
     ("PUT", "/api/v1/me/devices/alice_01", false),
     ("DELETE", "/api/v1/me/devices/alice_01", false),
     ("GET", "/api/v1/users/search?q=x", false),
+    ("GET", "/api/v1/users/by-zak-id/alice_01", false),
     ("GET", "/api/v1/users/by-rain-id/alice_01", false),
     ("GET", "/api/v1/users/00000000-0000-0000-0000-000000000001", false),
     ("POST", "/api/v1/friends/requests", false),
@@ -81,6 +82,16 @@ async fn every_openapi_operation_is_registered_and_auth_gated() {
     ("PUT", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/policies/default", false),
     ("PUT", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/policies/friends/00000000-0000-0000-0000-000000000001", false),
     ("DELETE", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/policies/friends/00000000-0000-0000-0000-000000000001", false),
+    ("GET", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/friend-requests", false),
+    ("POST", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/friend-requests", false),
+    ("POST", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/friend-requests/00000000-0000-0000-0000-000000000001/accept", false),
+    ("POST", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/friend-requests/00000000-0000-0000-0000-000000000001/reject", false),
+    ("GET", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/friends", false),
+    ("GET", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/pov/friends", false),
+    ("GET", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/pov/conversations", false),
+    ("POST", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/pov/conversations", false),
+    ("GET", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/pov/friends/requests", false),
+    ("POST", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/pov/friends/requests", false),
     ("POST", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/impersonate", false),
     ("GET", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/memories", false),
     ("POST", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/memories", false),
@@ -100,7 +111,7 @@ async fn every_openapi_operation_is_registered_and_auth_gated() {
     ("GET", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/sandbox/logs", false),
     ("POST", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/sandbox/exec", false),
     ];
-    assert_eq!(routes.len(), 88, "openapi.yaml declares 88 operations");
+    assert_eq!(routes.len(), 99, "openapi.yaml declares 99 operations");
     for (method, path, public) in routes {
         let method = Method::from_bytes(method.as_bytes()).unwrap();
         let mut builder = Request::builder().method(method).uri(path);

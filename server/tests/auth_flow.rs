@@ -12,7 +12,7 @@ async fn register_login_me_and_im_credentials() {
     assert_eq!(res.body["token_type"], "Bearer");
     assert_eq!(res.body["expires_in"], 900);
     assert_eq!(res.body["refresh_expires_in"], 30 * 86_400);
-    assert_eq!(res.body["user"]["rain_id"], "alice_01");
+    assert_eq!(res.body["user"]["zak_id"], "alice_01");
     assert_eq!(res.body["user"]["relationship"], "self");
     assert_eq!(res.body["device"]["device_id"], "device-alice_01-01");
     assert!(res.body["im"]["im_user_id"]
@@ -25,14 +25,14 @@ async fn register_login_me_and_im_credentials() {
 
     let me = app.get("/api/v1/me", Some(&access)).await;
     assert_eq!(me.status, StatusCode::OK, "{}", me.body);
-    assert_eq!(me.body["rain_id"], "alice_01");
+    assert_eq!(me.body["zak_id"], "alice_01");
     assert_eq!(me.body["display_name"], "Alice");
     assert_eq!(me.body["unread_total"], 0);
     assert_eq!(me.body["relationship"], "self");
     assert!(me.body.get("password_hash").is_none());
 
-    // login by username and by rain_id
-    for identifier in ["alice_01", res.body["user"]["rain_id"].as_str().unwrap()] {
+    // login by username and by zak_id
+    for identifier in ["alice_01", res.body["user"]["zak_id"].as_str().unwrap()] {
         let login = app.post("/api/v1/auth/login", None, Some(json!({
             "identifier": identifier, "password": "password123", "device": device("device-alice_01-02")
         }))).await;
@@ -330,7 +330,7 @@ async fn profile_password_and_device_management() {
 }
 
 #[tokio::test]
-async fn virtual_login_forbidden_and_elite_required() {
+async fn virtual_login_forbidden_and_any_user_can_create_virtual_contact() {
     let app = test_app().await;
     let owner = user(&app, "owner_01", "Owner").await;
     let contact_id = create_virtual(&app, &owner, "Mochi").await;
@@ -339,25 +339,36 @@ async fn virtual_login_forbidden_and_elite_required() {
         .await;
     assert_eq!(profile.status, StatusCode::OK);
     assert_eq!(profile.body["is_virtual"], true);
-    let rain_id = profile.str("rain_id").to_string();
-    assert!(rain_id.starts_with("vc_"));
+    let zak_id = profile.str("zak_id").to_string();
+    assert!(zak_id.starts_with("vc_"));
 
-    let login = app.post("/api/v1/auth/login", None, Some(json!({
-        "identifier": rain_id, "password": "password123", "device": device("device-ghost-01")
-    }))).await;
+    let login = app
+        .post(
+            "/api/v1/auth/login",
+            None,
+            Some(json!({
+                "identifier": zak_id, "password": "password123", "device": device("device-ghost-01")
+            })),
+        )
+        .await;
     assert_error(&login, StatusCode::FORBIDDEN, "virtual_login_forbidden");
 
-    // Non-elite users cannot create virtual contacts.
+    // 0.1.2: no Elite gate — any logged-in (non-elite) user can create virtual contacts.
     let app2 = test_app_without_elite().await;
     let plain = user(&app2, "plain_01", "Plain").await;
-    let denied = app2
+    let me = app2.get("/api/v1/me", Some(&plain.token)).await;
+    assert_eq!(me.body["is_elite"], false);
+    let created = app2
         .post(
             "/api/v1/virtual-contacts",
             Some(&plain.token),
             Some(json!({"display_name": "X", "persona": "P" })),
         )
         .await;
-    assert_error(&denied, StatusCode::FORBIDDEN, "elite_required");
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["user"]["display_name"], "X");
+    assert_eq!(created.body["owner_id"], plain.id);
+    assert_eq!(created.body["policy"]["auto_accept_friends"], false);
 }
 
 #[tokio::test]
@@ -428,7 +439,7 @@ async fn user_lookup_and_search() {
 
     let by_rain = app
         .get(
-            &format!("/api/v1/users/by-rain-id/{}", bob.rain_id),
+            &format!("/api/v1/users/by-zak-id/{}", bob.zak_id),
             Some(&alice.token),
         )
         .await;

@@ -575,7 +575,7 @@ async fn deleted_virtual_and_unfriended_peer_block_sending() {
     let owner = user(&app, "owner_01", "Owner").await;
     let friend = user(&app, "friend_01", "Friend").await;
     let contact_id = create_virtual(&app, &owner, "Mochi").await;
-    let auto = add_virtual_friend(&app, &friend, &contact_id).await;
+    let auto = add_virtual_friend(&app, &owner, &friend, &contact_id).await;
     assert_eq!(auto.status, StatusCode::OK);
     let (conv_id, _) = start_direct(&app, &friend, &contact_id).await;
     let first = send_text(&app, &friend.token, &conv_id, "hello mochi").await;

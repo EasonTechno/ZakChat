@@ -305,7 +305,7 @@ pub async fn feed(
     caller: &User,
     query: FeedQuery,
 ) -> AppResult<MomentListResponse> {
-    let limit = crate::validation::normalize_limit(query.limit, 20, 50)?;
+    let limit = crate::validation::normalize_limit(query.limit, 20, 200)?;
     let cursor = parse_cursor(query.cursor.as_deref())?;
     let friends = friend_ids(state, caller.id, Utc::now()).await;
     let mut rows = state
@@ -341,7 +341,7 @@ pub async fn user_moments(
         .await?
         .filter(|u| u.deleted_at.is_none())
         .ok_or_else(AppError::not_found)?;
-    let limit = crate::validation::normalize_limit(query.limit, 20, 50)?;
+    let limit = crate::validation::normalize_limit(query.limit, 20, 200)?;
     let cursor = parse_cursor(query.cursor.as_deref())?;
     let friends = is_friend(state, caller.id, user.id).await;
     let mut rows = state

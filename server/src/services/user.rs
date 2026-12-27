@@ -296,15 +296,15 @@ pub async fn get_user(state: &AppState, caller: &User, user_id: Uuid) -> AppResu
     build_user_view(state, &user, relationship).await
 }
 
-pub async fn get_user_by_rain_id(
+pub async fn get_user_by_zak_id(
     state: &AppState,
     caller: &User,
-    rain_id: &str,
+    zak_id: &str,
 ) -> AppResult<UserView> {
     let user = state
         .repos
         .users
-        .find_by_rain_id(rain_id)
+        .find_by_zak_id(zak_id)
         .await?
         .filter(|u| u.deleted_at.is_none())
         .ok_or_else(AppError::not_found)?;

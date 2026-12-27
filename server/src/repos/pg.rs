@@ -21,7 +21,7 @@ use crate::repos::traits::*;
 use crate::repos::{GroupRepo, Repos};
 use crate::validation::canonical_pair;
 
-const U_COLS: &str = "id, rain_id, username, email, password_hash, display_name, avatar_attachment_id, avatar_url, bio, is_virtual, owner_id, is_elite, last_active_at, created_at, updated_at, deleted_at";
+const U_COLS: &str = "id, zak_id, username, email, password_hash, display_name, avatar_attachment_id, avatar_url, bio, is_virtual, owner_id, is_elite, last_active_at, created_at, updated_at, deleted_at";
 const DEV_COLS: &str = "user_id, device_id, platform, name, app_version, im_user_id, push_provider, push_token, push_enabled, last_seen_at, created_at, updated_at, revoked_at";
 const SES_COLS: &str = "id, user_id, device_id, family_id, refresh_token_hash, issued_at, expires_at, rotated_at, revoked_at, revoked_reason, replaced_by, ip, user_agent";
 const FR_COLS: &str = "id, requester_id, addressee_id, status, message, auto_accepted, created_at, updated_at, responded_at";
@@ -37,7 +37,7 @@ const MC_COLS: &str =
     "id, moment_id, author_id, reply_to_comment_id, content, created_at, deleted_at";
 #[allow(dead_code)]
 const VC_COLS: &str = "user_id, persona, distilled_persona, tagline, greeting, group_reply_mode, sandbox_image, network_allowlist, created_at, updated_at";
-const POL_COLS: &str = "id, contact_id, scope, friend_user_id, auto_reply, allow_tools, updated_by, created_at, updated_at";
+const POL_COLS: &str = "id, contact_id, scope, friend_user_id, auto_reply, allow_tools, auto_accept_friends, updated_by, created_at, updated_at";
 const MEM_COLS: &str = "id, contact_id, content, content_hash, source, importance, source_message_id, source_conversation_id, source_group_id, created_by, created_at, updated_at";
 const DIS_COLS: &str = "id, contact_id, requested_by, mode, status, message_count, sample_hash, result_persona, error_code, applied_at, applied_by, created_at, started_at, finished_at";
 const RUN_COLS: &str = "id, contact_id, conversation_id, group_id, trigger_message_ids, status, allow_tools_snapshot, auto_reply_snapshot, group_reply_mode_snapshot, model, prompt_tokens, completion_tokens, output_message_id, error_code, error_message, created_at, started_at, finished_at";
@@ -162,10 +162,10 @@ pub struct PgEmailCodeRepo {
 #[async_trait]
 impl UserRepo for PgUserRepo {
     async fn create_user(&self, u: User) -> AppResult<User> {
-        let sql = format!("INSERT INTO users (id, rain_id, username, email, password_hash, display_name, avatar_attachment_id, avatar_url, bio, is_virtual, owner_id, is_elite, last_active_at, created_at, updated_at, deleted_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING {U_COLS}");
+        let sql = format!("INSERT INTO users (id, zak_id, username, email, password_hash, display_name, avatar_attachment_id, avatar_url, bio, is_virtual, owner_id, is_elite, last_active_at, created_at, updated_at, deleted_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING {U_COLS}");
         sqlx::query_as::<_, User>(&sql)
             .bind(u.id)
-            .bind(&u.rain_id)
+            .bind(&u.zak_id)
             .bind(&u.username)
             .bind(&u.email)
             .bind(&u.password_hash)
@@ -189,7 +189,7 @@ impl UserRepo for PgUserRepo {
                         return AppError::conflict("email_taken", "邮箱已被注册");
                     }
                 }
-                map_unique(e, "username_taken", "用户名或 rain_id 已被占用")
+                map_unique(e, "username_taken", "用户名或 zak_id 已被占用")
             })
     }
     async fn find_user(&self, id: Uuid) -> AppResult<Option<User>> {
@@ -227,11 +227,11 @@ impl UserRepo for PgUserRepo {
         .fetch_optional(&self.pool)
         .await?)
     }
-    async fn find_by_rain_id(&self, rain_id: &str) -> AppResult<Option<User>> {
+    async fn find_by_zak_id(&self, zak_id: &str) -> AppResult<Option<User>> {
         Ok(sqlx::query_as::<_, User>(&format!(
-            "SELECT {U_COLS} FROM users WHERE rain_id = lower($1)"
+            "SELECT {U_COLS} FROM users WHERE zak_id = lower($1)"
         ))
-        .bind(rain_id)
+        .bind(zak_id)
         .fetch_optional(&self.pool)
         .await?)
     }
@@ -275,7 +275,7 @@ impl UserRepo for PgUserRepo {
         offset: i64,
     ) -> AppResult<(Vec<User>, bool)> {
         let q = query.trim().to_ascii_lowercase();
-        let sql = format!("SELECT {U_COLS} FROM users WHERE deleted_at IS NULL AND (rain_id = $1 OR lower(display_name) LIKE '%' || $1 || '%') ORDER BY lower(display_name), id LIMIT $2 OFFSET $3");
+        let sql = format!("SELECT {U_COLS} FROM users WHERE deleted_at IS NULL AND (zak_id = $1 OR lower(display_name) LIKE '%' || $1 || '%') ORDER BY lower(display_name), id LIMIT $2 OFFSET $3");
         let mut rows = sqlx::query_as::<_, User>(&sql)
             .bind(&q)
             .bind(limit + 1)
@@ -530,7 +530,7 @@ impl FriendshipRepo for PgFriendshipRepo {
         Ok((rows, has_more))
     }
     async fn list_accepted_with_users(&self, user_id: Uuid) -> AppResult<Vec<(Friendship, User)>> {
-        let sql = "SELECT f.id, f.requester_id, f.addressee_id, f.status, f.message, f.auto_accepted, f.created_at, f.updated_at, f.responded_at, u.id AS u_id, u.rain_id AS u_rain_id, u.username AS u_username, u.email AS u_email, u.password_hash AS u_password_hash, u.display_name AS u_display_name, u.avatar_attachment_id AS u_avatar_attachment_id, u.avatar_url AS u_avatar_url, u.bio AS u_bio, u.is_virtual AS u_is_virtual, u.owner_id AS u_owner_id, u.is_elite AS u_is_elite, u.last_active_at AS u_last_active_at, u.created_at AS u_created_at, u.updated_at AS u_updated_at, u.deleted_at AS u_deleted_at FROM friendships f JOIN users u ON u.id = CASE WHEN f.requester_id=$1 THEN f.addressee_id ELSE f.requester_id END WHERE (f.requester_id=$1 OR f.addressee_id=$1) AND f.status='accepted' ORDER BY lower(u.display_name), u.id".to_string();
+        let sql = "SELECT f.id, f.requester_id, f.addressee_id, f.status, f.message, f.auto_accepted, f.created_at, f.updated_at, f.responded_at, u.id AS u_id, u.zak_id AS u_zak_id, u.username AS u_username, u.email AS u_email, u.password_hash AS u_password_hash, u.display_name AS u_display_name, u.avatar_attachment_id AS u_avatar_attachment_id, u.avatar_url AS u_avatar_url, u.bio AS u_bio, u.is_virtual AS u_is_virtual, u.owner_id AS u_owner_id, u.is_elite AS u_is_elite, u.last_active_at AS u_last_active_at, u.created_at AS u_created_at, u.updated_at AS u_updated_at, u.deleted_at AS u_deleted_at FROM friendships f JOIN users u ON u.id = CASE WHEN f.requester_id=$1 THEN f.addressee_id ELSE f.requester_id END WHERE (f.requester_id=$1 OR f.addressee_id=$1) AND f.status='accepted' ORDER BY lower(u.display_name), u.id".to_string();
         #[derive(FromRow)]
         struct Row {
             id: Uuid,
@@ -543,7 +543,7 @@ impl FriendshipRepo for PgFriendshipRepo {
             updated_at: DateTime<Utc>,
             responded_at: Option<DateTime<Utc>>,
             u_id: Uuid,
-            u_rain_id: String,
+            u_zak_id: String,
             u_username: Option<String>,
             u_email: Option<String>,
             u_password_hash: Option<String>,
@@ -580,7 +580,7 @@ impl FriendshipRepo for PgFriendshipRepo {
                     },
                     User {
                         id: r.u_id,
-                        rain_id: r.u_rain_id,
+                        zak_id: r.u_zak_id,
                         username: r.u_username,
                         email: r.u_email,
                         password_hash: r.u_password_hash,
@@ -1246,7 +1246,7 @@ impl MomentRepo for PgMomentRepo {
         limit: i64,
         offset: i64,
     ) -> AppResult<(Vec<User>, bool)> {
-        let sql = "SELECT u.id, u.rain_id, u.username, u.email, u.password_hash, u.display_name, u.avatar_attachment_id, u.avatar_url, u.bio, u.is_virtual, u.owner_id, u.is_elite, u.last_active_at, u.created_at, u.updated_at, u.deleted_at FROM moment_likes l JOIN users u ON u.id=l.user_id WHERE l.moment_id=$1 ORDER BY l.created_at DESC, l.user_id LIMIT $2 OFFSET $3".to_string();
+        let sql = "SELECT u.id, u.zak_id, u.username, u.email, u.password_hash, u.display_name, u.avatar_attachment_id, u.avatar_url, u.bio, u.is_virtual, u.owner_id, u.is_elite, u.last_active_at, u.created_at, u.updated_at, u.deleted_at FROM moment_likes l JOIN users u ON u.id=l.user_id WHERE l.moment_id=$1 ORDER BY l.created_at DESC, l.user_id LIMIT $2 OFFSET $3".to_string();
         let mut rows = sqlx::query_as::<_, User>(&sql)
             .bind(moment_id)
             .bind(limit + 1)
@@ -1331,7 +1331,7 @@ impl MomentRepo for PgMomentRepo {
 #[derive(FromRow)]
 struct VcRow {
     id: Uuid,
-    rain_id: String,
+    zak_id: String,
     username: Option<String>,
     email: Option<String>,
     password_hash: Option<String>,
@@ -1361,7 +1361,7 @@ fn vc_pair(r: VcRow) -> (User, VirtualContact) {
     (
         User {
             id: r.id,
-            rain_id: r.rain_id,
+            zak_id: r.zak_id,
             username: r.username,
             email: r.email,
             password_hash: r.password_hash,
@@ -1391,16 +1391,16 @@ fn vc_pair(r: VcRow) -> (User, VirtualContact) {
         },
     )
 }
-const VC_SELECT: &str = "SELECT u.id, u.rain_id, u.username, u.email, u.password_hash, u.display_name, u.avatar_attachment_id, u.avatar_url, u.bio, u.is_virtual, u.owner_id, u.is_elite, u.last_active_at, u.created_at, u.updated_at, u.deleted_at, v.persona AS vc_persona, v.distilled_persona, v.tagline, v.greeting, v.group_reply_mode, v.sandbox_image, v.network_allowlist, v.created_at AS vc_created_at, v.updated_at AS vc_updated_at FROM virtual_contacts v JOIN users u ON u.id=v.user_id";
+const VC_SELECT: &str = "SELECT u.id, u.zak_id, u.username, u.email, u.password_hash, u.display_name, u.avatar_attachment_id, u.avatar_url, u.bio, u.is_virtual, u.owner_id, u.is_elite, u.last_active_at, u.created_at, u.updated_at, u.deleted_at, v.persona AS vc_persona, v.distilled_persona, v.tagline, v.greeting, v.group_reply_mode, v.sandbox_image, v.network_allowlist, v.created_at AS vc_created_at, v.updated_at AS vc_updated_at FROM virtual_contacts v JOIN users u ON u.id=v.user_id";
 
 #[async_trait]
 impl VirtualContactRepo for PgVirtualContactRepo {
     async fn create_bundle(&self, b: NewVirtualContactBundle) -> AppResult<()> {
         let mut tx = self.pool.begin().await?;
-        let usql = "INSERT INTO users (id, rain_id, username, email, password_hash, display_name, avatar_attachment_id, avatar_url, bio, is_virtual, owner_id, is_elite, last_active_at, created_at, updated_at, deleted_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)".to_string();
+        let usql = "INSERT INTO users (id, zak_id, username, email, password_hash, display_name, avatar_attachment_id, avatar_url, bio, is_virtual, owner_id, is_elite, last_active_at, created_at, updated_at, deleted_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)".to_string();
         sqlx::query(&usql)
             .bind(b.user.id)
-            .bind(&b.user.rain_id)
+            .bind(&b.user.zak_id)
             .bind(&b.user.username)
             .bind(&b.user.email)
             .bind(&b.user.password_hash)
@@ -1417,11 +1417,11 @@ impl VirtualContactRepo for PgVirtualContactRepo {
             .bind(b.user.deleted_at)
             .execute(&mut *tx)
             .await
-            .map_err(|e| map_unique(e, "rain_id_taken", "rain_id 已被占用"))?;
+            .map_err(|e| map_unique(e, "zak_id_taken", "zak_id 已被占用"))?;
         sqlx::query("INSERT INTO virtual_contacts (user_id, persona, distilled_persona, tagline, greeting, group_reply_mode, sandbox_image, network_allowlist, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
             .bind(b.contact.user_id).bind(&b.contact.persona).bind(&b.contact.distilled_persona).bind(&b.contact.tagline).bind(&b.contact.greeting).bind(b.contact.group_reply_mode).bind(&b.contact.sandbox_image).bind(&b.contact.network_allowlist).bind(b.contact.created_at).bind(b.contact.updated_at).execute(&mut *tx).await?;
         let psql = format!(
-            "INSERT INTO virtual_contact_policies ({POL_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)"
+            "INSERT INTO virtual_contact_policies ({POL_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)"
         );
         sqlx::query(&psql)
             .bind(b.default_policy.id)
@@ -1430,6 +1430,7 @@ impl VirtualContactRepo for PgVirtualContactRepo {
             .bind(b.default_policy.friend_user_id)
             .bind(b.default_policy.auto_reply)
             .bind(b.default_policy.allow_tools)
+            .bind(b.default_policy.auto_accept_friends)
             .bind(b.default_policy.updated_by)
             .bind(b.default_policy.created_at)
             .bind(b.default_policy.updated_at)
@@ -1528,22 +1529,23 @@ impl VirtualContactRepo for PgVirtualContactRepo {
         Ok(sqlx::query_as::<_, VirtualContactPolicy>(&format!("SELECT {POL_COLS} FROM virtual_contact_policies WHERE contact_id=$1 ORDER BY scope, friend_user_id")).bind(contact_id).fetch_all(&self.pool).await?)
     }
     async fn upsert_policy(&self, p: VirtualContactPolicy) -> AppResult<VirtualContactPolicy> {
-        let sql = format!("INSERT INTO virtual_contact_policies ({POL_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (contact_id, scope, friend_user_id) WHERE false DO NOTHING");
+        let sql = format!("INSERT INTO virtual_contact_policies ({POL_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (contact_id, scope, friend_user_id) WHERE false DO NOTHING");
         let _ = sql;
         // Partial unique indexes require manual upsert.
         let existing = sqlx::query_scalar::<_, Uuid>("SELECT id FROM virtual_contact_policies WHERE contact_id=$1 AND scope=$2 AND friend_user_id IS NOT DISTINCT FROM $3").bind(p.contact_id).bind(p.scope).bind(p.friend_user_id).fetch_optional(&self.pool).await?;
         if let Some(id) = existing {
-            let sql = format!("UPDATE virtual_contact_policies SET auto_reply=$2, allow_tools=$3, updated_by=$4, updated_at=$5 WHERE id=$1 RETURNING {POL_COLS}");
+            let sql = format!("UPDATE virtual_contact_policies SET auto_reply=$2, allow_tools=$3, auto_accept_friends=$4, updated_by=$5, updated_at=$6 WHERE id=$1 RETURNING {POL_COLS}");
             return Ok(sqlx::query_as::<_, VirtualContactPolicy>(&sql)
                 .bind(id)
                 .bind(p.auto_reply)
                 .bind(p.allow_tools)
+                .bind(p.auto_accept_friends)
                 .bind(p.updated_by)
                 .bind(p.updated_at)
                 .fetch_one(&self.pool)
                 .await?);
         }
-        let sql = format!("INSERT INTO virtual_contact_policies ({POL_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING {POL_COLS}");
+        let sql = format!("INSERT INTO virtual_contact_policies ({POL_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING {POL_COLS}");
         Ok(sqlx::query_as::<_, VirtualContactPolicy>(&sql)
             .bind(p.id)
             .bind(p.contact_id)
@@ -1551,6 +1553,7 @@ impl VirtualContactRepo for PgVirtualContactRepo {
             .bind(p.friend_user_id)
             .bind(p.auto_reply)
             .bind(p.allow_tools)
+            .bind(p.auto_accept_friends)
             .bind(p.updated_by)
             .bind(p.created_at)
             .bind(p.updated_at)
@@ -2359,7 +2362,7 @@ impl GroupRepo for PgGroupRepo {
             muted_until: Option<DateTime<Utc>>,
             updated_at: DateTime<Utc>,
             id: Uuid,
-            rain_id: String,
+            zak_id: String,
             username: Option<String>,
             email: Option<String>,
             password_hash: Option<String>,
@@ -2375,7 +2378,7 @@ impl GroupRepo for PgGroupRepo {
             updated_at_u: DateTime<Utc>,
             deleted_at: Option<DateTime<Utc>>,
         }
-        let sql = "SELECT m.group_id, m.user_id, m.role, m.group_nickname, m.invited_by, m.joined_at, m.left_at, m.muted_until, m.updated_at, u.id, u.rain_id, u.username, u.email, u.password_hash, u.display_name, u.avatar_attachment_id, u.avatar_url, u.bio, u.is_virtual, u.owner_id, u.is_elite, u.last_active_at, u.created_at, u.updated_at AS updated_at_u, u.deleted_at FROM group_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=$1 ORDER BY (m.left_at IS NOT NULL), CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, m.joined_at, u.id LIMIT $2 OFFSET $3";
+        let sql = "SELECT m.group_id, m.user_id, m.role, m.group_nickname, m.invited_by, m.joined_at, m.left_at, m.muted_until, m.updated_at, u.id, u.zak_id, u.username, u.email, u.password_hash, u.display_name, u.avatar_attachment_id, u.avatar_url, u.bio, u.is_virtual, u.owner_id, u.is_elite, u.last_active_at, u.created_at, u.updated_at AS updated_at_u, u.deleted_at FROM group_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=$1 ORDER BY (m.left_at IS NOT NULL), CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, m.joined_at, u.id LIMIT $2 OFFSET $3";
         let mut rows = sqlx::query_as::<_, Row>(sql)
             .bind(group_id)
             .bind(limit + 1)
@@ -2403,7 +2406,7 @@ impl GroupRepo for PgGroupRepo {
                         },
                         User {
                             id: r.id,
-                            rain_id: r.rain_id,
+                            zak_id: r.zak_id,
                             username: r.username,
                             email: r.email,
                             password_hash: r.password_hash,

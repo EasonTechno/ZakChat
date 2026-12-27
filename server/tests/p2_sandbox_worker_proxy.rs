@@ -97,7 +97,7 @@ async fn api_role_forwards_sandbox_mutations_to_worker_internal_http() {
     let owner = user(&app, "owner_01", "Owner").await;
     let friend = user(&app, "friend_01", "Friend").await;
     let contact_id = create_virtual(&app, &owner, "Mochi").await;
-    add_virtual_friend(&app, &friend, &contact_id).await;
+    add_virtual_friend(&app, &owner, &friend, &contact_id).await;
     let base = format!("/api/v1/virtual-contacts/{contact_id}");
     let container = format!("zakchat-vc-{contact_id}");
 

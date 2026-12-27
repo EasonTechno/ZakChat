@@ -2324,6 +2324,77 @@ paths:
         '422': {$ref: '#/components/responses/ValidationError'}
         '503': {$ref: '#/components/responses/SandboxUnavailable'}
 
+  /api/v1/virtual-contacts/{contact_id}/workspace:
+    get:
+      tags: [VirtualContacts]
+      operationId: listVirtualContactWorkspace
+      summary: 列出虚拟联系人工作区文件与配额（仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - {name: path, in: query, schema: {type: string}, description: 工作区相对目录（空=根）}
+        - {name: recursive, in: query, schema: {type: boolean, default: false}}
+      responses:
+        '200':
+          description: 工作区条目 + usage_bytes/quota_bytes/trash_bytes/file_count
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  path: {type: string}
+                  entries: {type: array, items: {type: object}}
+                  truncated: {type: boolean}
+                  usage_bytes: {type: integer}
+                  quota_bytes: {type: integer}
+                  trash_bytes: {type: integer}
+                  file_count: {type: integer}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+    delete:
+      tags: [VirtualContacts]
+      operationId: deleteVirtualContactWorkspaceEntry
+      summary: 删除工作区条目（仅创建者；默认软删到 .trash）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - {name: path, in: query, required: true, schema: {type: string}}
+        - {name: permanent, in: query, schema: {type: boolean, default: false}}
+      responses:
+        '200':
+          description: 删除结果（{ok, output:{path, deleted, trashed, trash_path?}}）
+          content:
+            application/json:
+              schema: {type: object}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /api/v1/virtual-contacts/{contact_id}/workspace/file:
+    get:
+      tags: [VirtualContacts]
+      operationId: downloadVirtualContactWorkspaceFile
+      summary: 下载工作区文件（仅创建者；原始字节，≤ 单文件上限）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - {name: path, in: query, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: 文件内容（application/octet-stream，Content-Disposition attachment）
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+
 components:
   securitySchemes:
     bearerAuth:

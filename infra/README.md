@@ -44,12 +44,12 @@ docker compose ps           # 等 postgres/redis/minio/sandbox-gateway healthy�
 ## 2. 构建/启动完整应用（profile `app` + 沙箱镜像）
 
 ```sh
-# 沙箱基础镜像（默认不装具体 agent CLI；按需注入，如 Claude Code）
-docker build \
-  --build-arg APT_MIRROR=mirrors.aliyun.com \
-  --build-arg AGENT_CLI_INSTALL="npm install -g @anthropic-ai/claude-code" \
-  -t zakchat/sandbox-pi:dev sandbox
-# 若使用受限网络，可省略 --build-arg AGENT_CLI_INSTALL，通过 PI_CLI_COMMAND 指向 pi_ndjson 契约 CLI
+# 沙箱基础镜像（内置第一方 pi-cli：pi_ndjson 契约 agent 循环，经 GATEWAY_URL 调模型 + 宿主工具端点）
+docker build --build-arg APT_MIRROR=mirrors.aliyun.com -t zakchat/sandbox-pi:dev sandbox
+# 如需第三方 agent CLI（如 Claude Code）可追加 --build-arg AGENT_CLI_INSTALL="npm install -g @anthropic-ai/claude-code"
+# 并为 worker 设置 PI_CLI_FORMAT=claude_stream_json PI_CLI_COMMAND=claude
+# 使用 SANDBOX_RUNNER=docker 时，持久工作区宿主目录必须与 worker 内路径一致且属主为 worker UID(10001)：
+sudo mkdir -p /tmp/zakchat-workspaces && sudo chown 10001:10001 /tmp/zakchat-workspaces
 
 # 启动全部服务（migrate → server(api) + worker + sandbox-gateway + mobileimsdk-gateway）
 docker compose --env-file .env --profile app up -d --build
@@ -145,3 +145,104 @@ docker compose --profile app --profile im down -v    # 同时删除 postgres/red
 docker ps -a --filter name=zakchat-vc -q | xargs -r docker rm -f
 docker volume ls --filter name=vc-workspace -q | xargs -r docker volume rm
 ```
+
+## 7. 生产部署（82.156.99.214，worker + sandbox-gateway + 持久工作区）
+
+生产位于 `/opt/zakchat`（root 所有；Nginx 443 反代到 `127.0.0.1:19080`；DB/Redis/MinIO 数据与证书保持不动）。
+服务拓扑：`api`（`APP_ROLE=api`，不挂 docker.sock，经 `SANDBOX_WORKER_URL=http://worker:8091` 代理沙箱操作）、
+`worker`（`APP_ROLE=worker`，唯一挂 `/var/run/docker.sock`，运行 Reply/Distill worker + `DockerSandboxOrchestrator` +
+`docker exec` agent CLI）、`sandbox-gateway`（持有 `SANDBOX_JWT_SECRET`/`INTERNAL_TOKEN`，按 run 注册创建者 BYOK key 并转发 LLM，
+转发 `workspace_*` 到 worker）、`db/redis/minio`。新增内部网络 `zakchat_sandbox`（`internal: true`），沙箱容器仅接入该网络。
+
+### 7.1 构建与传输镜像
+
+```sh
+# 本地 linux/amd64 构建（受限网络用镜像站 base image + APT 镜像参数）
+docker buildx build --platform linux/amd64 --load \
+  --build-arg DOCKER_CLI_IMAGE=docker.m.daocloud.io/library/docker:27-cli \
+  --build-arg RUST_IMAGE=docker.m.daocloud.io/library/rust:1-bookworm \
+  --build-arg RUNTIME_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim \
+  --build-arg APT_MIRROR=mirrors.aliyun.com \
+  -t zakchat-local:0.1.4-hands server
+docker buildx build --platform linux/amd64 --load \
+  --build-arg BASE_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim \
+  --build-arg APT_MIRROR=mirrors.aliyun.com \
+  -t zakchat/sandbox-pi:0.1.4-hands infra/sandbox
+docker save zakchat-local:0.1.4-hands | gzip > /tmp/zakchat-local-0.1.4-hands.tar.gz
+docker save zakchat/sandbox-pi:0.1.4-hands | gzip > /tmp/zakchat-sandbox-pi-0.1.4-hands.tar.gz
+scp -i ~/.ssh/usaco-cert /tmp/zakchat-*-0.1.4-hands.tar.gz ubuntu@82.156.99.214:/tmp/
+ssh -i ~/.ssh/usaco-cert ubuntu@82.156.99.214 'docker load -i /tmp/zakchat-local-0.1.4-hands.tar.gz && docker load -i /tmp/zakchat-sandbox-pi-0.1.4-hands.tar.gz'
+```
+
+### 7.2 备份（改动前，可回滚）
+
+```sh
+TS=$(date -u +%Y%m%dT%H%M%SZ); D=/opt/zakchat/backup/pre-hands-$TS
+sudo install -d -m 700 -o root -g root "$D"
+sudo cp -a /opt/zakchat/compose.yaml /opt/zakchat/app.env /opt/zakchat/deploy.py /opt/zakchat/migrate.env "$D/"
+sudo sh -c "cd /opt/zakchat && docker compose exec -T db pg_dump -U postgres zakchat | gzip > $D/zakchat-db.sql.gz"
+sudo sh -c "docker save zakchat-local:0.1.3 | gzip > $D/zakchat-local-0.1.3.tar.gz"
+```
+
+### 7.3 切换 compose / env
+
+```sh
+# 复制 infra/scripts/provision-prod-hands.py 到服务器后以 root 执行：
+sudo python3 /tmp/provision-prod-hands.py --dir /opt/zakchat \
+  --server-image zakchat-local:0.1.4-hands \
+  --sandbox-image zakchat/sandbox-pi:0.1.4-hands \
+  --docker-gid "$(stat -c %g /var/run/docker.sock)"
+sudo sh -c 'cd /opt/zakchat && docker compose config --quiet && docker compose up -d --pull never --remove-orphans'
+sudo sh -c 'cd /opt/zakchat && docker compose ps && docker compose logs --tail=50 api worker sandbox-gateway'
+curl -s http://127.0.0.1:19080/healthz && curl -s http://127.0.0.1:19080/readyz
+```
+
+脚本保留 `app.env` 中全部既有密钥/DB/S3/邮件/AI 配置，生成 `api.env`/`worker.env`/`gateway.env`（uid 10001 mode 400）、
+`/opt/zakchat/workspaces`（uid 10001 mode 700）与新 `compose.yaml`，并复用/生成 `INTERNAL_TOKEN`。
+`worker.env` 设置 `REPLY_ENGINE=pi`、`PI_CLI_COMMAND=pi-cli`、`SANDBOX_RUNNER=docker`；`gateway.env` 的
+`LLM_*` 留空（模型 key 由每次 Run 从创建者 BYOK 配置经 worker→gateway 内部通道 `/internal/sandbox/v1/run-key`
+按 run_id 短时注册，TTL 900s，不进入沙箱/日志/事件）。
+
+### 7.4 生产冒烟与安全基线
+
+```sh
+# 1) 准备测试用户（MAIL_ENABLED=true 时预置 email_codes 行）并执行 prepare 阶段
+CODE_HASH=$(printf '123456' | sha256sum | cut -d' ' -f1)
+sudo sh -c "cd /opt/zakchat && docker compose exec -T db psql -U postgres -d zakchat -c \"INSERT INTO email_codes(email,purpose,code_hash,expires_at) VALUES ('hands-smoke-owner-$SMOKE_SUFFIX@gmail.com','register','$CODE_HASH', now()+interval '20 minutes'),('hands-smoke-other-$SMOKE_SUFFIX@gmail.com','register','$CODE_HASH', now()+interval '20 minutes');\""
+PHASE=prepare API_BASE=http://127.0.0.1:19080 STATE_FILE=/tmp/zakchat-hands-smoke.json \
+  python3 smoke_hands_prod.py
+# 2) 容器安全基线（容器 ID = zakchat-vc-<vc_id>）
+sudo docker inspect zakchat-vc-<vc_id> --format '{{.Config.User}} {{.HostConfig.ReadonlyRootfs}} {{json .HostConfig.CapDrop}} {{json .HostConfig.SecurityOpt}} {{.HostConfig.Memory}} {{.HostConfig.NanoCpus}} {{.HostConfig.PidsLimit}} {{.HostConfig.NetworkMode}}'
+sudo docker exec zakchat-vc-<vc_id> sh -c 'id; touch /etc/x; curl -sS --max-time 3 http://example.com'
+# 3) 临时 smoke CLI（不依赖付费模型）：备份 worker.env，换入 PI_CLI_COMMAND=/opt/pi/smoke-agent-cli 并重建 worker
+sudo cp /opt/zakchat/worker.env /opt/zakchat/worker.env.real
+sudo sed 's|^PI_CLI_COMMAND=.*|PI_CLI_COMMAND=/opt/pi/smoke-agent-cli|' /opt/zakchat/worker.env.real | sudo tee /opt/zakchat/worker.env >/dev/null
+sudo chown 10001:10001 /opt/zakchat/worker.env && sudo chmod 400 /opt/zakchat/worker.env
+sudo sh -c 'cd /opt/zakchat && docker compose up -d --force-recreate worker && until docker compose exec -T worker curl -fsS http://127.0.0.1:8091/internal/sandbox/healthz >/dev/null; do sleep 1; done'
+PHASE=smoke API_BASE=http://127.0.0.1:19080 STATE_FILE=/tmp/zakchat-hands-smoke.json \
+  python3 smoke_hands_prod.py
+# 4) 恢复正式 worker（pi-cli）并验证健康
+sudo mv /opt/zakchat/worker.env.real /opt/zakchat/worker.env
+sudo sh -c 'cd /opt/zakchat && docker compose up -d --force-recreate worker && until docker compose exec -T worker curl -fsS http://127.0.0.1:8091/internal/sandbox/healthz >/dev/null; do sleep 1; done'
+# 5) 清理测试数据：DELETE /virtual-contacts 已由脚本执行；再用 psql 清理测试用户及其关联行（见交付报告 SQL）
+```
+
+密钥泄露扫描（在服务器上用进程环境传入真实值，不落盘）：
+
+```sh
+sudo sh -c 'set -a; . /opt/zakchat/api.env; set +a; sh /opt/zakchat-check-secrets.sh zakchat-vc-<vc_id>'
+```
+
+### 7.5 回滚
+
+```sh
+D=/opt/zakchat/backup/pre-hands-<TS>
+sudo cp -a "$D/compose.yaml" /opt/zakchat/compose.yaml
+sudo cp -a "$D/app.env" /opt/zakchat/app.env
+sudo sh -c 'cd /opt/zakchat && docker compose up -d --remove-orphans --pull never'
+# 如旧镜像不在本地：sudo docker load -i "$D/zakchat-local-0.1.3.tar.gz"
+# 数据库如需恢复：先停 api，再用 gunzip -c "$D/zakchat-db.sql.gz" | docker compose exec -T db psql -U postgres -d zakchat 恢复
+```
+
+回滚后旧的 `api`（`APP_ROLE=all`、`SANDBOX_RUNNER=stub`、BYOK 回复）恢复；`worker`/`sandbox-gateway` 被 `--remove-orphans` 移除，
+`/opt/zakchat/workspaces` 与新增 env 文件保留可手动删除。DB 迁移 `20261227000001` 已由 0.1.3 应用，0.1.3 镜像兼容。

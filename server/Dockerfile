@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # ZakChat Rust server image (multi-stage, Debian bookworm).
 # sqlx migrations are embedded into the binary via `sqlx::migrate!`.
 
@@ -20,6 +19,7 @@ COPY migrations ./migrations
 RUN cargo build --release --locked --bin zakchat-server --bin zakchat-gateway
 
 FROM ${RUNTIME_IMAGE} AS runtime
+ARG APT_MIRROR=""
 RUN if [ -n "$APT_MIRROR" ]; then sed -i "s|http://deb.debian.org|http://${APT_MIRROR}|g; s|http://security.debian.org|http://${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; fi \
     && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \

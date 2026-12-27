@@ -513,11 +513,11 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 
 ### 9.7 执行后端（Docker 沙箱）
 
-- **独立沙箱**：每个虚拟联系人独占一个 Docker 容器（`zakchat-vc-{contact_id}`），首次触发或创建者操作时懒启动；空闲 15 分钟自动停止（`SANDBOX_IDLE_TIMEOUT=900`），下次触发懒重启（冷启动目标 ≤ 10s，P95）；工作目录 `/workspace` 使用按联系人隔离的持久卷。
+- **独立沙箱**：每个虚拟联系人独占一个 Docker 容器（`zakchat-vc-{contact_id}`），首次触发或创建者操作时懒启动；空闲 15 分钟自动停止（`SANDBOX_IDLE_TIMEOUT=900`），下次触发懒重启（冷启动目标 ≤ 10s，P95）；工作目录 `/workspace` 为按联系人隔离的宿主持久目录（`WORKSPACE_ROOT/{contact_id}`，bind 挂载，重启/重建容器不丢；配额可配，默认 256MiB）。
 - **运行时**：容器内为 Pi 运行时（`pi-runtime` 适配器，镜像 `zakchat/sandbox-pi:<tag>`，构建定义位于 `infra/sandbox/`）+ 可选工具（bash、文件读写、受限 HTTP 抓取）。owner 已决策（2026-12-26）：**使用现成 agent CLI** 实现 agent 循环，具体 CLI 选型在 P2 确定；P1 冻结并保留 `pi-runtime` 适配器契约（输入 JSON RunRequest；输出 NDJSON 事件流 `thought`/`tool_call`/`tool_result`/`final`；经宿主网关调用模型），P1 以 fake runtime 跑通链路。无论最终选型为何，都必须由适配器封装并满足：沙箱内不持有模型密钥、工具集受 `allowTools` 控制、只通过 `GATEWAY_URL` 访问模型、不直连公网、不把 CLI 自带 API key 或登录态写入镜像/容器。
 - **网络白名单**：沙箱仅接入内部网络 `zakchat_sandbox`（`internal: true`，无外网路由），唯一可达目标是宿主 `sandbox-gateway`；所有外网访问必须经 `sandbox-gateway` 代理，按「全局白名单 + 联系人 `network_allowlist`」逐域名校验（默认仅允许 LLM 提供方域名；`bash` 的 curl/wget 同样只能走代理）。
-- **密钥只留宿主网关**：沙箱环境变量只有 `VC_ID`、`SANDBOX_TOKEN`（短时 JWT，aud=sandbox-gateway，sub=contact_id，exp ≤ 15m，含 run_id）、`GATEWAY_URL`、`WORKSPACE=/workspace`；模型 API key、数据库密码、Redis 密码、IM SDK 密钥等全部只在宿主 `sandbox-gateway` / `api` 容器内。沙箱内任何文件、环境变量、日志均不含真实密钥。
-- **工具注册**：始终可用：`memory_search`、`reply`（结构化最终回复）。`allowTools=true` 时额外注册：`bash`（容器内非 root、受限 shell，禁 `sudo`）、`http_fetch`（经网关白名单代理）、`workspace_read`/`workspace_write`（`/workspace` 内）、`memory_save`（写 `source='ai'` 记忆）。`allowTools=false` 时工具列表为空，仅对话 + 记忆。
+- **密钥只留宿主**：沙箱常驻环境变量只有 `VC_ID`、`GATEWAY_URL`、`WORKSPACE=/workspace`（`SANDBOX_TOKEN` 短时 JWT 仅在每次 Run 经 `docker exec -e` 注入，不含任何模型 key）；模型 API key、数据库密码、Redis 密码、IM SDK 密钥等只在宿主进程/网关内。创建者 BYOK key 由 worker 在 Run 前经内部通道注册到 `sandbox-gateway`（按 `run_id`、TTL ≤ 15m、仅内存），网关用其为该 Run 转发 LLM；沙箱内任何文件、环境变量、日志与事件流均不含真实密钥。
+- **工具注册**：基线可用：`memory_search`、`reply`（结构化最终回复）。`allowTools=true` 时额外注册：`bash`（容器内非 root、受限 shell，禁 `sudo`，20s 超时/输出截断）、`http_fetch`（经网关白名单/SSRF 防护）、`workspace_list`/`workspace_read`/`workspace_write`/`workspace_edit`/`workspace_mkdir`/`workspace_move`/`workspace_delete`（默认软删到 `.trash`）/`workspace_search`/`workspace_stat`（全部由宿主工具层执行，仅限联系人工作区内相对路径，拒绝 `..`/绝对路径/符号链接逃逸，单文件 8MiB/总配额 256MiB 上限，写入审计）、`memory_save`（写 `source='ai'` 记忆）。`allowTools=false` 时不注册任何文件/命令/网络能力工具（宿主网关对带工具定义或工具执行请求一律 403 `tool_not_allowed`），Run 事件仅 `thought`/`llm_*`/`final`。
 - **查看日志与排障**：创建者可在控制面板看沙箱状态、Pi 运行日志、容器 stdout/stderr、exec 记录；可执行单条排障命令（超时 30s，结果写 `sandbox_logs(stream='exec')` 与审计日志）。
 - **资源限制**：`--cpus=1.0 --memory=512m --pids-limit=128 --read-only`（根文件系统只读，`/tmp` 与 `/workspace` 可写）、`--cap-drop=ALL --security-opt no-new-privileges`、非 root 用户；禁止挂载 docker socket。
 - **生命周期**：`starting → running → stopped`（空闲/手动）`→ removed`（删除联系人/重建镜像）；容器崩溃 → `failed` 记录日志，下次触发自动重建（指数退避，最多 3 次/小时）。

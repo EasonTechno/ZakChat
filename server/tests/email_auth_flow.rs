@@ -34,13 +34,13 @@ async fn email_register_normalizes_login_refresh_me_and_profile_flags() {
     assert_eq!(self_user["display_name"], "");
     assert_eq!(self_user["profile_completed"], false);
     assert_eq!(self_user["relationship"], "self");
-    let rain_id = self_user["rain_id"].as_str().unwrap().to_string();
+    let zak_id = self_user["zak_id"].as_str().unwrap().to_string();
     assert!(
-        (4..=24).contains(&rain_id.len())
-            && rain_id
+        (4..=24).contains(&zak_id.len())
+            && zak_id
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
-        "invalid rain_id: {rain_id}"
+        "invalid zak_id: {zak_id}"
     );
     assert!(self_user.get("password_hash").is_none());
     let access = reg.str("access_token").to_string();
@@ -282,13 +282,13 @@ async fn email_register_validation_duplicates_and_domain_whitelist() {
     let profile = app
         .get(&format!("/api/v1/users/{contact_id}"), Some(&owner.token))
         .await;
-    let vc_rain_id = profile.body["rain_id"].as_str().unwrap().to_string();
+    let vc_zak_id = profile.body["zak_id"].as_str().unwrap().to_string();
     let virtual_login = app
         .post(
             "/api/v1/auth/login",
             None,
             Some(json!({
-                "identifier": vc_rain_id,
+                "identifier": vc_zak_id,
                 "password": "password123",
                 "device": device("device-vc-login")
             })),

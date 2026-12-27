@@ -70,6 +70,8 @@ pub struct FriendStatusResponse {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateFriendRequest {
     pub user_id: Option<Uuid>,
-    pub rain_id: Option<String>,
+    /// Canonical ZakID field; legacy `rain_id` is accepted as a deserialize alias.
+    #[serde(default, alias = "rain_id")]
+    pub zak_id: Option<String>,
     pub message: Option<String>,
 }

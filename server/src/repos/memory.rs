@@ -157,9 +157,9 @@ impl UserRepo for MemoryUserRepo {
             if db
                 .users
                 .iter()
-                .any(|u| u.rain_id.eq_ignore_ascii_case(&user.rain_id))
+                .any(|u| u.zak_id.eq_ignore_ascii_case(&user.zak_id))
             {
-                return Err(AppError::conflict("rain_id_taken", "rain_id 已被占用"));
+                return Err(AppError::conflict("zak_id_taken", "zak_id 已被占用"));
             }
             db.users.push(user.clone());
             Ok(user)
@@ -211,12 +211,12 @@ impl UserRepo for MemoryUserRepo {
         })
     }
 
-    async fn find_by_rain_id(&self, rain_id: &str) -> AppResult<Option<User>> {
+    async fn find_by_zak_id(&self, zak_id: &str) -> AppResult<Option<User>> {
         self.0.with(|db| {
             Ok(db
                 .users
                 .iter()
-                .find(|u| u.rain_id.eq_ignore_ascii_case(rain_id))
+                .find(|u| u.zak_id.eq_ignore_ascii_case(zak_id))
                 .cloned())
         })
     }
@@ -294,7 +294,7 @@ impl UserRepo for MemoryUserRepo {
                 .iter()
                 .filter(|u| {
                     u.deleted_at.is_none()
-                        && (u.rain_id.eq_ignore_ascii_case(&q)
+                        && (u.zak_id.eq_ignore_ascii_case(&q)
                             || u.display_name.to_ascii_lowercase().contains(&q))
                 })
                 .cloned()
@@ -1462,9 +1462,9 @@ impl VirtualContactRepo for MemoryVirtualContactRepo {
             if db
                 .users
                 .iter()
-                .any(|u| u.rain_id.eq_ignore_ascii_case(&bundle.user.rain_id))
+                .any(|u| u.zak_id.eq_ignore_ascii_case(&bundle.user.zak_id))
             {
-                return Err(AppError::conflict("rain_id_taken", "rain_id 已被占用"));
+                return Err(AppError::conflict("zak_id_taken", "zak_id 已被占用"));
             }
             db.users.push(bundle.user);
             db.virtual_contacts.push(bundle.contact);
@@ -1622,6 +1622,7 @@ impl VirtualContactRepo for MemoryVirtualContactRepo {
             }) {
                 existing.auto_reply = policy.auto_reply;
                 existing.allow_tools = policy.allow_tools;
+                existing.auto_accept_friends = policy.auto_accept_friends;
                 existing.updated_by = policy.updated_by;
                 existing.updated_at = policy.updated_at;
                 return Ok(existing.clone());

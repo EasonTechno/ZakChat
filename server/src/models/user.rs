@@ -40,7 +40,7 @@ pub enum Relationship {
 #[derive(Debug, Clone, FromRow)]
 pub struct User {
     pub id: Uuid,
-    pub rain_id: String,
+    pub zak_id: String,
     pub username: Option<String>,
     pub email: Option<String>,
     pub password_hash: Option<String>,
@@ -124,7 +124,7 @@ fn default_push_provider() -> PushProvider {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSummary {
     pub id: Uuid,
-    pub rain_id: String,
+    pub zak_id: String,
     pub display_name: String,
     pub avatar_url: Option<String>,
     pub avatar_url_expires_at: Option<DateTime<Utc>>,

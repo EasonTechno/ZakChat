@@ -90,7 +90,7 @@ CREATE TYPE email_code_purpose    AS ENUM ('register', 'reset_password');
 -- 3.1.1 users：真人 + 虚拟联系人统一表
 CREATE TABLE users (
   id                   uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  rain_id              text NOT NULL,
+  zak_id              text NOT NULL,
   username             text,                       -- 虚拟联系人为 NULL
   email                text,                       -- 虚拟联系人为 NULL
   password_hash        text,                       -- Argon2id PHC 串；虚拟联系人为 NULL
@@ -105,7 +105,7 @@ CREATE TABLE users (
   created_at           timestamptz NOT NULL DEFAULT now(),
   updated_at           timestamptz NOT NULL DEFAULT now(),
   deleted_at           timestamptz,                -- 软删墓碑（虚拟联系人/真人注销）
-  CONSTRAINT users_rain_id_format CHECK (rain_id ~ '^[a-z0-9_]{4,24}$'),
+  CONSTRAINT users_zak_id_format CHECK (zak_id ~ '^[a-z0-9_]{4,24}$'), -- 0.1.2: 由 rain_id 迁移（migration 005）
   CONSTRAINT users_shape CHECK (
     (is_virtual = false AND owner_id IS NULL AND (username IS NOT NULL OR email IS NOT NULL) AND password_hash IS NOT NULL)
     OR
@@ -119,7 +119,7 @@ CREATE TABLE users (
     avatar_url IS NULL OR char_length(avatar_url) BETWEEN 1 AND 2048
   )
 );
-CREATE UNIQUE INDEX users_rain_id_key   ON users (rain_id);
+CREATE UNIQUE INDEX users_zak_id_key   ON users (zak_id);
 CREATE UNIQUE INDEX users_username_key  ON users (lower(username)) WHERE username IS NOT NULL;
 CREATE UNIQUE INDEX users_email_key     ON users (lower(email))    WHERE email IS NOT NULL;
 CREATE INDEX users_display_name_trgm_idx ON users USING gin (lower(display_name) gin_trgm_ops);
@@ -128,6 +128,8 @@ CREATE INDEX users_owner_idx            ON users (owner_id) WHERE is_virtual = t
 -- 3.1.2 attachments 定义见 3.7；建表后补充：
 -- ALTER TABLE users ADD CONSTRAINT users_avatar_fk FOREIGN KEY (avatar_attachment_id) REFERENCES attachments(id) ON DELETE SET NULL;
 
+**ZakID（0.1.2 品牌统一）**：`users.zak_id` 为唯一、可搜索的短 ID（`^[a-z0-9_]{4,24}$`），原字段名 `rain_id` 已由 migration `20261226000005_zak_id_and_vc_auto_accept.sql` 重命名，约束/索引同步为 `users_zak_id_format` / `users_zak_id_key`。API 响应/文档只输出 `zak_id`、路径为 `/api/v1/users/by-zak-id/{zak_id}`；历史兼容：`CreateFriendRequest` 仍接受输入别名 `rain_id`，路由 `/users/by-rain-id/{zak_id}` 保留为弃用别名。错误码 `rain_id_taken` 更名为 `zak_id_taken`。
+
 **邮箱注册/登录与资料完成度（P2）**：`email` 列与 `users_email_key` 已在 `20261226000001_init.sql` 中定义；
 `migration 20261226000003_email_auth.sql` 用 `ADD COLUMN IF NOT EXISTS`（email/avatar_url）、小写归一化回填、
 `CREATE UNIQUE INDEX IF NOT EXISTS users_email_key`、`users_email_lowercase` / `users_avatar_url_len` 并重建
@@ -135,7 +137,7 @@ CREATE INDEX users_owner_idx            ON users (owner_id) WHERE is_virtual = t
 - 注册：`POST /api/v1/auth/register` 同时接受 `email`（必填其一；trim + 小写；服务层校验主流邮箱域名白名单
   `AUTH_EMAIL_DOMAINS`，非白名单返回 400 `email_domain_not_allowed`；重复 409 `email_taken`）与旧 `username`；
   `display_name` 仅 email 路径可选（省略为空串）。
-- 登录：`POST /api/v1/auth/login` 支持 `email`（大小写不敏感，按 `lower(email)` 查）、既有 `username`/`rain_id`；账号统一错误 401 `invalid_credentials`。
+- 登录：`POST /api/v1/auth/login` 支持 `email`（大小写不敏感，按 `lower(email)` 查）、既有 `username`/`zak_id`；账号统一错误 401 `invalid_credentials`。
 - 资料：`PATCH /api/v1/me` 支持 `display_name`、`bio`、`avatar_attachment_id` 与 `avatar_url`（附件与 URL 互斥，
   URL 仅 http/https ≤ 2048；`null` 清除头像）。`profile_completed = display_name 非空 AND 最终 avatar_url 非空` 为响应派生字段，
   不落库；仅 `register/login/refresh` 的 `user` 与 `/me`（SelfUser）返回 `email`/`profile_completed`，公开用户资料不返回。
@@ -187,7 +189,7 @@ CREATE INDEX sessions_user_device_idx ON sessions (user_id, device_id, issued_at
 CREATE INDEX sessions_family_idx      ON sessions (family_id);
 ```
 
-**虚拟账号不可登录的实现不变量**：`users_shape` 约束保证 `is_virtual=true` 时 `username`、`email`、`password_hash` 为 `NULL`；登录查询按 `lower(email)`（含 `@`）、`lower(username)` 或 `rain_id` 命中后先判 `is_virtual` → 直接 403 `virtual_login_forbidden`；`POST /auth/refresh` 校验 session 所属用户 `is_virtual`（理论不可达，双保险）。
+**虚拟账号不可登录的实现不变量**：`users_shape` 约束保证 `is_virtual=true` 时 `username`、`email`、`password_hash` 为 `NULL`；登录查询按 `lower(email)`（含 `@`）、`lower(username)` 或 `zak_id` 命中后先判 `is_virtual` → 直接 403 `virtual_login_forbidden`；`POST /auth/refresh` 校验 session 所属用户 `is_virtual`（理论不可达，双保险）。
 
 -- 3.1.5 email_codes：邮箱验证码与找回密码（Resend 发信；只存 SHA-256，10 分钟有效，单次消费，最多 5 次尝试）
 CREATE TABLE email_codes (
@@ -218,7 +220,7 @@ CREATE TABLE friendships (
   addressee_id  uuid NOT NULL REFERENCES users(id),
   status        friendship_status NOT NULL DEFAULT 'pending',
   message       text CHECK (message IS NULL OR char_length(message) <= 100),
-  auto_accepted boolean NOT NULL DEFAULT false,    -- true = 目标为虚拟联系人自动通过
+  auto_accepted boolean NOT NULL DEFAULT false,    -- true = 目标为虚拟联系人且 default policy auto_accept_friends=true 自动通过
   created_at    timestamptz NOT NULL DEFAULT now(),
   updated_at    timestamptz NOT NULL DEFAULT now(),
   responded_at  timestamptz,
@@ -444,6 +446,7 @@ CREATE TABLE virtual_contact_policies (
   friend_user_id uuid REFERENCES users(id),
   auto_reply     boolean,                             -- NULL=继承（仅 friend 允许 NULL）
   allow_tools    boolean,                             -- NULL=继承（仅 friend 允许 NULL）
+  auto_accept_friends boolean,                        -- 0.1.2：仅 default 必填，默认 false；true 时虚拟联系人好友申请自动通过
   updated_by     uuid REFERENCES users(id),
   created_at     timestamptz NOT NULL DEFAULT now(),
   updated_at     timestamptz NOT NULL DEFAULT now(),
@@ -452,7 +455,10 @@ CREATE TABLE virtual_contact_policies (
     OR (scope = 'friend' AND friend_user_id IS NOT NULL AND friend_user_id <> contact_id)
   ),
   CONSTRAINT vc_policies_default_values CHECK (
-    scope <> 'default' OR (auto_reply IS NOT NULL AND allow_tools IS NOT NULL)
+    scope <> 'default' OR (auto_reply IS NOT NULL AND allow_tools IS NOT NULL AND auto_accept_friends IS NOT NULL)
+  ),
+  CONSTRAINT vc_policies_friend_shape CHECK (
+    scope <> 'friend' OR auto_accept_friends IS NULL
   )
 );
 CREATE UNIQUE INDEX vc_policies_default_key ON virtual_contact_policies (contact_id) WHERE scope = 'default';
@@ -708,14 +714,14 @@ ALTER TABLE users
 | 思考日志分页 | `WHERE run_id=$1 AND seq > $after_seq ORDER BY seq ASC`（可加 `kind = ANY($kinds)`） | `vc_run_events` PK / `vc_run_events_run_kind_idx` |
 | 沙箱日志增量 | `WHERE contact_id=$1 AND id > $after_id AND stream = ANY($streams) ORDER BY id ASC LIMIT $n` | `sandbox_logs_contact_id_idx` |
 | 孤儿附件清理 | `WHERE status='pending' AND created_at < now() - interval '24 hours'` | `attachments_pending_idx` |
-| 用户搜索 | `WHERE deleted_at IS NULL AND (rain_id = $q OR lower(display_name) LIKE '%'||lower($q)||'%')` | `users_rain_id_key` + `users_display_name_trgm_idx` |
+| 用户搜索 | `WHERE deleted_at IS NULL AND (zak_id = $q OR lower(display_name) LIKE '%'||lower($q)||'%')` | `users_zak_id_key` + `users_display_name_trgm_idx` |
 | 群成员列表 | `WHERE group_id=$1 AND left_at IS NULL ORDER BY joined_at ASC` | `group_members_group_active_idx` |
 
 ## 5. 软删、墓碑与保留策略
 
 | 实体 | 字段/动作 | 读行为 | 写行为 | 保留/清理 |
 |---|---|---|---|---|
-| 虚拟联系人（`users`） | `deleted_at = now()`；同事务：取消 `queued` 触发、`cancelled` 运行中 Run、`sandbox_sessions` 置 `removed`（容器销毁后） | 资料/好友/群成员/消息发送者仍解析为墓碑（`deleted_at` 非空 → 昵称 +「已注销」）；历史消息完整保留 | 发消息/加好友/代发/触发 → 409 `virtual_contact_deleted`（owner 写控制面同样 409）；群内写系统消息「虚拟联系人已注销」 | `deleted_at + 30 天` 后清理任务物理删除控制面数据：`memories`、`persona_distillations`、`vc_runs`（级联 `vc_run_events`）、`vc_triggers`、`sandbox_sessions`（级联/置空 `sandbox_logs`，日志一并删除）、`sandbox_logs`、`virtual_contact_policies`、`virtual_contacts`、`vc_audit_logs`；**`users` 行永久保留**（保证 `messages.sender_id` 不悬空：保留 `id/rain_id/display_name/avatar_attachment_id/is_virtual/owner_id/deleted_at`） |
+| 虚拟联系人（`users`） | `deleted_at = now()`；同事务：取消 `queued` 触发、`cancelled` 运行中 Run、`sandbox_sessions` 置 `removed`（容器销毁后） | 资料/好友/群成员/消息发送者仍解析为墓碑（`deleted_at` 非空 → 昵称 +「已注销」）；历史消息完整保留 | 发消息/加好友/代发/触发 → 409 `virtual_contact_deleted`（owner 写控制面同样 409）；群内写系统消息「虚拟联系人已注销」 | `deleted_at + 30 天` 后清理任务物理删除控制面数据：`memories`、`persona_distillations`、`vc_runs`（级联 `vc_run_events`）、`vc_triggers`、`sandbox_sessions`（级联/置空 `sandbox_logs`，日志一并删除）、`sandbox_logs`、`virtual_contact_policies`、`virtual_contacts`、`vc_audit_logs`；**`users` 行永久保留**（保证 `messages.sender_id` 不悬空：保留 `id/zak_id/display_name/avatar_attachment_id/is_virtual/owner_id/deleted_at`） |
 | 真人用户（`users`） | `deleted_at = now()` + 吊销全部 `sessions`/`devices` | 资料显示「已注销用户」；历史消息保留 | 登录 403 `account_disabled`；不可发送/被添加 | `users` 行保留（历史外键）；P3 可选匿名化 `username/email/password_hash`（需同步放宽 `users_shape` 真人分支） |
 | 群（`groups`） | `deleted_at = now()`；所有 `group_members.left_at=now()`、`conversation_members.left_at=now()`；写系统消息 | 历史可读；`GET /groups/{id}` 返回 `deleted_at` | 发消息 403 `group_dissolved`；成员/群操作 403 `group_dissolved` | 永久保留（历史） |
 | 消息（`messages`） | `deleted_at = now()`；`content = NULL`；删除 `message_attachments` 行 | 返回 `deleted=true`、`content=null`、`attachments=[]`；列表占位 | 重复撤回幂等返回已删除态；不可回复已撤回消息 | 永久保留墓碑行 |
@@ -736,7 +742,7 @@ ALTER TABLE users
 | 撤回消息 | 权限/时间校验 → `UPDATE messages SET deleted_at=now(), content=NULL` → `DELETE message_attachments` → 活跃成员 `sync_events(message.deleted)` | 实时 outbox |
 | 已读推进 | `UPDATE conversation_members SET last_read_seq=GREATEST(last_read_seq,$seq) WHERE conversation_id=$1 AND user_id=$2 AND $seq <= (SELECT last_seq ...)` → 若实际变化则写 `sync_events(conversation.read)` 给该用户全部设备 + 消息发送方设备 | 实时 outbox |
 | 建群 | `INSERT groups` → `INSERT conversations(type=group, group_id)` → `INSERT group_members`（owner + members）→ `INSERT conversation_members` → 系统消息（`seq=1`）→ `sync_events(group.updated / conversation.updated / message.new)` 给全部成员 | 实时 outbox |
-| 好友申请（虚拟联系人自动通过） | `INSERT friendships(status='accepted', auto_accepted=true)`（`ON CONFLICT` 判重）→ 双方 `sync_events(friend.accepted)`；直接会话在首次 `POST /conversations` 或首次发消息时创建 | 实时 outbox |
+| 好友申请（虚拟联系人默认 pending） | 默认 `INSERT friendships(status='pending', auto_accepted=false)` → `sync_events(friend.requested)` 通知目标（虚拟联系人时同时通知创建者）；创建者通过 `POST /virtual-contacts/{id}/friend-requests/{request_id}/accept|reject` 审批（通过时创建直达会话）。仅当默认策略 `auto_accept_friends=true` 时 `INSERT(status='accepted', auto_accepted=true)` 并通知双方 `friend.accepted` | 实时 outbox |
 | 发朋友圈 | `INSERT moments` → `INSERT moments_media`（校验附件 ready/归属/未占用）→ `sync_events(moment.new)` 给作者好友 + 作者自己 | 实时 outbox |
 | 点赞 | `INSERT moment_likes ON CONFLICT DO NOTHING`；插入行数=1 → `UPDATE moments SET like_count = like_count + 1` → `sync_events(moment.liked)` 给作者与点赞者 | 实时 outbox |
 | 虚拟联系人创建 | `INSERT users(is_virtual)` → `INSERT virtual_contacts` → `INSERT virtual_contact_policies(default)` → `INSERT friendships(owner↔contact, accepted)` → `INSERT vc_audit_logs` → `sync_events(virtual_contact.updated → owner)` | — |
@@ -749,7 +755,7 @@ ALTER TABLE users
 ## 7. 迁移与容量
 
 - 迁移文件命名：`server/migrations/0001_init.sql`（本文件 §2–§3 全量 DDL，按 §3.7 末尾顺序建表）、后续按功能 `NNNN_<slug>.sql`；CI 在空库重放全部迁移并跑 `sqlx prepare` 校验。
-- 现有迁移：`20261226000001_init.sql`（26 表/20 ENUM）、`20261226000002_p2_runtime.sql`（`vc_triggers.available_at` 与索引）、`20261226000003_email_auth.sql`（email/avatar_url 兼容、约束与索引修复）、`20261226000004_email_codes.sql`（`email_code_purpose` ENUM 与 `email_codes` 表/索引）；均已包含在本仓库，空库按版本顺序执行（当前共 27 张业务表 + `_sqlx_migrations`）。
+- 现有迁移：`20261226000001_init.sql`（26 表/20 ENUM）、`20261226000002_p2_runtime.sql`（`vc_triggers.available_at` 与索引）、`20261226000003_email_auth.sql`（email/avatar_url 兼容、约束与索引修复）、`20261226000004_email_codes.sql`（`email_code_purpose` ENUM 与 `email_codes` 表/索引）、`20261226000005_zak_id_and_vc_auto_accept.sql`（`users.zak_id` 重命名 + `virtual_contact_policies.auto_accept_friends`）；均已包含在本仓库，空库按版本顺序执行（当前共 27 张业务表 + `_sqlx_migrations`）。
 - 分区评估：`sync_events`、`sandbox_logs`、`vc_run_events` 增长最快；P3 前单表 + 清理任务足够（预估 100 DAU、50 条消息/人/日 → `sync_events` 约 1.5 万行/日，30 天约 45 万行）；超过 5000 万行时按 `created_at` 月度分区。
 - `memories.embedding` 维度：当前 `VECTOR(1536)`；若供应商 embedding 维度不同（1024/3072 等），在 P2 开工前按选定模型调整迁移，并增加 `embedding_model text` 记录维度来源，检索时按当前模型过滤。**待 owner 确认模型后定稿**。
 - `pg_trgm` 仅用于 `users.display_name` 模糊搜索；消息/朋友圈全文检索不在 P0–P3 范围。

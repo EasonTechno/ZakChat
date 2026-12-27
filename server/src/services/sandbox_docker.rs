@@ -1444,7 +1444,7 @@ mod tests {
         let contact_id = Uuid::new_v4();
         let owner = User {
             id: owner_id,
-            rain_id: "owner_01".into(),
+            zak_id: "owner_01".into(),
             username: Some("owner_01".into()),
             email: None,
             password_hash: Some("hash".into()),
@@ -1463,7 +1463,7 @@ mod tests {
         repos.users.create_user(owner.clone()).await.unwrap();
         let contact_user = User {
             id: contact_id,
-            rain_id: format!("vc_{}", &contact_id.simple().to_string()[..12]),
+            zak_id: format!("vc_{}", &contact_id.simple().to_string()[..12]),
             username: None,
             email: None,
             password_hash: None,
@@ -1500,6 +1500,7 @@ mod tests {
                 friend_user_id: None,
                 auto_reply: Some(true),
                 allow_tools: Some(true),
+                auto_accept_friends: Some(false),
                 updated_by: Some(owner_id),
                 created_at: now,
                 updated_at: now,

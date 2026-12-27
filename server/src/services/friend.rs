@@ -74,13 +74,13 @@ pub async fn send_request(
             return Err(AppError::not_found());
         }
         u
-    } else if let Some(rain_id) = req
-        .rain_id
+    } else if let Some(zak_id) = req
+        .zak_id
         .as_deref()
         .map(str::trim)
         .filter(|r| !r.is_empty())
     {
-        let Some(u) = state.repos.users.find_by_rain_id(rain_id).await? else {
+        let Some(u) = state.repos.users.find_by_zak_id(zak_id).await? else {
             return Err(AppError::not_found());
         };
         if u.is_virtual && u.deleted_at.is_some() {
@@ -96,7 +96,7 @@ pub async fn send_request(
     } else {
         return Err(AppError::validation(
             "user_id",
-            "user_id 与 rain_id 必须提供其一",
+            "user_id 与 zak_id 必须提供其一",
         ));
     };
     if target.id == caller.id {
@@ -116,7 +116,18 @@ pub async fn send_request(
         }
     };
     let now = Utc::now();
-    let auto = target.is_virtual && is_active(&target);
+    // Virtual contact requests stay pending by default; only the owner's
+    // `auto_accept_friends` default policy opts into automatic approval.
+    let auto = if target.is_virtual && is_active(&target) {
+        let policies = state
+            .repos
+            .virtual_contacts
+            .list_policies(target.id)
+            .await?;
+        crate::services::default_policy_values(&policies).auto_accept_friends
+    } else {
+        false
+    };
     let mut friendship: Friendship;
     match state
         .repos
@@ -185,11 +196,27 @@ pub async fn send_request(
     } else {
         "friend.requested"
     };
-    let recipient = if auto {
+    let mut recipient = if auto {
         vec![caller.id, target.id]
     } else {
         vec![target.id]
     };
+    // Pending requests to a virtual contact are approved by its owner, and
+    // requests sent as a virtual contact (POV) are visible to its owner too.
+    if target.is_virtual {
+        if let Some(owner) = target.owner_id {
+            if !recipient.contains(&owner) {
+                recipient.push(owner);
+            }
+        }
+    }
+    if caller.is_virtual {
+        if let Some(owner) = caller.owner_id {
+            if !recipient.contains(&owner) {
+                recipient.push(owner);
+            }
+        }
+    }
     let payload = serde_json::json!({ "friendship": view });
     state
         .repos
@@ -223,6 +250,18 @@ pub async fn list_requests(
     limit: i64,
     offset: i64,
 ) -> AppResult<FriendshipListResponse> {
+    list_requests_for(state, caller.id, direction, status, limit, offset).await
+}
+
+/// Lists friend requests for any user id (used by POV / owner approval views).
+pub async fn list_requests_for(
+    state: &AppState,
+    user_id: Uuid,
+    direction: Option<&str>,
+    status: Option<FriendshipStatus>,
+    limit: i64,
+    offset: i64,
+) -> AppResult<FriendshipListResponse> {
     let incoming = match direction {
         None | Some("incoming") => Some(true),
         Some("outgoing") => Some(false),
@@ -230,14 +269,14 @@ pub async fn list_requests(
         Some(_) => {
             return Err(AppError::validation(
                 "direction",
-                "direction 必须是 incoming 或 outgoing",
+                "direction 必须是 incoming、outgoing 或 all",
             ))
         }
     };
     let (rows, has_more) = state
         .repos
         .friendships
-        .list_for_user(caller.id, incoming, status, limit, offset)
+        .list_for_user(user_id, incoming, status, limit, offset)
         .await?;
     let mut items = Vec::with_capacity(rows.len());
     for f in &rows {
@@ -254,11 +293,11 @@ pub async fn list_requests(
     })
 }
 
-async fn load_actionable(
+async fn load_pending_for(
     state: &AppState,
-    caller: &User,
+    addressee_id: Uuid,
     request_id: Uuid,
-    expected: FriendshipStatus,
+    strict_mismatch_forbidden: bool,
 ) -> AppResult<Friendship> {
     let f = state
         .repos
@@ -266,13 +305,16 @@ async fn load_actionable(
         .find_by_id(request_id)
         .await?
         .ok_or_else(AppError::not_found)?;
-    if f.addressee_id != caller.id {
-        return Err(AppError::forbidden(
-            "forbidden",
-            "只有被申请人可以操作该好友申请",
-        ));
+    if f.addressee_id != addressee_id {
+        if strict_mismatch_forbidden {
+            return Err(AppError::forbidden(
+                "forbidden",
+                "只有被申请人可以操作该好友申请",
+            ));
+        }
+        return Err(AppError::not_found());
     }
-    if f.status != expected {
+    if f.status != FriendshipStatus::Pending {
         return Err(AppError::conflict("conflict", "好友申请状态已变更"));
     }
     Ok(f)
@@ -283,7 +325,28 @@ pub async fn accept_request(
     caller: &User,
     request_id: Uuid,
 ) -> AppResult<FriendshipView> {
-    let mut f = load_actionable(state, caller, request_id, FriendshipStatus::Pending).await?;
+    let f = load_pending_for(state, caller.id, request_id, true).await?;
+    finalize_accept(state, f, caller.id, None, false).await
+}
+
+/// Owner accepts a pending request addressed to their virtual contact.
+pub async fn accept_request_for_contact(
+    state: &AppState,
+    actor_id: Uuid,
+    addressee_id: Uuid,
+    request_id: Uuid,
+) -> AppResult<FriendshipView> {
+    let f = load_pending_for(state, addressee_id, request_id, false).await?;
+    finalize_accept(state, f, actor_id, Some(actor_id), true).await
+}
+
+async fn finalize_accept(
+    state: &AppState,
+    mut f: Friendship,
+    actor_id: Uuid,
+    extra_recipient: Option<Uuid>,
+    ensure_conversation: bool,
+) -> AppResult<FriendshipView> {
     let requester = state
         .repos
         .users
@@ -303,9 +366,23 @@ pub async fn accept_request(
         .update(f)
         .await?
         .ok_or_else(AppError::not_found)?;
+    // Virtual-contact acceptances materialize the direct conversation so the
+    // owner POV conversation list has it immediately after approval.
+    if ensure_conversation || requester.is_virtual {
+        let _ =
+            ensure_direct_conversation(state, saved.requester_id, saved.addressee_id, now).await;
+    }
     let view = build_view(state, &saved).await?;
     let payload = serde_json::json!({ "friendship": view });
-    let recipients = vec![saved.requester_id, saved.addressee_id];
+    let mut recipients = vec![saved.requester_id, saved.addressee_id];
+    if !recipients.contains(&actor_id) {
+        recipients.push(actor_id);
+    }
+    if let Some(extra) = extra_recipient {
+        if !recipients.contains(&extra) {
+            recipients.push(extra);
+        }
+    }
     state
         .repos
         .sync
@@ -314,7 +391,7 @@ pub async fn accept_request(
                 recipients.clone(),
                 "friend.accepted",
                 "user",
-                Some(caller.id),
+                Some(actor_id),
                 None,
                 payload.clone(),
             )],
@@ -330,7 +407,27 @@ pub async fn reject_request(
     caller: &User,
     request_id: Uuid,
 ) -> AppResult<FriendshipView> {
-    let mut f = load_actionable(state, caller, request_id, FriendshipStatus::Pending).await?;
+    let f = load_pending_for(state, caller.id, request_id, true).await?;
+    finalize_reject(state, f, caller.id, None).await
+}
+
+/// Owner rejects a pending request addressed to their virtual contact.
+pub async fn reject_request_for_contact(
+    state: &AppState,
+    actor_id: Uuid,
+    addressee_id: Uuid,
+    request_id: Uuid,
+) -> AppResult<FriendshipView> {
+    let f = load_pending_for(state, addressee_id, request_id, false).await?;
+    finalize_reject(state, f, actor_id, Some(actor_id)).await
+}
+
+async fn finalize_reject(
+    state: &AppState,
+    mut f: Friendship,
+    actor_id: Uuid,
+    extra_recipient: Option<Uuid>,
+) -> AppResult<FriendshipView> {
     let now = Utc::now();
     f.status = FriendshipStatus::Rejected;
     f.responded_at = Some(now);
@@ -343,7 +440,12 @@ pub async fn reject_request(
         .ok_or_else(AppError::not_found)?;
     let view = build_view(state, &saved).await?;
     let payload = serde_json::json!({ "friendship": view });
-    let recipients = vec![saved.requester_id];
+    let mut recipients = vec![saved.requester_id];
+    if let Some(extra) = extra_recipient {
+        if !recipients.contains(&extra) {
+            recipients.push(extra);
+        }
+    }
     state
         .repos
         .sync
@@ -352,7 +454,7 @@ pub async fn reject_request(
                 recipients.clone(),
                 "friend.rejected",
                 "user",
-                Some(caller.id),
+                Some(actor_id),
                 None,
                 payload.clone(),
             )],
@@ -370,10 +472,21 @@ pub async fn list_friends(
     limit: i64,
     offset: i64,
 ) -> AppResult<FriendListResponse> {
+    list_friends_for(state, caller, q, limit, offset).await
+}
+
+/// Friend list for any user (virtual-contact POV reuses the same shape).
+pub async fn list_friends_for(
+    state: &AppState,
+    user: &User,
+    q: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> AppResult<FriendListResponse> {
     let rows = state
         .repos
         .friendships
-        .list_accepted_with_users(caller.id)
+        .list_accepted_with_users(user.id)
         .await?;
     let needle = q
         .map(|s| s.trim().to_ascii_lowercase())
@@ -385,7 +498,7 @@ pub async fn list_friends(
                 .as_deref()
                 .map(|n| {
                     u.display_name.to_ascii_lowercase().contains(n)
-                        || u.rain_id.to_ascii_lowercase().contains(n)
+                        || u.zak_id.to_ascii_lowercase().contains(n)
                 })
                 .unwrap_or(true)
         })

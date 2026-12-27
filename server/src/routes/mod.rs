@@ -66,8 +66,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Users
         .route("/users/search", get(handlers::search_users))
         .route(
-            "/users/by-rain-id/{rain_id}",
-            get(handlers::get_user_by_rain_id),
+            "/users/by-zak-id/{zak_id}",
+            get(handlers::get_user_by_zak_id),
+        )
+        // Deprecated input-compat alias (output/docs use ZakID only).
+        .route(
+            "/users/by-rain-id/{zak_id}",
+            get(handlers::get_user_by_zak_id),
         )
         .route("/users/{user_id}", get(handlers::get_user))
         .route("/users/{user_id}/moments", get(handlers::list_user_moments))
@@ -196,6 +201,35 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/virtual-contacts/{contact_id}/policies/friends/{friend_user_id}",
             put(handlers::put_vc_friend_policy).delete(handlers::delete_vc_friend_policy),
+        )
+        .route(
+            "/virtual-contacts/{contact_id}/friend-requests",
+            get(handlers::list_vc_friend_requests).post(handlers::vc_pov_send_friend_request),
+        )
+        .route(
+            "/virtual-contacts/{contact_id}/friend-requests/{request_id}/accept",
+            post(handlers::accept_vc_friend_request),
+        )
+        .route(
+            "/virtual-contacts/{contact_id}/friend-requests/{request_id}/reject",
+            post(handlers::reject_vc_friend_request),
+        )
+        // POV (virtual-contact perspective, owner only)
+        .route(
+            "/virtual-contacts/{contact_id}/friends",
+            get(handlers::vc_pov_friends),
+        )
+        .route(
+            "/virtual-contacts/{contact_id}/pov/friends",
+            get(handlers::vc_pov_friends),
+        )
+        .route(
+            "/virtual-contacts/{contact_id}/pov/conversations",
+            get(handlers::vc_pov_conversations).post(handlers::vc_pov_start_conversation),
+        )
+        .route(
+            "/virtual-contacts/{contact_id}/pov/friends/requests",
+            get(handlers::vc_pov_friend_requests).post(handlers::vc_pov_send_friend_request),
         )
         .route(
             "/virtual-contacts/{contact_id}/impersonate",

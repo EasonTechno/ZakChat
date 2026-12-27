@@ -1,6 +1,6 @@
 # ZakChat Rust 服务端（P2）
 
-Rust 全新实现（不依赖 rainchat-server），以 **PostgreSQL 为唯一真相源**，对齐
+Rust 全新实现（独立品牌，不依赖任何旧服务），以 **PostgreSQL 为唯一真相源**，对齐
 `docs/openapi.yaml`、`docs/data-model.md`、`docs/architecture.md`（方案 A：Rust REST/Postgres 负责业务与同步；
 MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象与 WebSocket 开发通道）。
 
@@ -14,13 +14,23 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
 - `migrations/20261226000002_p2_runtime.sql`：P2 内部增量（`vc_triggers.available_at` 重试/退避调度与索引；不改变文档表结构）
 - `migrations/20261226000003_email_auth.sql`：邮箱注册/登录与资料完成度（`email`/`avatar_url` 兼容列、`IF NOT EXISTS` 安全补列、邮箱小写回填与唯一索引、放宽 `users_shape` 允许 `username=NULL` + `email` 真人账号、`users_email_lowercase`/`users_avatar_url_len` 约束）
 - `migrations/20261226000004_email_codes.sql`：邮箱验证码表 `email_codes` + `email_code_purpose` ENUM（`register` / `reset_password`）与查询/限流索引；只存 SHA-256，无明文验证码
+- `migrations/20261226000005_zak_id_and_vc_auto_accept.sql`（0.1.2）：`users.rain_id`→`users.zak_id`（列/约束/索引重命名，DO 块兼容已有库）；`virtual_contact_policies.auto_accept_friends boolean`（default 行默认 false）与 CHECK 约束
 - `models/`、`repos/`（`traits.rs` + `pg.rs` + `memory.rs`：生产 PostgreSQL，测试同构内存实现）
 - `services/`：auth/user/friend/conversation/message/group/moment/media/virtual_contact/sync/reply/pi/pi_cli/sandbox/sandbox_docker/sandbox_proxy/sandbox_token/vc_queue/mail（Resend）/email_code（验证码/找回密码）
 - `gateway/`：宿主 `sandbox-gateway`（`mod.rs` HTTP 端点 + `proxy.rs` 白名单正向代理）
 - `realtime/`：`RealtimeTransport`（`HubTransport` WS 开发通道；`SidecarTransport` MobileIMSDK `/internal/push` + `/internal/kick`）
 - `workers/`：`ReplyWorker`（防抖合并/串行/幂等/策略复查/退避重试/工具记忆）、`DistillationWorker`（异步人格蒸馏）、空闲沙箱回收
 - `storage/`：S3 SigV4 预签名（MinIO / S3，PUT 直传 + GET 短时签名）
-- `routes/`：OpenAPI 全部 88 个 operation 路由 + `/healthz` `/readyz` `/metrics`
+- `routes/`：OpenAPI 全部 99 个 operation 路由（含 `/users/by-rain-id/{zak_id}` 与虚拟联系人 POV/审批兼容别名）+ `/healthz` `/readyz` `/metrics`
+
+## 0.1.2（生产修复 + 契约对齐）
+
+- **品牌统一：RainID → ZakID**：API 字段/响应/文档全部 `zak_id`；路径 `/api/v1/users/by-zak-id/{zak_id}`（保留 `/users/by-rain-id/{zak_id}` 为弃用别名）；`CreateFriendRequest` 规范字段 `zak_id`，历史输入别名 `rain_id` 仍可反序列化；登录 `identifier` 与搜索 `q` 匹配 `zak_id`；错误码 `rain_id_taken` → `zak_id_taken`；DB 列/约束/索引由 migration 005 重命名。
+- **取消 Elite 门槛**：`POST /api/v1/virtual-contacts` 任意已登录用户可调用；移除 `elite_required` 错误与提示；`users.is_elite` 字段保留兼容但不再作为权限门槛。
+- **虚拟联系人好友申请默认 pending**：默认策略新增 `auto_accept_friends`（默认 `false`）；为 `false` 时申请落 `pending`（201，`auto_accepted=false`）并通知创建者；为 `true` 时沿用自动通过（200，`auto_accepted=true`）并自动创建直达会话。`PUT /virtual-contacts/{id}/policies/default` 读写该字段；`PUT .../policies/friends/{uid}` 仍只覆盖 `auto_reply`/`allow_tools`。
+- **创建者审批**：`GET /virtual-contacts/{id}/friend-requests?direction=incoming|outgoing|all&status=pending|accepted|rejected`、`POST .../friend-requests/{request_id}/accept|reject`（仅创建者；非创建者 403 `not_virtual_owner`，不属于该联系人的申请 404）。
+- **POV（虚拟联系人视角，仅创建者）**：`GET .../pov/friends`、`GET .../pov/conversations`、`POST .../pov/conversations {user_id}`、`GET .../pov/friends/requests`、`POST .../pov/friends/requests {user_id|zak_id, message}`；旧客户端兼容别名 `GET .../friends`、`POST .../friend-requests`。代发沿用 `POST .../impersonate`：要求虚拟联系人是会话活跃成员（创建者无需是成员，支持在虚拟联系人↔好友的直达会话中代发），落库 `source=impersonation`、`sender_id=虚拟联系人`、`actor_id=创建者`、`meta.impersonated_by=创建者`。
+- **下拉刷新修复**：`GET /moments/feed` 和 `GET /users/{id}/moments` 的 `limit` 上限从 50 提升到 200（Android 客户端刷新固定传 `limit=100`，此前返回 422 导致主页/朋友圈刷新失败）；新增回归测试覆盖客户端下拉刷新调用的全部接口不再 404/405/422。
 
 ## P0 owner 决策 + P2 落地
 
@@ -58,9 +68,9 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
     `live.com`、`icloud.com`、`me.com`、`yahoo.com`、`sina.com`、`sohu.com`、`139.com`、`189.cn`；可通过
     `AUTH_EMAIL_DOMAINS`（逗号分隔）覆盖/扩展。非白名单域名返回 **400 `email_domain_not_allowed`**。
   - 重复邮箱（忽略大小写）返回 **409 `email_taken`**；旧 `username` 冲突仍为 409 `username_taken`。
-  - 仅 email 路径允许省略 `display_name`（存空串）；`rain_id` 优先取 username/邮箱 local part 清洗后 4–24 位，否则生成 `u_<10hex>`。
+  - 仅 email 路径允许省略 `display_name`（存空串）；`zak_id` 优先取 username/邮箱 local part 清洗后 4–24 位，否则生成 `u_<10hex>`。
   - 返回 `TokenPair`：`access_token`/`refresh_token`/`im`/`device` + `user`（`SelfUser`：含 `email`、`profile_completed`，缺昵称或头像时为 `false`）。
-- **登录** `POST /api/v1/auth/login`：`identifier`、`email` 或 `username` 任一提供；邮箱（大小写不敏感）、既有 username、rain_id 均可登录；
+- **登录** `POST /api/v1/auth/login`：`identifier`、`email` 或 `username` 任一提供；邮箱（大小写不敏感）、既有 username、zak_id 均可登录；
   账号/密码错误统一 401 `invalid_credentials`；虚拟联系人命中返回 403 `virtual_login_forbidden`；refresh/me 同样返回 `email` 与 `profile_completed`。
 - **资料更新** `PATCH /api/v1/me`：支持 `display_name`、`bio`、`avatar_attachment_id`（本人已上传完成的 avatar 附件）与
   `avatar_url`（http/https，≤2048 字符；`null` 清除头像）；两者同时提供返回 422。返回 `email`、`profile_completed`；
@@ -136,7 +146,7 @@ curl -s http://localhost:8090/internal/sandbox/v1/healthz   # {"service":"sandbo
 
 - `cargo run -- --migrate` 仅执行迁移后退出；正常启动按 `DATABASE_AUTO_MIGRATE` 执行。
 - P2 空库重放已在 PostgreSQL 16 + pgvector 上验证（含后续 migration 后共 **28 张表** = 27 业务表 + `_sqlx_migrations`）：
-  `_sqlx_migrations` 含 `20261226000001 init`、`20261226000002 p2 runtime`、`20261226000003 email auth`、`20261226000004 email codes`；重复启动幂等。
+  `_sqlx_migrations` 含 `20261226000001 init`、`20261226000002 p2 runtime`、`20261226000003 email auth`、`20261226000004 email codes`、`20261226000005 zak_id + vc auto accept`；重复启动幂等。
 
 ## 测试与校验
 
@@ -149,6 +159,9 @@ cargo build --bins             # zakchat-server + zakchat-gateway
 
 测试覆盖（在 P1 85 路由/鉴权/好友/会话/媒体/朋友圈/群/同步基础上新增 P2）：
 
+- `virtual_contact_pov_flow.rs`（0.1.2）：创建者审批（列表/通过/拒绝、非创建者 403、状态冲突）、POV 好友/会话/发起会话/收发好友申请、虚拟联系人↔好友直达会话中创建者代发（source=impersonation/sender=vc/actor=owner）、以及 Android 下拉刷新调用的全部接口（含 `moments/feed?limit=100`）不再 404/405/422。
+- `friends_flow.rs`（0.1.2）：虚拟联系人好友申请默认 pending（`auto_accepted=false`）、创建者审批通过/拒绝、`auto_accept_friends` 默认策略开关（false↔true 及创建时指定）、`zak_id`/`rain_id` 输入别名。
+- `virtual_contacts_flow.rs` / `auth_flow.rs`（0.1.2）：任意已登录（非 Elite）用户可创建虚拟联系人；策略响应包含 `auto_accept_friends`；代发要求虚拟联系人为会话活跃成员。
 - `email_code_flow.rs`：验证码生成/邮件模板（品牌、两套主题、code、10 分钟、忽略、域名、无外链）、Resend mock HTTP 断言
   （from/to/subject/html+text 含 code、Authorization Bearer 来自 `RESEND_API_KEY`、失败不泄密钥）、注册需码/缺码/错码/过期/
   5 次尝试上限/重放、同邮箱 60s 冷却 + 每小时 10 次 + IP 30 次限流（429 Retry-After）、找回密码全流程（重置后旧密码与旧
@@ -202,7 +215,7 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
 | `SANDBOX_GATEWAY_URL` / `SANDBOX_PROXY_URL` / `SANDBOX_JWT_SECRET`（≥32，与网关共享） / `SANDBOX_TOKEN_TTL`（60–900） | 宿主机网关/代理与短时 token |
 | `PI_CLI_FORMAT`（`pi_ndjson` / `claude_stream_json`） / `PI_CLI_COMMAND` / `PI_CLI_ARGS` / `PI_RUN_TIMEOUT_MS` | 现成 agent CLI |
 | `APP_ROLE`（`all` / `api` / `worker`） / `WORKER_INTERNAL_ADDR`（8091） / `SANDBOX_WORKER_URL` | 分进程拓扑（api→worker 内部 HTTP） |
-| `REGISTER_GRANTS_ELITE` | 本地开发置 true 便于创建虚拟联系人；生产 false |
+| `REGISTER_GRANTS_ELITE` | 历史兼容开关（注册时写 `users.is_elite` 字段）；0.1.2 起创建虚拟联系人不再需要 Elite |
 | `MAX_UPLOAD_SIZE_BYTES` / `MESSAGE_RECALL_WINDOW_SECS` / `GROUP_MAX_VIRTUAL_CONTACTS` | 限制 |
 | 网关 `GATEWAY_LISTEN_ADDR` / `GATEWAY_PROXY_LISTEN_ADDR` / `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` / `LLM_EMBEDDING_MODEL` / `LLM_MAX_OUTPUT_TOKENS` / `LLM_TIMEOUT_MS` / `SANDBOX_NET_ALLOW` / `LLM_RPM_PER_CONTACT` / `LLM_DAILY_TOKENS_PER_CONTACT` | `zakchat-gateway` 专用（密钥只在网关） |
 
@@ -213,12 +226,12 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
 `attachments`、`moments`、`moments_media`、`moment_likes`、`moment_comments`、`virtual_contacts`、
 `virtual_contact_policies`、`memories`、`persona_distillations`、`vc_runs`、`vc_triggers`、`vc_run_events`、
 `vc_audit_logs`、`sandbox_sessions`、`sandbox_logs`、`sync_events`。
-（P2 迁移新增 `vc_triggers.available_at` 及索引；`20261226000003_email_auth.sql` 在 `users` 上补充 `email`/`avatar_url` 兼容列与约束；`20261226000004_email_codes.sql` 新增 `email_codes` 表与 `email_code_purpose` ENUM，当前共 27 张业务表。）
+（P2 迁移新增 `vc_triggers.available_at` 及索引；`20261226000003_email_auth.sql` 在 `users` 上补充 `email`/`avatar_url` 兼容列与约束；`20261226000004_email_codes.sql` 新增 `email_codes` 表与 `email_code_purpose` ENUM；`20261226000005_zak_id_and_vc_auto_accept.sql` 将 `users.rain_id` 迁移为 `users.zak_id` 并新增 `virtual_contact_policies.auto_accept_friends`，当前共 27 张业务表。）
 
 ## 错误与约定
 
 - 统一错误信封 `{"error":{"code","message","details"?,"request_id"}}` + `X-Request-Id`；`not_virtual_owner`（403,
-  `details.contact_id`）等契约错误码保持 P1 行为；P2 新增内部网关错误 `tool_not_allowed`、`domain_not_allowed`、
+  `details.contact_id`）等契约错误码保持 P1 行为；0.1.2 移除 `elite_required`、`rain_id_taken` 更名为 `zak_id_taken`；P2 新增内部网关错误 `tool_not_allowed`、`domain_not_allowed`、
   `ssrf_blocked`、`quota_exceeded`、`llm_timeout`、`llm_rate_limited`、`llm_error`、`llm_not_configured`、
   `invalid_internal_token`、`internal_auth_not_configured`。
 - 邮箱/资料：`email_domain_not_allowed`（400）、`email_taken`（409，忽略大小写重复）、`validation_error`（422，邮箱格式/avatar_url 等）、
@@ -238,8 +251,10 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
 
 ## 虚拟联系人（控制面仅创建者）
 
-- 权限：编辑/删除/策略/代发/记忆/蒸馏/Runs/沙箱/日志/exec 对非创建者一律 **403 `not_virtual_owner`**（`details.contact_id`）；
+- 权限：创建对任意已登录用户开放（0.1.2 取消 Elite）；其余 `/virtual-contacts/{id}/…`（编辑/删除/策略/代发/好友申请审批/POV/记忆/蒸馏/Runs/沙箱/日志/exec 等）对非创建者一律 **403 `not_virtual_owner`**（`details.contact_id`）；
   公开资料/搜索/加好友/私聊/群聊对所有真人开放；删除后写操作 409 `virtual_contact_deleted`。
+- 好友申请：默认 pending（`auto_accepted=false`），创建者通过审批接口或面板通过/拒绝；默认策略 `auto_accept_friends=true` 时自动通过；通过后创建直达会话。
+- POV：`GET /pov/friends`、`GET/POST /pov/conversations`、`GET/POST /pov/friends/requests`；代发 `POST /impersonate` 只要虚拟联系人为会话活跃成员即可（创建者无需在会话内）。
 - 策略：`friend override 非空 > default policy > 代码默认(auto_reply=true, allow_tools=true)`。
 - 工具：`allow_tools=false` 时 Run 仅暴露基线 `memory_search` + `reply`（不注册 bash/http_fetch/workspace_*/memory_save，
   且网关对携带未授权 tools 的请求返回 403 `tool_not_allowed`）；`allow_tools=true` 注册全套。

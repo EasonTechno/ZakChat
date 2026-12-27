@@ -38,7 +38,7 @@ pub struct RegisterRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LoginRequest {
-    /// Email, username, or rain_id (kept for legacy clients).
+    /// Email, username, or zak_id (kept for legacy clients).
     #[serde(default)]
     pub identifier: Option<String>,
     /// Email shorthand accepted in addition to `identifier`.
@@ -169,7 +169,7 @@ async fn issue_pair(
     })
 }
 
-async fn generate_rain_id(state: &AppState, preferred: Option<&str>) -> AppResult<String> {
+async fn generate_zak_id(state: &AppState, preferred: Option<&str>) -> AppResult<String> {
     if let Some(raw) = preferred {
         let candidate: String = raw
             .trim()
@@ -182,7 +182,7 @@ async fn generate_rain_id(state: &AppState, preferred: Option<&str>) -> AppResul
             && state
                 .repos
                 .users
-                .find_by_rain_id(&candidate)
+                .find_by_zak_id(&candidate)
                 .await?
                 .is_none()
         {
@@ -195,7 +195,7 @@ async fn generate_rain_id(state: &AppState, preferred: Option<&str>) -> AppResul
         if state
             .repos
             .users
-            .find_by_rain_id(&candidate)
+            .find_by_zak_id(&candidate)
             .await?
             .is_none()
         {
@@ -203,7 +203,7 @@ async fn generate_rain_id(state: &AppState, preferred: Option<&str>) -> AppResul
         }
     }
     Err(AppError::internal(anyhow::anyhow!(
-        "failed to allocate rain_id"
+        "failed to allocate zak_id"
     )))
 }
 
@@ -303,18 +303,18 @@ pub async fn register(state: &AppState, req: RegisterRequest) -> AppResult<Token
         .await?;
     }
 
-    let rain_seed = username.clone().or_else(|| {
+    let zak_seed = username.clone().or_else(|| {
         email
             .as_ref()
             .and_then(|e| e.split_once('@'))
             .map(|(local, _)| local.to_string())
     });
-    let rain_id = generate_rain_id(state, rain_seed.as_deref()).await?;
+    let zak_id = generate_zak_id(state, zak_seed.as_deref()).await?;
     let password_hash = hash_password(req.password).await?;
     let now = Utc::now();
     let user = User {
         id: Uuid::new_v4(),
-        rain_id,
+        zak_id,
         username,
         email,
         password_hash: Some(password_hash),
@@ -362,7 +362,7 @@ pub async fn login(state: &AppState, req: LoginRequest) -> AppResult<TokenPairRe
     } else {
         match state.repos.users.find_by_username(&normalized).await? {
             Some(user) => Some(user),
-            None => state.repos.users.find_by_rain_id(&normalized).await?,
+            None => state.repos.users.find_by_zak_id(&normalized).await?,
         }
     };
     let Some(user) = user else {

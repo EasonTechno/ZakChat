@@ -68,6 +68,11 @@ pub struct GatewayConfig {
     pub llm_rpm_per_contact: u32,
     pub llm_daily_tokens_per_contact: u64,
     pub redis_url: Option<String>,
+    /// Worker internal tool-exec endpoint (`http://worker:8091`); when set,
+    /// sandbox `workspace_*` tool calls are forwarded there after token and
+    /// allow_tools/tool-whitelist validation.
+    pub sandbox_tool_url: Option<String>,
+    pub sandbox_tool_timeout_ms: u64,
     /// Test-only escape hatch for SSRF checks (default false; never read from env).
     pub allow_private_targets: bool,
     /// Test-only escape hatch allowing arbitrary proxy ports (default false; prod allows 80/443).
@@ -126,6 +131,9 @@ impl GatewayConfig {
                 DEFAULT_DAILY_TOKENS_PER_CONTACT,
             )?,
             redis_url: env_opt("REDIS_URL"),
+            sandbox_tool_url: env_opt("SANDBOX_TOOL_URL")
+                .map(|u| u.trim_end_matches('/').to_string()),
+            sandbox_tool_timeout_ms: env_parse("SANDBOX_TOOL_TIMEOUT_MS", 30_000u64)?,
             allow_private_targets: false,
             allow_any_proxy_port: false,
             audit_capacity: 1024,
@@ -148,6 +156,8 @@ impl GatewayConfig {
             llm_rpm_per_contact: 20,
             llm_daily_tokens_per_contact: 200_000,
             redis_url: None,
+            sandbox_tool_url: None,
+            sandbox_tool_timeout_ms: 30_000,
             allow_private_targets: false,
             allow_any_proxy_port: false,
             audit_capacity: 1024,
@@ -789,6 +799,87 @@ impl HostResolver for SystemResolver {
 // Gateway state + router
 // ---------------------------------------------------------------------------
 
+/// Request forwarded to the worker's host-side workspace tool executor. The
+/// identity fields come from the verified `SANDBOX_TOKEN`, never from the
+/// sandbox request body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolExecRequest {
+    pub contact_id: Uuid,
+    pub run_id: Uuid,
+    pub tool: String,
+    pub args: Value,
+}
+
+/// Host-side tool dispatcher (`workspace_*` tools are executed by the worker
+/// against the contact's persistent workspace directory).
+#[async_trait]
+pub trait ToolDispatcher: Send + Sync {
+    async fn execute(&self, request: ToolExecRequest) -> Result<Value, String>;
+}
+
+pub struct DisabledToolDispatcher;
+
+#[async_trait]
+impl ToolDispatcher for DisabledToolDispatcher {
+    async fn execute(&self, _request: ToolExecRequest) -> Result<Value, String> {
+        Err("tool backend is not configured (SANDBOX_TOOL_URL)".to_string())
+    }
+}
+
+pub struct HttpToolDispatcher {
+    base_url: String,
+    internal_token: String,
+    http: reqwest::Client,
+}
+
+impl HttpToolDispatcher {
+    pub fn new(
+        base_url: impl Into<String>,
+        internal_token: impl Into<String>,
+        timeout_ms: u64,
+    ) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(timeout_ms.max(1_000)))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            internal_token: internal_token.into(),
+            http,
+        }
+    }
+}
+
+#[async_trait]
+impl ToolDispatcher for HttpToolDispatcher {
+    async fn execute(&self, request: ToolExecRequest) -> Result<Value, String> {
+        let url = format!("{}/internal/sandbox/tools/exec", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .header("X-Internal-Token", &self.internal_token)
+            .json(&request)
+            .send()
+            .await
+            .map_err(|e| format!("tool backend request failed: {e}"))?;
+        let status = resp.status();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("tool backend response error: {e}"))?;
+        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if !status.is_success() {
+            let message = value
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("tool backend request failed")
+                .to_string();
+            return Err(message);
+        }
+        Ok(value)
+    }
+}
+
 pub struct GatewayState {
     pub config: GatewayConfig,
     pub sandbox_jwt: SandboxJwtService,
@@ -797,6 +888,7 @@ pub struct GatewayState {
     pub upstream: Arc<dyn LlmUpstream>,
     pub fetcher: Arc<dyn HttpFetcher>,
     pub resolver: Arc<dyn HostResolver>,
+    pub tools: Arc<dyn ToolDispatcher>,
 }
 
 impl GatewayState {
@@ -824,12 +916,21 @@ impl GatewayState {
                     config.llm_daily_tokens_per_contact,
                 )),
             };
-        Self::with_parts(
+        let tools: Arc<dyn ToolDispatcher> = match config.sandbox_tool_url.as_deref() {
+            Some(url) if !url.trim().is_empty() => Arc::new(HttpToolDispatcher::new(
+                url,
+                config.internal_token.clone(),
+                config.sandbox_tool_timeout_ms,
+            )),
+            _ => Arc::new(DisabledToolDispatcher),
+        };
+        Self::with_parts_and_tools(
             config,
             Arc::new(ReqwestFetcher),
             Arc::new(SystemResolver),
             upstream,
             quota,
+            tools,
         )
     }
 
@@ -839,6 +940,24 @@ impl GatewayState {
         resolver: Arc<dyn HostResolver>,
         upstream: Arc<dyn LlmUpstream>,
         quota: Arc<dyn QuotaTracker>,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::with_parts_and_tools(
+            config,
+            fetcher,
+            resolver,
+            upstream,
+            quota,
+            Arc::new(DisabledToolDispatcher),
+        )
+    }
+
+    pub fn with_parts_and_tools(
+        config: GatewayConfig,
+        fetcher: Arc<dyn HttpFetcher>,
+        resolver: Arc<dyn HostResolver>,
+        upstream: Arc<dyn LlmUpstream>,
+        quota: Arc<dyn QuotaTracker>,
+        tools: Arc<dyn ToolDispatcher>,
     ) -> anyhow::Result<Arc<Self>> {
         let sandbox_jwt = SandboxJwtService::new(&config.sandbox_jwt_secret, 900);
         let audit = Arc::new(AuditLog::new(config.audit_capacity));
@@ -850,6 +969,7 @@ impl GatewayState {
             upstream,
             fetcher,
             resolver,
+            tools,
         }))
     }
 }
@@ -860,6 +980,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/internal/sandbox/v1/healthz", get(healthz))
         .route("/internal/sandbox/v1/llm/chat", post(llm_chat))
         .route("/internal/sandbox/v1/http/fetch", post(http_fetch))
+        .route("/internal/sandbox/v1/tools/exec", post(tool_exec))
         .route("/internal/llm/complete", post(internal_complete))
         .route("/internal/llm/embed", post(internal_embed))
         .with_state(state)
@@ -1539,6 +1660,118 @@ async fn http_fetch(
                 "fetch_error",
                 format!("fetch failed: {err}"),
             )
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolExecBody {
+    tool: String,
+    #[serde(default)]
+    args: Value,
+}
+
+/// Host-side workspace tool execution for sandbox CLIs: verifies the
+/// short-lived `SANDBOX_TOKEN`, enforces `allow_tools` and the token's tool
+/// whitelist (double enforcement with the worker), then forwards to the
+/// worker's internal tool endpoint with the verified contact/run identity.
+async fn tool_exec(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let claims = match auth_sandbox(&state, &headers) {
+        Ok(claims) => claims,
+        Err(resp) => return resp,
+    };
+    let parsed: ToolExecBody = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return gw_error(StatusCode::BAD_REQUEST, "bad_request", "invalid JSON body");
+        }
+    };
+    let tool = parsed.tool.trim().to_string();
+    if tool.is_empty() {
+        return gw_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_error",
+            "tool name is required",
+        );
+    }
+    if !claims.allow_tools {
+        state.audit.record(
+            "tool_exec",
+            Some(claims.sub),
+            Some(claims.run_id),
+            &tool,
+            "denied",
+            json!({"reason": "tool_not_allowed"}),
+        );
+        return gw_error(
+            StatusCode::FORBIDDEN,
+            "tool_not_allowed",
+            "tools are disabled for this run (allow_tools=false)",
+        );
+    }
+    let allowed: HashSet<&str> = claims.tools.iter().map(|t| t.as_str()).collect();
+    if !allowed.contains(tool.as_str()) {
+        state.audit.record(
+            "tool_exec",
+            Some(claims.sub),
+            Some(claims.run_id),
+            &tool,
+            "denied",
+            json!({"reason": "tool_not_allowed"}),
+        );
+        return gw_error_details(
+            StatusCode::FORBIDDEN,
+            "tool_not_allowed",
+            format!("tool `{tool}` is not allowed for this run"),
+            json!({"tool": tool}),
+        );
+    }
+    if !crate::services::workspace::WORKSPACE_TOOL_NAMES.contains(&tool.as_str()) {
+        return gw_error_details(
+            StatusCode::FORBIDDEN,
+            "tool_not_allowed",
+            format!("tool `{tool}` is not handled by the workspace tool endpoint"),
+            json!({"tool": tool}),
+        );
+    }
+    let args = if parsed.args.is_null() {
+        json!({})
+    } else {
+        parsed.args
+    };
+    let request = ToolExecRequest {
+        contact_id: claims.sub,
+        run_id: claims.run_id,
+        tool: tool.clone(),
+        args,
+    };
+    match state.tools.execute(request).await {
+        Ok(value) => {
+            let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            state.audit.record(
+                "tool_exec",
+                Some(claims.sub),
+                Some(claims.run_id),
+                &tool,
+                if ok { "ok" } else { "tool_error" },
+                json!({"ok": ok}),
+            );
+            (StatusCode::OK, Json(value)).into_response()
+        }
+        Err(message) => {
+            state.audit.record(
+                "tool_exec",
+                Some(claims.sub),
+                Some(claims.run_id),
+                &tool,
+                "backend_error",
+                json!({"error": message}),
+            );
+            gw_error(StatusCode::BAD_GATEWAY, "tool_execution_failed", message)
         }
     }
 }
@@ -2428,5 +2661,149 @@ mod tests {
         assert_eq!(parse_proxy_token("Digest foo"), None);
         assert!(config.is_ip_allowed("93.184.216.34".parse().unwrap()));
         assert!(!config.is_ip_allowed("127.0.0.1".parse().unwrap()));
+    }
+
+    #[derive(Default)]
+    struct RecordingTools {
+        calls: Mutex<Vec<ToolExecRequest>>,
+        response: Value,
+    }
+
+    #[async_trait]
+    impl ToolDispatcher for RecordingTools {
+        async fn execute(&self, request: ToolExecRequest) -> Result<Value, String> {
+            self.calls.lock().unwrap().push(request);
+            Ok(self.response.clone())
+        }
+    }
+
+    fn state_with_tools(tools: Arc<RecordingTools>) -> Arc<GatewayState> {
+        let config = GatewayConfig::for_tests();
+        let quota = Arc::new(MemoryQuotaTracker::new(
+            config.llm_rpm_per_contact,
+            config.llm_daily_tokens_per_contact,
+        ));
+        GatewayState::with_parts_and_tools(
+            config,
+            StubFetcher::new(200, "fetched"),
+            Arc::new(StubResolver { ips: vec![] }),
+            StubUpstream::returning(200, json!({})),
+            quota,
+            tools,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn tools_exec_enforces_allowlist_token_and_forwards_verified_identity() {
+        let tools = Arc::new(RecordingTools {
+            calls: Mutex::new(Vec::new()),
+            response: json!({"ok": true, "output": {"path": "a.txt", "content": "hi"}}),
+        });
+        let state = state_with_tools(tools.clone());
+        let router = build_router(state.clone());
+        let jwt = SandboxJwtService::new(&state.config.sandbox_jwt_secret, 900);
+        let contact_id = Uuid::new_v4();
+        let run_id = Uuid::new_v4();
+
+        // Missing token -> 401.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/internal/sandbox/v1/tools/exec",
+            vec![],
+            json!({"tool": "workspace_read", "args": {"path": "a.txt"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"]["code"], "invalid_token");
+
+        // allow_tools=false -> 403 tool_not_allowed, dispatcher untouched.
+        let (token_off, _) = jwt
+            .issue(
+                contact_id,
+                run_id,
+                false,
+                vec!["memory_search".into(), "reply".into()],
+                vec![],
+                Utc::now(),
+            )
+            .unwrap();
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/internal/sandbox/v1/tools/exec",
+            auth_header(&token_off),
+            json!({"tool": "workspace_read", "args": {"path": "a.txt"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "tool_not_allowed");
+        assert!(tools.calls.lock().unwrap().is_empty());
+
+        // allow_tools=true with only workspace_read in claims.
+        let (token_on, _) = jwt
+            .issue(
+                contact_id,
+                run_id,
+                true,
+                vec!["workspace_read".into(), "workspace_list".into()],
+                vec![],
+                Utc::now(),
+            )
+            .unwrap();
+        // Tool outside claims whitelist -> 403.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/internal/sandbox/v1/tools/exec",
+            auth_header(&token_on),
+            json!({"tool": "workspace_write", "args": {"path": "b", "content": "x"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "tool_not_allowed");
+        assert_eq!(body["error"]["details"]["tool"], "workspace_write");
+        // Non-workspace tool on this endpoint -> 403.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/internal/sandbox/v1/tools/exec",
+            auth_header(&token_on),
+            json!({"tool": "bash", "args": {"command": "id"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "tool_not_allowed");
+        assert!(tools.calls.lock().unwrap().is_empty());
+
+        // Allowed call: identity comes from the token, not the body.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/internal/sandbox/v1/tools/exec",
+            auth_header(&token_on),
+            json!({
+                "tool": "workspace_read",
+                "args": {"path": "a.txt"},
+                "contact_id": Uuid::new_v4(),
+                "run_id": Uuid::new_v4()
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["output"]["content"], "hi");
+        let calls = tools.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].contact_id, contact_id);
+        assert_eq!(calls[0].run_id, run_id);
+        assert_eq!(calls[0].tool, "workspace_read");
+        assert_eq!(calls[0].args, json!({"path": "a.txt"}));
+        assert!(state
+            .audit
+            .entries()
+            .iter()
+            .any(|e| e.action == "tool_exec" && e.outcome == "ok"));
     }
 }

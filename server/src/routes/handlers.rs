@@ -2,9 +2,11 @@
 
 use std::sync::Arc;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use axum::Json;
 use chrono::Utc;
 use serde::Deserialize;
@@ -50,7 +52,7 @@ use crate::services::email_code::{
 use crate::services::user::{self, ChangePasswordRequest, UpdateDeviceRequest, UpdateMeRequest};
 use crate::services::{
     auth as auth_service, conversation, friend, group, media, message, moment, sync,
-    virtual_contact,
+    virtual_contact, workspace,
 };
 use crate::state::AppState;
 
@@ -1173,6 +1175,93 @@ pub async fn sandbox_exec(
 ) -> AppResult<Json<serde_json::Value>> {
     Ok(Json(
         virtual_contact::sandbox_exec(&state, &auth.user, contact_id, req).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct WorkspaceListQuery {
+    pub path: Option<String>,
+    pub recursive: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WorkspaceFileQuery {
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WorkspaceDeleteQuery {
+    pub path: String,
+    pub permanent: Option<bool>,
+}
+
+pub async fn workspace_list(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<WorkspaceListQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    Ok(Json(
+        workspace::panel_list(
+            &state,
+            &auth.user,
+            contact_id,
+            q.path.as_deref().unwrap_or(""),
+            q.recursive.unwrap_or(false),
+        )
+        .await?,
+    ))
+}
+
+pub async fn workspace_download(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<WorkspaceFileQuery>,
+) -> AppResult<Response> {
+    let file = workspace::panel_download(&state, &auth.user, contact_id, &q.path).await?;
+    let filename = file
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or("workspace-file")
+        .chars()
+        .map(|c| {
+            if c == '"' || c == '\\' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect::<String>();
+    let disposition = format!(
+        "attachment; filename*=UTF-8''{}",
+        url::form_urlencoded::byte_serialize(filename.as_bytes()).collect::<String>()
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(CONTENT_DISPOSITION, disposition)
+        .header(CONTENT_LENGTH, file.bytes.len())
+        .body(Body::from(file.bytes))
+        .map_err(|e| AppError::internal(anyhow::anyhow!("build download response: {e}")))
+}
+
+pub async fn workspace_delete(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<WorkspaceDeleteQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    Ok(Json(
+        workspace::panel_delete(
+            &state,
+            &auth.user,
+            contact_id,
+            &q.path,
+            q.permanent.unwrap_or(false),
+        )
+        .await?,
     ))
 }
 

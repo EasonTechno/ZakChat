@@ -126,6 +126,9 @@ services:
       SANDBOX_NET_ALLOW: ${SANDBOX_NET_ALLOW:-api.openai.com}
       LLM_RPM_PER_CONTACT: ${LLM_RPM_PER_CONTACT:-20}
       LLM_DAILY_TOKENS_PER_CONTACT: ${LLM_DAILY_TOKENS_PER_CONTACT:-200000}
+      # Host-side workspace tool execution (worker internal endpoint).
+      SANDBOX_TOOL_URL: http://worker:8091
+      SANDBOX_TOOL_TIMEOUT_MS: ${SANDBOX_TOOL_TIMEOUT_MS:-30000}
       RUST_LOG: ${RUST_LOG:-info}
     ports:
       - "127.0.0.1:${SANDBOX_GATEWAY_HTTP_PORT:-18090}:8090"
@@ -241,9 +244,14 @@ services:
       SANDBOX_MAX_ACTIVE: ${SANDBOX_MAX_ACTIVE:-6}
       SANDBOX_EXEC_TIMEOUT_MS: ${SANDBOX_EXEC_TIMEOUT_MS:-30000}
       SANDBOX_EXEC_MAX_OUTPUT_BYTES: ${SANDBOX_EXEC_MAX_OUTPUT_BYTES:-65536}
+      WORKSPACE_ROOT: ${WORKSPACE_ROOT:-/tmp/zakchat-workspaces}
+      WORKSPACE_QUOTA_BYTES: ${WORKSPACE_QUOTA_BYTES:-268435456}
+      WORKSPACE_MAX_FILE_BYTES: ${WORKSPACE_MAX_FILE_BYTES:-8388608}
       REPLY_WORKER_ENABLED: "false"
       DISTILL_WORKER_ENABLED: "false"
       RUST_LOG: info
+    volumes:
+      - ${WORKSPACE_ROOT:-/tmp/zakchat-workspaces}:${WORKSPACE_ROOT:-/tmp/zakchat-workspaces}
     ports:
       - "${APP_PORT:-8080}:8080"
     networks: [internal, edge]
@@ -288,6 +296,11 @@ services:
       SANDBOX_MAX_ACTIVE: ${SANDBOX_MAX_ACTIVE:-6}
       SANDBOX_EXEC_TIMEOUT_MS: ${SANDBOX_EXEC_TIMEOUT_MS:-30000}
       SANDBOX_EXEC_MAX_OUTPUT_BYTES: ${SANDBOX_EXEC_MAX_OUTPUT_BYTES:-65536}
+      WORKSPACE_ROOT: ${WORKSPACE_ROOT:-/tmp/zakchat-workspaces}
+      WORKSPACE_QUOTA_BYTES: ${WORKSPACE_QUOTA_BYTES:-268435456}
+      WORKSPACE_MAX_FILE_BYTES: ${WORKSPACE_MAX_FILE_BYTES:-8388608}
+      WORKSPACE_MAX_READ_BYTES: ${WORKSPACE_MAX_READ_BYTES:-262144}
+      WORKSPACE_TRASH_ENABLED: ${WORKSPACE_TRASH_ENABLED:-true}
       WORKER_INTERNAL_ADDR: 0.0.0.0:8091
       PI_CLI_COMMAND: ${PI_CLI_COMMAND:-pi-cli}
       PI_CLI_ARGS: ${PI_CLI_ARGS:-}
@@ -304,6 +317,9 @@ services:
       RUST_LOG: info
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      # Persistent per-contact workspaces: the path must be identical on the
+      # Docker host and inside the worker (sandboxes bind the same host path).
+      - ${WORKSPACE_ROOT:-/tmp/zakchat-workspaces}:${WORKSPACE_ROOT:-/tmp/zakchat-workspaces}
       - sandbox_worker_tmp:/tmp
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8091/internal/sandbox/healthz || exit 1"]

@@ -293,6 +293,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/virtual-contacts/{contact_id}/sandbox/exec",
             post(handlers::sandbox_exec),
         )
+        .route(
+            "/virtual-contacts/{contact_id}/workspace",
+            get(handlers::workspace_list).delete(handlers::workspace_delete),
+        )
+        .route(
+            "/virtual-contacts/{contact_id}/workspace/file",
+            get(handlers::workspace_download),
+        )
         // Dev WebSocket channel (not part of OpenAPI; retained for local dev & tests)
         .route("/realtime/ws", get(crate::realtime::ws_handler))
         .with_state(state.clone());

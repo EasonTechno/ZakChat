@@ -28,9 +28,10 @@ use crate::error::AppResult;
 use crate::models::conversation::{Conversation, ConversationMember, ConversationType};
 use crate::models::message::{Message, MessageContentType, MessageSource};
 use crate::models::virtual_contact::{
-    Memory, MemorySource, VcRun, VcRunEventKind, VcRunStatus, VcRunView, VcTrigger, VcTriggerStatus,
+    Memory, MemorySource, SandboxLogStream, VcRun, VcRunEventKind, VcRunStatus, VcRunView,
+    VcTrigger, VcTriggerStatus,
 };
-use crate::repos::NewAuditLog;
+use crate::repos::{NewAuditLog, NewSandboxLog};
 use crate::services::message::{persist_outgoing, OutgoingInput};
 use crate::services::reply::{ReplyContext, ReplyGeneration, ReplyProgressEvent};
 use crate::services::vc_queue::VcQueueKind;
@@ -540,6 +541,7 @@ impl ReplyWorker {
             requester_id: primary_sender_id,
             conversation_id: conversation.id,
             group_id: conversation.group_id,
+            contact_display_name: vuser.display_name.clone(),
             persona: vcontact.persona.clone(),
             distilled_persona: vcontact.distilled_persona.clone(),
             memories,
@@ -592,6 +594,31 @@ impl ReplyWorker {
                         .await
                     {
                         outcome.error.get_or_insert(err.to_string());
+                    }
+                    // Mirror thought/tool_call/tool_result/error/final events
+                    // into sandbox_logs(stream='pi') so the owner's sandbox log
+                    // panel shows the same reasoning/tool trail as the run events.
+                    if event.kind != VcRunEventKind::Status {
+                        let kind =
+                            serde_json::to_value(event.kind).unwrap_or(serde_json::Value::Null);
+                        let content = serde_json::json!({
+                            "kind": kind,
+                            "payload": event.payload,
+                        })
+                        .to_string();
+                        let _ = repos
+                            .virtual_contacts
+                            .append_sandbox_log(NewSandboxLog {
+                                contact_id: draft_clone.contact_id,
+                                session_id: None,
+                                run_id: Some(run_id),
+                                stream: SandboxLogStream::Pi,
+                                content: truncate_log_content(&content, 8000),
+                                exit_code: None,
+                                exec_id: None,
+                                created_at: now,
+                            })
+                            .await;
                     }
                 }
                 outcome.events.push(event);
@@ -1204,6 +1231,17 @@ pub fn classify_engine_error(error: &str) -> &'static str {
     } else {
         "llm_error"
     }
+}
+
+fn truncate_log_content(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…[truncated]", &text[..cut])
 }
 
 fn summarize_tokens(events: &[ReplyProgressEvent]) -> (Option<String>, i32, i32) {

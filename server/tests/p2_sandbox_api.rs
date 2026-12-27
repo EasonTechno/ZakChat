@@ -71,7 +71,18 @@ async fn sandbox_http_lifecycle_exec_logs_restart_and_delete_with_fake_docker() 
         .mounts
         .iter()
         .all(|m| !m.source.contains("docker.sock")));
-    assert_eq!(spec.mounts[0].source, format!("vc-workspace-{contact_id}"));
+    assert_eq!(
+        spec.mounts[0].kind,
+        zakchat_server::services::sandbox_docker::SandboxMountKind::Bind
+    );
+    assert_eq!(
+        spec.mounts[0].source,
+        format!(
+            "{}/{}",
+            app.state.config.workspace_root.trim_end_matches('/'),
+            contact_id
+        )
+    );
     assert_eq!(backend.container_running(&container), Some(true));
 
     // Start is idempotent (same session, no extra container).
@@ -221,7 +232,11 @@ async fn sandbox_http_lifecycle_exec_logs_restart_and_delete_with_fake_docker() 
     assert!(specs.len() >= 2, "restart recreates container");
     assert_eq!(
         specs.last().unwrap().spec.mounts[0].source,
-        format!("vc-workspace-{contact_id}")
+        format!(
+            "{}/{}",
+            app.state.config.workspace_root.trim_end_matches('/'),
+            contact_id
+        )
     );
     assert!(backend
         .removed()

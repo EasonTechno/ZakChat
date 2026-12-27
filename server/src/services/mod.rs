@@ -20,6 +20,7 @@ pub mod sync;
 pub mod user;
 pub mod vc_queue;
 pub mod virtual_contact;
+pub mod workspace;
 
 use std::collections::HashMap;
 

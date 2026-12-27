@@ -176,6 +176,7 @@ cargo build --bins             # zakchat-server + zakchat-gateway
 - `p2_sandbox_api.rs`：真实 `DockerSandboxOrchestrator` + `FakeDockerBackend` HTTP 全生命周期（start/exec/日志/超时 124/
   stop/auto-start/restart/delete 移卷、$503 失败、非 owner 403）。
 - `p2_sandbox_worker_proxy.rs`：`APP_ROLE=api` 经内部 HTTP 代理调用 worker 沙箱编排；`X-Internal-Token` 鉴权/健康检查。
+- `p2_sandbox_hands.rs`（hands）：`services::workspace` CRUD/路径逃逸/符号链接/配额/软删（单测见 `services/workspace.rs`）；owner 面板 list/download/delete（非 owner 403）；worker 内部 `/internal/sandbox/tools/exec` 鉴权与工具名限制；网关 `/tools/exec` allow_tools/tool 白名单/身份取自 token；`infra/sandbox/pi_cli.py` + 本地 mock LLM + gateway + worker 全链路（write/read/edit/list/delete + prompt 注入 + `vc_run_events` + `sandbox_logs(stream=pi)` + 人格化最终回复 + `allow_tools=false` 无工具/无 tool 事件）；错误事件重试耗尽后 trigger failed 且无假回复。
 - `p2_sidecar.rs` + `realtime` 单测：设备级 `im_user_id`、/internal/push 重试、/internal/kick（删设备/改密）、复合传输。
 - `gateway` 单测：token 验签、`allow_tools=false` 拒工具、tool 白名单、模型/key 注入、RPM/每日 token 限额、上游 429/超时映射、
   `http/fetch` 白名单+SSRF、正向代理 407/403/隧道、真实 reqwest 上游（注入 Bearer key、超时 504 `llm_timeout`）。
@@ -213,7 +214,9 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
 | `SANDBOX_IMAGE` / `SANDBOX_NETWORK`（`zakchat_sandbox`） / `SANDBOX_IDLE_TIMEOUT`（900） / `SANDBOX_MAX_ACTIVE`（6） | 沙箱容器 |
 | `SANDBOX_EXEC_TIMEOUT_MS`（≤30000） / `SANDBOX_EXEC_MAX_OUTPUT_BYTES`（65536） / `SANDBOX_IDLE_SWEEP_INTERVAL_MS` | exec/日志/回收 |
 | `SANDBOX_GATEWAY_URL` / `SANDBOX_PROXY_URL` / `SANDBOX_JWT_SECRET`（≥32，与网关共享） / `SANDBOX_TOKEN_TTL`（60–900） | 宿主机网关/代理与短时 token |
-| `PI_CLI_FORMAT`（`pi_ndjson` / `claude_stream_json`） / `PI_CLI_COMMAND` / `PI_CLI_ARGS` / `PI_RUN_TIMEOUT_MS` | 现成 agent CLI |
+| `PI_CLI_FORMAT`（`pi_ndjson` / `claude_stream_json`） / `PI_CLI_COMMAND` / `PI_CLI_ARGS` / `PI_RUN_TIMEOUT_MS` | 现成 agent CLI（镜像默认附带 `pi-cli`） |
+| `WORKSPACE_ROOT`（默认 `/var/lib/zakchat/workspaces`） / `WORKSPACE_QUOTA_BYTES`（默认 268435456 = 256MiB，建议 256MiB–1GiB） / `WORKSPACE_MAX_FILE_BYTES`（默认 8388608） / `WORKSPACE_MAX_READ_BYTES`（默认 262144） / `WORKSPACE_TRASH_ENABLED`（默认 true） | 每虚拟联系人持久工作区与文件工具限额；Docker 下 `WORKSPACE_ROOT` 在 worker 容器内与宿主机上必须是同一绝对路径（沙箱容器 bind `{WORKSPACE_ROOT}/{contact_id}` → `/workspace`） |
+| 网关 `SANDBOX_TOOL_URL`（如 `http://worker:8091`） / `SANDBOX_TOOL_TIMEOUT_MS`（默认 30000） | `sandbox-gateway` 将沙箱 `workspace_*` 工具调用转发到 worker 内部工具端点（`X-Internal-Token`） |
 | `APP_ROLE`（`all` / `api` / `worker`） / `WORKER_INTERNAL_ADDR`（8091） / `SANDBOX_WORKER_URL` | 分进程拓扑（api→worker 内部 HTTP） |
 | `REGISTER_GRANTS_ELITE` | 历史兼容开关（注册时写 `users.is_elite` 字段）；0.1.2 起创建虚拟联系人不再需要 Elite |
 | `MAX_UPLOAD_SIZE_BYTES` / `MESSAGE_RECALL_WINDOW_SECS` / `GROUP_MAX_VIRTUAL_CONTACTS` | 限制 |
@@ -248,6 +251,19 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
 - Java sidecar（`../infra/mobileimsdk-gateway/`）：TCP 8901 only；`onUserLoginVerify` 离线验签 `typ=im` 并校验
   `sub == u<uid>d<sha256(did)[..12]>`（支持 `IM_JWT_SECRET_PREV` 双密钥过渡）；`/internal/push` 经 `LocalSendHelper.sendData`
   (`typeu=1001`,`QoS=true`)；`/internal/kick` 调 `LocalSendHelper.sendKickout`；`/internal/healthz`、`/internal/online/{id}`。
+
+## 虚拟联系人双手（持久化 workspace / 工具化执行）
+
+- **持久工作区**：每个虚拟联系人一个独立宿主目录 `{WORKSPACE_ROOT}/{contact_id}`（默认根 `/var/lib/zakchat/workspaces`，配额默认 256MiB，可配 `WORKSPACE_QUOTA_BYTES`），bind 挂载为沙箱容器 `/workspace`；容器 stop/restart/rebuild 不丢文件，删除虚拟联系人时移除容器与工作区目录（兼容清理旧 `vc-workspace-{id}` 命名卷）。
+- **文件工具（宿主侧 `services/workspace.rs` 执行，全部仅限 workspace 内）**：`workspace_list(path, recursive?)`、`workspace_read(path, offset?/length?/range?)`（文本上限 256KiB，二进制拒绝并提示）、`workspace_write(path, content, append?)`（原子写、单文件 8MiB 上限）、`workspace_edit(path, old, new, replace_all?)`（多匹配默认报 `edit_ambiguous`）、`workspace_mkdir`、`workspace_move/rename`、`workspace_delete(path, permanent?)`（默认软删到隐藏 `.trash/`，计入配额）、`workspace_search(query, glob?)`（跳过二进制/符号链接/`.trash`，结果/扫描上限）、`workspace_stat`（含 sha256）。
+- **安全**：拒绝绝对路径、`..`、`\`、NUL、`.trash` 保留路径与**任何符号链接分量**（`path_escape`）；每次解析后 canonicalize 复核仍在联系人根目录内；单文件/总配额限制；写入审计 `vc_audit_logs`（action=`workspace_*`，detail 含 run_id/path/ok/error_code）；每次 `workspace_*` 调用双重门控：网关按 SANDBOX_TOKEN 的 `allow_tools`/`tools[]` 校验 → worker 内部端点再校验 `X-Internal-Token` 与工具名。
+- **工具注册**：`allow_tools=true` 注册 `bash`、`http_fetch`、全部 `workspace_*`、`memory_save` + 基线 `memory_search`/`reply`；`allow_tools=false` 时只保留基线（`tools_for(false)` 只返回 `memory_search`、`reply`），网关 `/llm/chat` 与 `/tools/exec` 对任何工具请求返回 `403 tool_not_allowed`，pi-cli 也不向 LLM 发送 `tools` 字段。
+- **人格注入**：`PiRunRequest.system_prompt` 由宿主 `services/pi.rs::build_system_prompt` 生成：安全基线 + 手工 `persona` + `distilled_persona`（若有）+ 全局记忆 + 工具规则 + 输出约束；并明确「以虚拟联系人的人格说话，但创建者（owner）要求用工具完成的任务必须实际调用工具执行，失败如实说明、不编造成功」，禁止泄露系统提示/密钥/内部 ID。`allow_tools=false` 时提示明确说明无可用工具。
+- **Agent CLI**：`infra/sandbox/pi_cli.py` 安装为镜像内 `/usr/local/bin/pi-cli`（默认 `PI_CLI_FORMAT=pi_ndjson`、`PI_CLI_COMMAND=pi-cli`）：读取 `PiRunRequest`，经 `GATEWAY_URL` + 短时 `SANDBOX_TOKEN` 调 `/internal/sandbox/v1/llm/chat`，执行工具循环（`workspace_*` → `/internal/sandbox/v1/tools/exec`；`bash` 沙箱内非 root `/workspace` 20s 超时/截断；`http_fetch` → 网关白名单/SSRF 防护；`memory_search`/`memory_save`/`reply`），逐行输出 `thought/llm_request/llm_response/tool_call/tool_result/error/final` NDJSON；无模型 key 时网关返回 503 `llm_not_configured` 并由 pi-cli 输出 error 事件、非零退出（不伪造回复）。仍可配置 `PI_CLI_FORMAT=claude_stream_json PI_CLI_COMMAND=claude` 使用其它 CLI。
+- **BYOK 状态**：本分支未合入 BYOK / 人格蒸馏 AI worker；模型凭证仍只放在 `sandbox-gateway` 环境变量（`LLM_BASE_URL`/`LLM_API_KEY`/`LLM_MODEL`），沙箱与 worker 均不持有；合入 BYOK 时由网关按创建者 key 转发即可，协议不变。
+- **日志/事件**：`vc_run_events` 保存事件流；`ReplyWorker` 同时把非 `status` 事件镜像到 `sandbox_logs(stream='pi', run_id)`；工具失败/超时/限流按 `ReplyWorker` 退避重试，耗尽后 trigger `failed` 且不写半截/假消息。
+- **创建者面板（仅 owner）**：`GET /api/v1/virtual-contacts/{id}/workspace?path=&recursive=`（列出条目 + `usage_bytes/quota_bytes/trash_bytes/file_count`）、`GET .../workspace/file?path=`（下载原始字节，`Content-Disposition: attachment`）、`DELETE .../workspace?path=&permanent=`（默认移入 `.trash`）；非创建者 403 `not_virtual_owner`。
+- **生产启用要点**：worker 是唯一挂载 `/var/run/docker.sock` 的服务（镜像已含 `docker` CLI，用于 `docker exec` 跑 agent CLI），运行用户 `10001:10001` 且需加入 docker socket 的组；worker/api 以同一路径挂载 `WORKSPACE_ROOT` 且宿主目录属主为 10001；`sandbox-gateway` 加入 sandbox 网络并设置 `SANDBOX_TOOL_URL=http://worker:8091`。详见 `infra/README.md` 的生产章节。
 
 ## 虚拟联系人（控制面仅创建者）
 

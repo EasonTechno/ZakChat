@@ -108,6 +108,14 @@ pub struct Config {
     pub pi_cli_args: Vec<String>,
     pub pi_cli_format: String,
     pub pi_timeout_ms: u64,
+    /// Host/worker-visible workspace root; each virtual contact gets
+    /// `{workspace_root}/{contact_id}` (bind-mounted at `/workspace` in Docker).
+    /// On Docker this path must be identical inside the worker and on the host.
+    pub workspace_root: String,
+    pub workspace_quota_bytes: u64,
+    pub workspace_max_file_bytes: u64,
+    pub workspace_max_read_bytes: usize,
+    pub workspace_trash_enabled: bool,
 
     pub sidecar_retry_attempts: u32,
     pub sidecar_retry_base_ms: u64,
@@ -293,6 +301,22 @@ impl Config {
         if !(1_000..=600_000).contains(&pi_timeout_ms) {
             bail!("PI_RUN_TIMEOUT_MS must be between 1000 and 600000");
         }
+        let workspace_root = opt(vars, "WORKSPACE_ROOT")
+            .unwrap_or_else(|| "/var/lib/zakchat/workspaces".to_string());
+        let workspace_quota_bytes = parse_or(vars, "WORKSPACE_QUOTA_BYTES", 256u64 * 1024 * 1024)?;
+        if !(4096..=4u64 * 1024 * 1024 * 1024).contains(&workspace_quota_bytes) {
+            bail!("WORKSPACE_QUOTA_BYTES must be between 4096 and 4294967296 (4 GiB)");
+        }
+        let workspace_max_file_bytes =
+            parse_or(vars, "WORKSPACE_MAX_FILE_BYTES", 8u64 * 1024 * 1024)?;
+        if workspace_max_file_bytes < 1024 || workspace_max_file_bytes > workspace_quota_bytes {
+            bail!("WORKSPACE_MAX_FILE_BYTES must be >= 1024 and <= WORKSPACE_QUOTA_BYTES");
+        }
+        let workspace_max_read_bytes = parse_or(vars, "WORKSPACE_MAX_READ_BYTES", 262_144usize)?;
+        if !(1024..=16 * 1024 * 1024).contains(&workspace_max_read_bytes) {
+            bail!("WORKSPACE_MAX_READ_BYTES must be between 1024 and 16777216");
+        }
+        let workspace_trash_enabled = parse_bool_or(vars, "WORKSPACE_TRASH_ENABLED", true)?;
         let sidecar_retry_attempts = parse_or(vars, "SIDECAR_RETRY_ATTEMPTS", 3u32)?;
         let sidecar_retry_base_ms = parse_or(vars, "SIDECAR_RETRY_BASE_MS", 200u64)?;
 
@@ -363,6 +387,11 @@ impl Config {
             pi_cli_args,
             pi_cli_format,
             pi_timeout_ms,
+            workspace_root,
+            workspace_quota_bytes,
+            workspace_max_file_bytes,
+            workspace_max_read_bytes,
+            workspace_trash_enabled,
             sidecar_retry_attempts,
             sidecar_retry_base_ms,
             group_max_virtual_contacts,
@@ -407,6 +436,13 @@ impl Config {
         );
         vars.insert("REPLY_WORKER_ENABLED".to_string(), "false".to_string());
         vars.insert("DISTILL_WORKER_ENABLED".to_string(), "false".to_string());
+        vars.insert(
+            "WORKSPACE_ROOT".to_string(),
+            std::env::temp_dir()
+                .join(format!("zakchat-test-ws-{}", uuid::Uuid::new_v4()))
+                .to_string_lossy()
+                .to_string(),
+        );
         vars.insert("REPLY_DEBOUNCE_MS".to_string(), "0".to_string());
         vars.insert("REPLY_RETRY_BASE_MS".to_string(), "100".to_string());
         vars.insert("SANDBOX_RUNNER".to_string(), "stub".to_string());

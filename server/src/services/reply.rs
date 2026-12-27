@@ -23,8 +23,15 @@ pub const BASELINE_TOOL_NAMES: &[&str] = &["memory_search", "reply"];
 pub const CAPABILITY_TOOL_NAMES: &[&str] = &[
     "bash",
     "http_fetch",
+    "workspace_list",
     "workspace_read",
     "workspace_write",
+    "workspace_edit",
+    "workspace_mkdir",
+    "workspace_move",
+    "workspace_delete",
+    "workspace_search",
+    "workspace_stat",
     "memory_save",
 ];
 
@@ -90,15 +97,82 @@ fn default_tool_schema(name: &str) -> serde_json::Value {
             "properties": { "url": { "type": "string" }, "method": { "type": "string" } },
             "required": ["url"]
         }),
+        "workspace_list" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "relative directory path (empty = workspace root)" },
+                "recursive": { "type": "boolean" }
+            }
+        }),
         "workspace_read" => serde_json::json!({
             "type": "object",
-            "properties": { "path": { "type": "string" } },
+            "properties": {
+                "path": { "type": "string" },
+                "offset": { "type": "integer", "minimum": 0 },
+                "length": { "type": "integer", "minimum": 0 },
+                "range": {
+                    "type": "object",
+                    "properties": {
+                        "offset": { "type": "integer", "minimum": 0 },
+                        "length": { "type": "integer", "minimum": 0 }
+                    }
+                }
+            },
             "required": ["path"]
         }),
         "workspace_write" => serde_json::json!({
             "type": "object",
-            "properties": { "path": { "type": "string" }, "content": { "type": "string" } },
+            "properties": {
+                "path": { "type": "string" },
+                "content": { "type": "string" },
+                "append": { "type": "boolean" }
+            },
             "required": ["path", "content"]
+        }),
+        "workspace_edit" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "old": { "type": "string" },
+                "new": { "type": "string" },
+                "replace_all": { "type": "boolean" }
+            },
+            "required": ["path", "old", "new"]
+        }),
+        "workspace_mkdir" => serde_json::json!({
+            "type": "object",
+            "properties": { "path": { "type": "string" } },
+            "required": ["path"]
+        }),
+        "workspace_move" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "from": { "type": "string" },
+                "to": { "type": "string" },
+                "overwrite": { "type": "boolean" }
+            },
+            "required": ["from", "to"]
+        }),
+        "workspace_delete" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "permanent": { "type": "boolean", "description": "false (default) moves the file to .trash" }
+            },
+            "required": ["path"]
+        }),
+        "workspace_search" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string" },
+                "glob": { "type": "string", "description": "optional path glob such as **/*.md" }
+            },
+            "required": ["query"]
+        }),
+        "workspace_stat" => serde_json::json!({
+            "type": "object",
+            "properties": { "path": { "type": "string" } },
+            "required": ["path"]
         }),
         "memory_save" => serde_json::json!({
             "type": "object",
@@ -138,6 +212,8 @@ pub struct ReplyContext {
     pub requester_id: Uuid,
     pub conversation_id: Uuid,
     pub group_id: Option<Uuid>,
+    /// Display name of the virtual contact (used for prompt injection).
+    pub contact_display_name: String,
     pub persona: String,
     pub distilled_persona: Option<String>,
     pub memories: Vec<Memory>,

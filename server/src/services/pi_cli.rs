@@ -402,10 +402,22 @@ async fn run_command(
             let collected = stdout_task.await.unwrap_or_default();
             let stderr = stderr_task.await.unwrap_or_default();
             if !status.success() {
-                let suffix = if stderr.trim().is_empty() {
+                // Prefer the structured error event emitted by the CLI so the
+                // worker can classify llm_timeout / llm_rate_limited / ...
+                let event_error = collected.iter().rev().find_map(|event| match event {
+                    PiRunEvent::Error { code, message, .. } => Some(format!("{code}: {message}")),
+                    _ => None,
+                });
+                let detail = event_error
+                    .or_else(|| {
+                        let trimmed = stderr.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    })
+                    .unwrap_or_default();
+                let suffix = if detail.is_empty() {
                     String::new()
                 } else {
-                    format!(": {}", stderr.trim())
+                    format!(": {detail}")
                 };
                 return Err(PiAdapterError::Execution(format!(
                     "agent CLI exited with {status}{suffix}"
@@ -519,6 +531,7 @@ impl PiCliExecutor for DockerExecPiExecutor {
                 .arg("-e")
                 .arg("NO_PROXY=sandbox-gateway,localhost,127.0.0.1");
         }
+        let timeout_secs = exec.timeout_ms.div_ceil(1000).max(1);
         command
             .arg("-e")
             .arg("WORKSPACE=/workspace")
@@ -527,6 +540,13 @@ impl PiCliExecutor for DockerExecPiExecutor {
             .arg("-u")
             .arg("10001:10001")
             .arg(&container)
+            // In-container watchdog: even if the worker kills the `docker exec`
+            // client on timeout, the agent CLI process is still reaped inside
+            // the sandbox. The pi-cli profile also enforces its own timer.
+            .arg("/usr/bin/timeout")
+            .arg("-s")
+            .arg("KILL")
+            .arg(format!("{timeout_secs}s"))
             .arg(&cli.command)
             .args(&cli.args);
         run_command(
@@ -664,6 +684,8 @@ mod tests {
             group_id: None,
             persona: "You are Mochi.".into(),
             distilled_persona: None,
+            system_prompt: "You are Mochi.".into(),
+            requester_is_owner: true,
             group_reply_mode: GroupReplyMode::MentionOnly,
             allow_tools,
             tools,

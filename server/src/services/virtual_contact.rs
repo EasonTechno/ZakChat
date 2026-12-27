@@ -471,6 +471,19 @@ pub async fn delete_virtual_contact(
     if let Err(err) = state.sandbox_orchestrator.remove(contact_id).await {
         tracing::warn!(error = %err, contact_id = %contact_id, "sandbox remove on virtual contact delete failed");
     }
+    // Host-side workspace directory cleanup (covers local/stub runners and any
+    // container cleanup failure; idempotent with the orchestrator's removal).
+    let workspace = state.workspace.clone();
+    match tokio::task::spawn_blocking(move || workspace.delete_contact_workspace(contact_id)).await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, contact_id = %contact_id, "workspace remove on virtual contact delete failed");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, contact_id = %contact_id, "workspace remove task failed");
+        }
+    }
     audit(
         state,
         contact_id,

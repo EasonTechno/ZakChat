@@ -129,6 +129,8 @@ class HttpZakChatApi(
         body: JSONObject? = null,
         auth: Boolean = true,
         allowRefresh: Boolean = true,
+        connectTimeoutMs: Int = 8000,
+        readTimeoutMs: Int = 30000,
     ): JSONObject {
         var attempt = 0
         while (true) {
@@ -142,8 +144,8 @@ class HttpZakChatApi(
             try {
                 conn.instanceFollowRedirects = BuildConfig.DEBUG
                 conn.requestMethod = method
-                conn.connectTimeout = 8000
-                conn.readTimeout = 30000
+                conn.connectTimeout = connectTimeoutMs
+                conn.readTimeout = readTimeoutMs
                 conn.setRequestProperty("Accept", "application/json")
                 if (auth) {
                     accessTokenProvider()?.takeIf { it.isNotBlank() }?.let {
@@ -479,7 +481,17 @@ class HttpZakChatApi(
         if (beforeSeq != null) q += "before_seq" to beforeSeq.toString()
         if (afterSeq != null) q += "after_seq" to afterSeq.toString()
         q += "limit" to limit.toString()
-        parseMessagePage(execute("GET", "/api/v1/conversations/${enc(conversationId)}/messages", q), myId())
+        // 聊天页首屏已用本地缓存渲染；历史消息拉取快速失败（5s 连接 / 12s 读取），超时由页面提供点击重试
+        parseMessagePage(
+            execute(
+                "GET",
+                "/api/v1/conversations/${enc(conversationId)}/messages",
+                q,
+                connectTimeoutMs = 5000,
+                readTimeoutMs = 12000,
+            ),
+            myId(),
+        )
     }
 
     override suspend fun sendMessage(

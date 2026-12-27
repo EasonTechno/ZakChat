@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -121,17 +122,15 @@ import ui.feice.mochi.basic.MochiSheet
 import ui.feice.mochi.basic.MochiWebPreviewCard
 import ui.feice.mochi.basic.MochiSheetContent
 import ui.feice.mochi.basic.MochiSheetHeader
-import ui.feice.mochi.basic.MochiToolbarScaffold
 import ui.feice.mochi.basic.Text
 import ui.feice.mochi.basic.mochiLightboxSource
 import ui.feice.mochi.basic.mochiSheetBackdrop
 import ui.feice.mochi.basic.rememberMochiLightboxState
 import ui.feice.mochi.basic.rememberMochiSheetState
-import ui.feice.mochi.effect.content.MochiBlurRevealText
-import ui.feice.mochi.effect.content.MochiBlurRevealUnit
 import ui.feice.mochi.effect.content.MochiExpandableText
 import ui.feice.mochi.effect.content.MochiMarqueeText
 import ui.feice.mochi.effect.content.mochiBounce
+import ui.feice.mochi.effect.glass.LocalMochiBackdrop
 import ui.feice.mochi.effect.glass.mochiBackdropSource
 import ui.feice.mochi.effect.glass.rememberMochiBackdrop
 import ui.feice.mochi.icons.MochiLucideIcon
@@ -147,6 +146,8 @@ import ui.feice.mochi.navigation.MochiTitleBar
 import ui.feice.mochi.shape.MochiRoundedRectangle
 import ui.feice.mochi.theme.LocalContentColor
 import ui.feice.mochi.theme.MochiDefaults
+import ui.feice.mochi.theme.MochiGraphics
+import ui.feice.mochi.theme.MochiGraphicsLevel
 import ui.feice.mochi.theme.MochiTheme
 import ui.feice.mochi.theme.emphasized
 
@@ -195,6 +196,7 @@ fun ChatScreen(conversationId: String) {
     val virtuals by graph.virtualContacts.virtualContacts.collectAsState()
     val groups by graph.groups.groups.collectAsState()
     val profile by graph.auth.profile.collectAsState()
+    val settings by graph.settings.settings.collectAsState()
     val draftMap by graph.chatDrafts.attachments.collectAsState()
 
     val conversation = conversations.firstOrNull { it.id == conversationId }
@@ -271,6 +273,10 @@ fun ChatScreen(conversationId: String) {
     val composerHeightDp = with(density) { composerHeightPx.toDp() }
 
     val listState = rememberLazyListState()
+    // 仅当真机液态玻璃生效时才录制 backdrop：单个内容来源同时供输入栏玻璃与图片预览取样，
+    // 避免 0.1.3 外层 scaffold + 内层 scaffold 双重整页录制导致首帧卡顿/白屏；
+    // 模拟器 / 软件 GPU / 关闭液态玻璃时走纯实色背景，零离屏录制。
+    val glassActive = settings.liquidGlass && MochiGraphics.level >= MochiGraphicsLevel.High
     val backdrop = rememberMochiBackdrop()
     val lightbox = rememberMochiLightboxState()
     val mentionSheet = rememberMochiSheetState()
@@ -434,9 +440,13 @@ fun ChatScreen(conversationId: String) {
         }
     }
 
-    LaunchedEffect(conversationId) {
+    var syncFailed by remember(conversationId) { mutableStateOf(false) }
+    var syncAttempt by remember(conversationId) { mutableIntStateOf(0) }
+    LaunchedEffect(conversationId, syncAttempt) {
+        // 首屏始终先渲染本地缓存（空态也立刻出现）；远端历史异步补齐，失败快速返回并可点击重试。
+        syncFailed = false
         if (conversation.impersonatorId == null || conversation.povServerId != null) {
-            graph.chat.pullMessages(conversationId, 50)
+            syncFailed = graph.chat.pullMessages(conversationId, 50).isFailure
         }
     }
     LaunchedEffect(draft) { graph.chat.setDraft(conversationId, draft) }
@@ -454,9 +464,217 @@ fun ChatScreen(conversationId: String) {
     }
 
     Box(Modifier.fillMaxSize()) {
-        MochiToolbarScaffold(
-            modifier = Modifier.fillMaxSize().mochiBackdropSource(backdrop).mochiSheetBackdrop(shareSheet),
-            toolbar = {
+        // 注意：开启液态玻璃时，根节点的 mochiSheetBackdrop 与本页内容 backdrop 叠加会让整页在转场后
+        // 变成白屏不可见（0.1.3 真机白屏根因），因此玻璃路径下只保留面板遮罩、不挂整页缩放退后背景。
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(MochiDefaults.groupedBackground())
+                .then(if (glassActive) Modifier else Modifier.mochiSheetBackdrop(shareSheet)),
+        ) {
+            // 内容区只录制一份 backdrop（标题栏 + 消息列表），输入栏玻璃与图片预览共用；
+            // 标题栏按钮不采样自身所在图层，沿实色回退，杜绝 0.1.2 的自引用 RenderNode 递归。
+            Box(Modifier.fillMaxSize().then(if (glassActive) Modifier.mochiBackdropSource(backdrop) else Modifier)) {
+            Column(Modifier.fillMaxSize()) {
+                MochiTitleBar(
+                    title = title,
+                    subtitle = subtitle,
+                    navigationIcon = {
+                        // 圆形返回按钮与头像之间留 10dp 间距，头像统一使用圆形 MochiAvatar / 群聊 MochiAvatarGroup
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            MochiBackButton()
+                            if (conversation.kind == ConversationKind.Group) {
+                                MochiButton(
+                                    onClick = openPeerProfile,
+                                    style = MochiButtonStyle.Text,
+                                    minHeight = 44.dp,
+                                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 0.dp),
+                                ) {
+                                    GroupAvatarFor(
+                                        members = groupAvatarMembers,
+                                        size = 36.dp,
+                                        borderColor = MochiDefaults.groupedBackground(),
+                                    )
+                                }
+                            } else {
+                                ChatHeaderAvatar(
+                                    name = title,
+                                    avatarPath = peerAvatar,
+                                    onTap = openPeerProfile,
+                                )
+                            }
+                        }
+                    },
+                    actions = {
+                        if (conversation.kind == ConversationKind.Group) {
+                            MochiBarIconButton(onClick = { nav.push(Routes.groupSettings(conversation.groupId ?: group?.id ?: "")) }) {
+                                MochiLucideIcon("settings-2", contentDescription = "群设置")
+                            }
+                        } else {
+                            MochiBarIconButton(onClick = openPeerProfile) {
+                                MochiLucideIcon("info", contentDescription = "资料")
+                            }
+                        }
+                    },
+                )
+                if (group != null && (group.announcement.isNotBlank() || group.dissolved)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .clip(MochiRoundedRectangle(14.dp))
+                            .background(
+                                if (group.dissolved) MochiTheme.colorScheme.errorContainer else MochiTheme.colorScheme.secondaryContainer,
+                            )
+                            .clickable { nav.push(Routes.groupSettings(group.id)) }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val bannerColor = if (group.dissolved) MochiTheme.colorScheme.onErrorContainer else MochiTheme.colorScheme.onSecondaryContainer
+                        MochiLucideIcon(if (group.dissolved) "circle-alert" else "megaphone", size = 18.dp, tint = bannerColor)
+                        if (group.dissolved) {
+                            Text(
+                                text = "群聊已解散 · 历史记录只读",
+                                style = MochiTheme.textStyles.footnote.emphasized(),
+                                color = bannerColor,
+                                modifier = Modifier.weight(1f),
+                            )
+                        } else {
+                            MochiMarqueeText(
+                                text = "群公告 / ${group.announcement.replace('\n', ' ')}",
+                                modifier = Modifier.weight(1f),
+                                color = bannerColor,
+                                style = MochiTheme.textStyles.footnote,
+                            )
+                        }
+                    }
+                }
+                if (aiNotice != null) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        MochiListStatusChip(
+                            text = aiNotice.orEmpty(),
+                            containerColor = MochiTheme.colorScheme.secondaryContainer,
+                            contentColor = MochiTheme.colorScheme.onSecondaryContainer,
+                        )
+                    }
+                }
+                if (syncFailed) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        MochiListStatusChip(
+                            text = "消息同步失败，点击重试",
+                            containerColor = MochiTheme.colorScheme.errorContainer,
+                            contentColor = MochiTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.clickable { syncAttempt++ },
+                        )
+                    }
+                }
+                if (messages.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        MochiEmptyState(
+                            title = "还没有消息",
+                            message = when {
+                                group != null -> "在群里发第一条消息，@ 成员可提及。"
+                                else -> "发一条消息开始聊天。"
+                            },
+                            icon = {
+                                MochiLucideIcon(
+                                    if (group != null) "users-round" else "message-circle",
+                                    size = 48.dp,
+                                )
+                            },
+                        )
+                    }
+                } else {
+                    val lastOutgoingId = remember(messages) { messages.lastOrNull { it.outgoing }?.id }
+                    LazyColumn(
+                        state = listState,
+                        reverseLayout = true,
+                        modifier = Modifier.fillMaxSize().weight(1f),
+                        contentPadding = PaddingValues(
+                            start = 10.dp,
+                            end = 10.dp,
+                            top = 12.dp,
+                            bottom = (composerHeightDp + 12.dp).coerceAtLeast(72.dp),
+                        ),
+                    ) {
+                        with(withMochiItemAnimation()) {
+                            items(
+                                count = messages.size,
+                                key = { reverseIndex -> messages[messages.lastIndex - reverseIndex].id },
+                            ) { reverseIndex ->
+                                val index = messages.lastIndex - reverseIndex
+                                val message = messages[index]
+                                val previous = messages.getOrNull(index - 1)
+                                val next = messages.getOrNull(index + 1)
+                                val showStamp = shouldShowTimeStamp(previous?.createdAt, message.createdAt)
+                                val joinsPrevious = previous != null &&
+                                    previous.kind != MessageKind.System &&
+                                    previous.senderId == message.senderId &&
+                                    previous.outgoing == message.outgoing &&
+                                    message.createdAt - previous.createdAt < 3 * 60_000L
+                                val joinsNext = next != null &&
+                                    next.kind != MessageKind.System &&
+                                    next.senderId == message.senderId &&
+                                    next.outgoing == message.outgoing &&
+                                    next.createdAt - message.createdAt < 3 * 60_000L
+                                val position = MochiMessagePosition.of(joinsPrevious = joinsPrevious, joinsNext = joinsNext)
+
+                                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                                    if (showStamp) {
+                                        Text(
+                                            text = formatGroupStamp(message.createdAt),
+                                            style = MochiTheme.textStyles.footnote,
+                                            color = MochiTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(top = 10.dp, bottom = 6.dp),
+                                        )
+                                    }
+                                    if (message.kind == MessageKind.System) {
+                                        MochiListStatusChip(
+                                            text = message.text,
+                                            modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp),
+                                            containerColor = MochiTheme.colorScheme.surfaceContainerHigh,
+                                            contentColor = MochiTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    } else {
+                                        val senderInfo = memberById[message.senderId]
+                                        MessageBubbleBlock(
+                                            message = message,
+                                            position = position,
+                                            isLastOutgoing = message.id == lastOutgoingId,
+                                            showSender = group != null && !message.outgoing && (position == MochiMessagePosition.Single || position == MochiMessagePosition.First),
+                                            senderAvatarPath = senderInfo?.avatarPath,
+                                            senderRole = senderInfo?.role,
+                                            highlightMentionsInText = group != null,
+                                            graph = graph,
+                                            lightbox = lightbox,
+                                            onReply = { replyToId = it.id },
+                                            onForward = {
+                                                forwardMessage = it
+                                                shareSheet.show()
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            }
+            CompositionLocalProvider(LocalMochiBackdrop provides if (glassActive) backdrop else null) {
                 MochiComposerBar(
                     value = draft,
                     onValueChange = { draft = it },
@@ -567,198 +785,12 @@ fun ChatScreen(conversationId: String) {
                         }
                     },
                 )
-            },
-        ) {
-            Column(Modifier.fillMaxSize()) {
-                MochiTitleBar(
-                    title = title,
-                    subtitle = subtitle,
-                    navigationIcon = {
-                        // 圆形返回按钮与头像之间留 10dp 间距，头像统一使用圆形 MochiAvatar / 群聊 MochiAvatarGroup
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            MochiBackButton()
-                            if (conversation.kind == ConversationKind.Group) {
-                                MochiButton(
-                                    onClick = openPeerProfile,
-                                    style = MochiButtonStyle.Text,
-                                    minHeight = 44.dp,
-                                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 0.dp),
-                                ) {
-                                    GroupAvatarFor(
-                                        members = groupAvatarMembers,
-                                        size = 36.dp,
-                                        borderColor = MochiDefaults.groupedBackground(),
-                                    )
-                                }
-                            } else {
-                                ChatHeaderAvatar(
-                                    name = title,
-                                    avatarPath = peerAvatar,
-                                    onTap = openPeerProfile,
-                                )
-                            }
-                        }
-                    },
-                    actions = {
-                        if (conversation.kind == ConversationKind.Group) {
-                            MochiBarIconButton(onClick = { nav.push(Routes.groupSettings(conversation.groupId ?: group?.id ?: "")) }) {
-                                MochiLucideIcon("settings-2", contentDescription = "群设置")
-                            }
-                        } else {
-                            MochiBarIconButton(onClick = openPeerProfile) {
-                                MochiLucideIcon("info", contentDescription = "资料")
-                            }
-                        }
-                    },
-                )
-                if (group != null && (group.announcement.isNotBlank() || group.dissolved)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 4.dp)
-                            .clip(MochiRoundedRectangle(14.dp))
-                            .background(
-                                if (group.dissolved) MochiTheme.colorScheme.errorContainer else MochiTheme.colorScheme.secondaryContainer,
-                            )
-                            .clickable { nav.push(Routes.groupSettings(group.id)) }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        val bannerColor = if (group.dissolved) MochiTheme.colorScheme.onErrorContainer else MochiTheme.colorScheme.onSecondaryContainer
-                        MochiLucideIcon(if (group.dissolved) "circle-alert" else "megaphone", size = 18.dp, tint = bannerColor)
-                        if (group.dissolved) {
-                            Text(
-                                text = "群聊已解散 · 历史记录只读",
-                                style = MochiTheme.textStyles.footnote.emphasized(),
-                                color = bannerColor,
-                                modifier = Modifier.weight(1f),
-                            )
-                        } else {
-                            MochiMarqueeText(
-                                text = "群公告 / ${group.announcement.replace('\n', ' ')}",
-                                modifier = Modifier.weight(1f),
-                                color = bannerColor,
-                                style = MochiTheme.textStyles.footnote,
-                            )
-                        }
-                    }
-                }
-                if (aiNotice != null) {
-                    Box(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        MochiListStatusChip(
-                            text = aiNotice.orEmpty(),
-                            containerColor = MochiTheme.colorScheme.secondaryContainer,
-                            contentColor = MochiTheme.colorScheme.onSecondaryContainer,
-                        )
-                    }
-                }
-                if (messages.isEmpty()) {
-                    Box(
-                        modifier = Modifier.fillMaxWidth().weight(1f),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        MochiEmptyState(
-                            title = "还没有消息",
-                            message = when {
-                                group != null -> "在群里发第一条消息，@ 成员可提及。"
-                                else -> "发一条消息开始聊天。"
-                            },
-                            icon = {
-                                MochiLucideIcon(
-                                    if (group != null) "users-round" else "message-circle",
-                                    size = 48.dp,
-                                )
-                            },
-                        )
-                    }
-                } else {
-                    val lastOutgoingId = remember(messages) { messages.lastOrNull { it.outgoing }?.id }
-                    LazyColumn(
-                        state = listState,
-                        reverseLayout = true,
-                        modifier = Modifier.fillMaxSize().weight(1f),
-                        contentPadding = PaddingValues(
-                            start = 10.dp,
-                            end = 10.dp,
-                            top = 12.dp,
-                            bottom = (composerHeightDp + 12.dp).coerceAtLeast(72.dp),
-                        ),
-                    ) {
-                        with(withMochiItemAnimation()) {
-                            items(
-                                count = messages.size,
-                                key = { reverseIndex -> messages[messages.lastIndex - reverseIndex].id },
-                            ) { reverseIndex ->
-                                val index = messages.lastIndex - reverseIndex
-                                val message = messages[index]
-                                val previous = messages.getOrNull(index - 1)
-                                val next = messages.getOrNull(index + 1)
-                                val showStamp = shouldShowTimeStamp(previous?.createdAt, message.createdAt)
-                                val joinsPrevious = previous != null &&
-                                    previous.kind != MessageKind.System &&
-                                    previous.senderId == message.senderId &&
-                                    previous.outgoing == message.outgoing &&
-                                    message.createdAt - previous.createdAt < 3 * 60_000L
-                                val joinsNext = next != null &&
-                                    next.kind != MessageKind.System &&
-                                    next.senderId == message.senderId &&
-                                    next.outgoing == message.outgoing &&
-                                    next.createdAt - message.createdAt < 3 * 60_000L
-                                val position = MochiMessagePosition.of(joinsPrevious = joinsPrevious, joinsNext = joinsNext)
-
-                                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                                    if (showStamp) {
-                                        Text(
-                                            text = formatGroupStamp(message.createdAt),
-                                            style = MochiTheme.textStyles.footnote,
-                                            color = MochiTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.padding(top = 10.dp, bottom = 6.dp),
-                                        )
-                                    }
-                                    if (message.kind == MessageKind.System) {
-                                        MochiListStatusChip(
-                                            text = message.text,
-                                            modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp),
-                                            containerColor = MochiTheme.colorScheme.surfaceContainerHigh,
-                                            contentColor = MochiTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    } else {
-                                        val senderInfo = memberById[message.senderId]
-                                        MessageBubbleBlock(
-                                            message = message,
-                                            position = position,
-                                            isLastOutgoing = message.id == lastOutgoingId,
-                                            showSender = group != null && !message.outgoing && (position == MochiMessagePosition.Single || position == MochiMessagePosition.First),
-                                            senderAvatarPath = senderInfo?.avatarPath,
-                                            senderRole = senderInfo?.role,
-                                            highlightMentionsInText = group != null,
-                                            graph = graph,
-                                            lightbox = lightbox,
-                                            onReply = { replyToId = it.id },
-                                            onForward = {
-                                                forwardMessage = it
-                                                shareSheet.show()
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
 
         MochiLightbox(
             state = lightbox,
-            backdrop = backdrop,
+            backdrop = if (glassActive) backdrop else null,
             caption = { key ->
                 val path = key as? String
                 val attachment = if (path != null) imageMap[path] else null
@@ -1460,11 +1492,11 @@ private fun MessageBubbleBlock(
                                         color = LocalContentColor.current,
                                     )
                                 } else {
-                                    MochiBlurRevealText(
+                                    // 直接用 mochi Text 渲染，避免逐字模糊显现产生的大量离屏模糊层拖慢真机首帧
+                                    Text(
                                         text = message.text,
                                         style = MochiTheme.textStyles.body,
                                         color = LocalContentColor.current,
-                                        unit = MochiBlurRevealUnit.Character,
                                     )
                                 }
                             }
@@ -1487,11 +1519,10 @@ private fun MessageBubbleBlock(
                                             color = LocalContentColor.current,
                                         )
                                     } else {
-                                        MochiBlurRevealText(
+                                        Text(
                                             text = message.text,
                                             style = MochiTheme.textStyles.body,
                                             color = LocalContentColor.current,
-                                            unit = MochiBlurRevealUnit.Character,
                                         )
                                     }
                                 }

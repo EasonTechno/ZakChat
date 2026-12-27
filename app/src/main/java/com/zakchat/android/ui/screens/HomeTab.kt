@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -38,7 +39,6 @@ import ui.feice.mochi.basic.MochiBarIconButton
 import ui.feice.mochi.basic.MochiButton
 import ui.feice.mochi.basic.MochiButtonGroup
 import ui.feice.mochi.basic.MochiButtonStyle
-import ui.feice.mochi.basic.MochiCardStack
 import ui.feice.mochi.basic.MochiEmptyState
 import ui.feice.mochi.basic.MochiStat
 import ui.feice.mochi.basic.MochiStatRow
@@ -125,7 +125,6 @@ fun HomeTab(
     val todayStart = remember { startOfTodayMillis() }
     val dateLabel = remember { SimpleDateFormat("M月d日 EEEE", Locale.CHINA).format(Date()) }
     var expanded by rememberSaveable { mutableStateOf(false) }
-    var order by remember { mutableStateOf(listOf(0, 1, 2, 3, 4)) }
 
     fun conversationTitle(conv: Conversation): String = when (conv.kind) {
         ConversationKind.Group -> groups.firstOrNull { it.id == conv.groupId }?.name ?: conv.title
@@ -337,24 +336,16 @@ fun HomeTab(
             }
         },
     ) {
-        if (expanded) {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                HomeCardType.entries.forEach { type ->
-                    HomeStackCard(type = type, actions = cardActions[type].orEmpty()) { cardBody(type) }
-                }
-            }
-        } else {
-            MochiCardStack(
-                items = order.map { HomeCardType.entries[it] }.toImmutableList(),
-                expanded = false,
-                onExpandedChange = { if (it) expanded = true },
-                key = { it.name },
-                onDismiss = { item -> order = order.filter { it != item.ordinal } + item.ordinal },
-                modifier = Modifier.fillMaxWidth(),
-            ) { type ->
+        // 卡堆整体略向下移一点，视觉更居中舒适：一屏可见、底栏不遮挡、空态不截断
+        Spacer(Modifier.height(28.dp))
+        HomeCardDeck(
+            items = HomeCardType.entries,
+            expanded = expanded,
+            onExpandedChange = { expanded = it },
+            key = { it.name },
+            modifier = Modifier.fillMaxWidth(),
+        ) { type ->
+            MochiListCard(modifier = Modifier.fillMaxWidth()) {
                 HomeCardContent(
                     type = type,
                     actions = cardActions[type].orEmpty(),
@@ -362,22 +353,6 @@ fun HomeTab(
                 ) { cardBody(type) }
             }
         }
-    }
-}
-
-@Composable
-private fun HomeStackCard(
-    type: HomeCardType,
-    actions: List<HomeAction>,
-    body: @Composable () -> Unit,
-) {
-    MochiListCard(modifier = Modifier.fillMaxWidth()) {
-        HomeCardContent(
-            type = type,
-            actions = actions,
-            modifier = Modifier.fillMaxWidth().padding(14.dp),
-            body = body,
-        )
     }
 }
 

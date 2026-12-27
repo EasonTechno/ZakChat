@@ -50,6 +50,7 @@ import com.zakchat.android.data.model.SandboxExecResult
 import com.zakchat.android.data.model.SandboxLog
 import com.zakchat.android.data.model.SandboxStatus
 import com.zakchat.android.data.model.VirtualContact
+import com.zakchat.android.data.model.VirtualFriend
 import com.zakchat.android.data.model.VirtualLogKind
 import com.zakchat.android.data.model.VirtualRequestDirection
 import com.zakchat.android.data.remote.ApiException
@@ -577,7 +578,6 @@ fun VirtualControlPanelScreen(virtualId: String) {
     var tab by rememberSaveable(virtual.id) { mutableIntStateOf(0) }
     var memoryFilter by rememberSaveable(virtual.id) { mutableIntStateOf(0) }
     var logFilterName by rememberSaveable(virtual.id) { mutableStateOf<String?>(null) }
-    var impersonationText by rememberSaveable(virtual.id) { mutableStateOf("") }
     var confirmClearLogs by remember { mutableStateOf(false) }
     var friendRequestName by rememberSaveable(virtual.id) { mutableStateOf("") }
     var friendRequestNote by rememberSaveable(virtual.id) { mutableStateOf("") }
@@ -640,27 +640,6 @@ fun VirtualControlPanelScreen(virtualId: String) {
         }
     }
 
-    fun sendAsVirtual() {
-        val body = impersonationText.trim()
-        if (body.isEmpty() || !virtual.impersonationEnabled) return
-        scope.launch {
-            runCatching {
-                val conversation = graph.chat.ensureConversation(
-                    kind = ConversationKind.Virtual,
-                    peerId = virtual.id,
-                    title = virtual.name,
-                    avatarPath = virtual.avatarPath,
-                )
-                graph.virtualContacts.impersonate(virtual.id, conversation.id, body).getOrThrow()
-            }.onSuccess {
-                impersonationText = ""
-                toast.show("已以 ${virtual.name} 身份发送")
-            }.onFailure { error ->
-                toast.show("发送失败：${(error as? ApiException)?.userMessage() ?: error.message ?: "未知错误"}")
-            }
-        }
-    }
-
     fun startDistill() {
         if (distillBusy) return
         distillBusy = true
@@ -704,6 +683,34 @@ fun VirtualControlPanelScreen(virtualId: String) {
                     distillBusy = false
                     distillError = (error as? ApiException)?.userMessage() ?: error.message ?: "应用失败"
                 }
+        }
+    }
+
+    fun openAsVirtual(friend: VirtualFriend) {
+        scope.launch {
+            val existing = graph.chat.conversations.value.firstOrNull { c ->
+                c.impersonatorId == virtual.id && c.peerId == friend.id &&
+                    c.kind != ConversationKind.Group && c.groupId == null
+            }
+            if (existing != null) {
+                nav.push(Routes.chat(existing.id))
+                return@launch
+            }
+            graph.virtualSocial.startConversation(virtual.id, friend.id).fold(
+                onSuccess = { serverConv ->
+                    val conversation = graph.chat.ensureConversation(
+                        kind = serverConv.kind,
+                        peerId = serverConv.peerId ?: friend.id,
+                        groupId = serverConv.groupId,
+                        title = serverConv.title.ifBlank { friend.name },
+                        avatarPath = serverConv.avatarPath ?: friend.avatarPath,
+                        impersonatorId = virtual.id,
+                        povServerId = serverConv.id,
+                    )
+                    nav.push(Routes.chat(conversation.id))
+                },
+                onFailure = { error -> toast.show(authErrorMessage(error)) },
+            )
         }
     }
 
@@ -871,62 +878,23 @@ fun VirtualControlPanelScreen(virtualId: String) {
             }
 
             1 -> {
-                item(key = "impersonation-pov") {
-                    MochiListSection(
-                        header = "代发模式",
-                    ) {
-                        MochiListRow(
-                            title = "以 ${virtual.name} 的视角使用 ZakChat",
-                            subtitle = "${virtualFriends.size} 位好友 · 与正常聊天同一套会话页",
-                            leading = { MochiLucideIcon("user-round-check") },
-                        )
-                        MochiListButton(
-                            text = "进入代发模式",
-                            onClick = { nav.push(Routes.virtualActAs(virtual.id)) },
-                        )
-                    }
-                }
-                item(key = "impersonation-switch") {
-                    MochiListSection(header = "快捷代发") {
-                        MochiListRow(
-                            title = "代它说话",
-                            subtitle = "允许以该联系人身份发送消息",
-                            trailing = {
-                                MochiSwitch(
-                                    checked = virtual.impersonationEnabled,
-                                    onCheckedChange = { checked ->
-                                        togglePolicy(virtual.copy(impersonationEnabled = checked), "代它说话 → ${if (checked) "开启" else "关闭"}")
-                                    },
-                                )
-                            },
-                        )
-                    }
-                }
-                item(key = "impersonation-compose") {
-                    MochiListSection(header = "发送消息") {
-                        Column(
-                            modifier = Modifier.fillMaxWidth().padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            MochiTextField(
-                                value = impersonationText,
-                                onValueChange = { impersonationText = it.take(500) },
-                                enabled = virtual.impersonationEnabled,
-                                placeholder = "以 ${virtual.name} 的身份发送消息…",
-                                singleLine = false,
-                                maxLines = 4,
-                                modifier = Modifier.fillMaxWidth(),
-                                trailing = {
-                                    MochiIconButton(
-                                        onClick = { sendAsVirtual() },
-                                        enabled = virtual.impersonationEnabled && impersonationText.isNotBlank(),
-                                        style = MochiButtonStyle.Filled,
-                                        size = 36.dp,
-                                    ) {
-                                        MochiLucideIcon("send", size = 16.dp, contentDescription = "以该联系人身份发送")
-                                    }
-                                },
+                item(key = "virtual-actas-friends") {
+                    MochiListSection(header = "好友列表（${virtualFriends.size}）") {
+                        if (virtualFriends.isEmpty()) {
+                            MochiListRow(
+                                title = "还没有好友",
+                                leading = { MochiLucideIcon("users-round") },
                             )
+                        } else {
+                            virtualFriends.forEach { friend ->
+                                MochiListRow(
+                                    title = friend.name,
+                                    subtitle = friend.subtitle.ifBlank { null },
+                                    leading = { MochiAvatarFor(friend.name, friend.avatarPath, 36.dp) },
+                                    chevron = true,
+                                    onClick = { openAsVirtual(friend) },
+                                )
+                            }
                         }
                     }
                 }
@@ -947,7 +915,6 @@ fun VirtualControlPanelScreen(virtualId: String) {
                         if (virtualFriends.isEmpty()) {
                             MochiListRow(
                                 title = "还没有好友",
-                                subtitle = "在下方通过申请或主动加好友后会出现在这里",
                                 leading = { MochiLucideIcon("users-round") },
                             )
                         } else {
@@ -957,24 +924,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                                     subtitle = friend.subtitle.ifBlank { "好友" },
                                     leading = { MochiAvatarFor(friend.name, friend.avatarPath, 36.dp) },
                                     chevron = true,
-                                    onClick = {
-                                        scope.launch {
-                                            graph.virtualSocial.startConversation(virtual.id, friend.id)
-                                                .onSuccess { serverConv ->
-                                                    val conversation = graph.chat.ensureConversation(
-                                                        kind = serverConv.kind,
-                                                        peerId = serverConv.peerId ?: friend.id,
-                                                        groupId = serverConv.groupId,
-                                                        title = serverConv.title.ifBlank { friend.name },
-                                                        avatarPath = serverConv.avatarPath ?: friend.avatarPath,
-                                                        impersonatorId = virtual.id,
-                                                        povServerId = serverConv.id,
-                                                    )
-                                                    nav.push(Routes.chat(conversation.id))
-                                                }
-                                                .onFailure { toast.show(authErrorMessage(it)) }
-                                        }
-                                    },
+                                    onClick = { openAsVirtual(friend) },
                                 )
                             }
                         }
@@ -987,14 +937,13 @@ fun VirtualControlPanelScreen(virtualId: String) {
                         if (incomingPending.isEmpty()) {
                             MochiListRow(
                                 title = "暂无待处理的申请",
-                                subtitle = "收到的好友申请会显示在这里",
                                 leading = { MochiLucideIcon("inbox") },
                             )
                         } else {
                             incomingPending.forEach { request ->
                                 MochiListRow(
                                     title = request.name,
-                                    subtitle = request.note.ifBlank { "请求添加为好友" },
+                                    subtitle = request.note.ifBlank { null },
                                     leading = { MochiAvatarFor(request.name, null, 36.dp) },
                                     trailing = {
                                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1038,7 +987,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                         outgoingRequests.forEach { request ->
                             MochiListRow(
                                 title = request.name,
-                                subtitle = request.note.ifBlank { "我们发出的好友申请" },
+                                subtitle = request.note.ifBlank { null },
                                 leading = { MochiLucideIcon("send") },
                                 status = {
                                     MochiListStatusChip(
@@ -1060,7 +1009,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                         handledIncoming.forEach { request ->
                             MochiListRow(
                                 title = request.name,
-                                subtitle = request.note.ifBlank { "已处理的好友申请" },
+                                subtitle = request.note.ifBlank { null },
                                 leading = { MochiAvatarFor(request.name, null, 36.dp) },
                                 status = { MochiListStatusChip(text = request.status.label) },
                             )
@@ -1086,7 +1035,9 @@ fun VirtualControlPanelScreen(virtualId: String) {
                             enabled = !sendingFriendRequest,
                         )
                     }
-                    Box(Modifier.fillMaxWidth().padding(top = 8.dp), contentAlignment = Alignment.Center) {
+                }
+                item(key = "virtual-friend-add-action") {
+                    Box(Modifier.fillMaxWidth().padding(top = 10.dp), contentAlignment = Alignment.Center) {
                         MochiLoadingButton(
                             onClick = {
                                 val target = friendRequestName.trim()
@@ -1100,14 +1051,14 @@ fun VirtualControlPanelScreen(virtualId: String) {
                                         graph.virtualSocial.refreshFriends(virtual.id)
                                         toast.show(
                                             if (request.status == FriendRequestStatus.Accepted) "已添加「${request.name}」为好友"
-                                            else "已以 ${virtual.name} 身份发送好友申请",
+                                            else "已发送好友申请",
                                         )
                                         friendRequestName = ""
                                         friendRequestNote = ""
                                     }.onFailure { toast.show(authErrorMessage(it)) }
                                 }
                             },
-                            text = "以 ${virtual.name} 身份发送申请",
+                            text = "发送申请",
                             loading = sendingFriendRequest,
                             enabled = friendRequestName.isNotBlank() && !sendingFriendRequest,
                         )

@@ -186,7 +186,7 @@ fun ZakChatApp(graph: AppGraph) {
     }
 }
 
-private fun isSoftwareGpu(): Boolean {
+internal fun isSoftwareGpu(): Boolean {
     val fp = Build.FINGERPRINT.lowercase()
     val hw = Build.HARDWARE.lowercase()
     val product = Build.PRODUCT.lowercase()

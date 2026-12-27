@@ -990,10 +990,17 @@ class LocalChatRepository(
                     val localPath = rid?.let { localPaths[it] }
                     if (localPath != null) a.copy(path = localPath) else a
                 }
+                // 只有代发（POV）会话才给远端消息 id 加 pov- 前缀，避免普通私聊/群聊同步出重复消息
                 val povConversation = _conversations.value.firstOrNull { it.id == conversationId }
+                    ?.takeIf { it.impersonatorId != null }
                 val povSelfId = povConversation?.impersonatorId
                 val povPrefix = povConversation?.let { "pov-${it.id}-" }
                 val localMsgId = if (povPrefix != null && !raw.id.startsWith(povPrefix)) povPrefix + raw.id else raw.id
+                if (povPrefix == null) {
+                    // 自愈旧版本按普通会话误加 pov- 前缀留下的重复记录
+                    val legacyId = "pov-${conversationId}-${raw.id}"
+                    if (byId.containsKey(legacyId)) removedIds += legacyId
+                }
                 var msg = raw.copy(
                     id = localMsgId,
                     conversationId = conversationId,

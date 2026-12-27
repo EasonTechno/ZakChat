@@ -186,7 +186,7 @@ def main():
     ok, out = call_tool(
         8,
         "workspace_move",
-        {"from": "notes/data.json", "to": "notes/users.json"},
+        {"from": "notes/data.json", "to": "notes/users.json", "overwrite": True},
     )
     if not ok:
         fail("step_failed", f"workspace_move failed: {out}")

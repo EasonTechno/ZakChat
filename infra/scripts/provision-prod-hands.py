@@ -82,7 +82,20 @@ def main() -> None:
     raw_pairs = parse_env(app_env.read_text())
     raw_map = dict(raw_pairs)
     base = {k: v for k, v in raw_pairs if k not in SKIP_KEYS}
-    internal_token = raw_map.get("INTERNAL_TOKEN") or secrets.token_hex(32)
+    internal_token = raw_map.get("INTERNAL_TOKEN")
+    if not internal_token:
+        # Reuse an existing generated token so repeated provisioning is
+        # idempotent (api/worker/gateway must share the same value).
+        for candidate in ("api.env", "worker.env", "gateway.env"):
+            path = root / candidate
+            if path.exists():
+                for key, value in parse_env(path.read_text()):
+                    if key == "INTERNAL_TOKEN" and value:
+                        internal_token = value
+                        break
+            if internal_token:
+                break
+    internal_token = internal_token or secrets.token_hex(32)
 
     sandbox_keys = {
         "SANDBOX_ENABLED": "true",
@@ -205,7 +218,8 @@ services:
   sandbox-gateway:
     <<: *common
     image: {args.server_image}
-    entrypoint: ["/usr/local/bin/zakchat-gateway"]
+    working_dir: /app
+    entrypoint: ["/bin/sh", "-c", "set -a; . /app/.env; set +a; exec /usr/local/bin/zakchat-gateway"]
     user: '10001:10001'
     mem_limit: 160m
     read_only: true
@@ -216,6 +230,7 @@ services:
   worker:
     <<: *common
     image: {args.server_image}
+    working_dir: /app
     user: '10001:10001'
     group_add: ['{args.docker_gid}']
     mem_limit: 320m
@@ -237,6 +252,7 @@ services:
   api:
     <<: *common
     image: {args.server_image}
+    working_dir: /app
     user: '10001:10001'
     mem_limit: 384m
     read_only: true

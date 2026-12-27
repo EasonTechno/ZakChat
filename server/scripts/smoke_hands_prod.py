@@ -102,7 +102,7 @@ def wait_ai_reply(token, conv_id, after_count, timeout=30.0):
             items = body.get("items") or []
             ai = [m for m in items if m.get("source") == "ai"]
             if len(ai) > after_count:
-                return ai[-1], body
+                return ai[0], body
         time.sleep(0.5)
     expect(False, "timed out waiting for AI reply")
 
@@ -276,6 +276,13 @@ def phase_smoke():
     conv_id = state["conv_id"]
     base = f"/api/v1/virtual-contacts/{vc_id}"
 
+    # Baseline AI message count so re-running smoke on the same state works.
+    _, hist, _ = call("GET", f"/api/v1/conversations/{conv_id}/messages?limit=50", token)
+    baseline_ai = (
+        len([m for m in (hist.get("items") or []) if m.get("source") == "ai"])
+        if isinstance(hist, dict)
+        else 0
+    )
     # Creator task instruction -> smoke agent CLI performs workspace tool calls.
     status, sent, _ = call(
         "POST",
@@ -288,7 +295,7 @@ def phase_smoke():
         },
     )
     expect(status == 201, "send creator task message", (status, sent))
-    reply, _ = wait_ai_reply(token, conv_id, 0, timeout=30.0)
+    reply, _ = wait_ai_reply(token, conv_id, baseline_ai, timeout=30.0)
     expect(reply.get("sender_id") == vc_id, "reply sender is virtual contact", reply)
     content = reply.get("content") or ""
     expect(
@@ -382,7 +389,7 @@ def phase_smoke():
         listing,
     )
     status, content_bytes, _ = call(
-        "GET", f"{base}/workspace/file?path=notes/users.json", token
+        "GET", f"{base}/workspace/file?path=notes/users.json", token, raw=True
     )
     expect(
         status == 200 and b"Alice" in content_bytes,
@@ -426,7 +433,7 @@ def phase_smoke():
         },
     )
     expect(status == 201, "send allow_tools=false message", (status, sent2))
-    reply2, _ = wait_ai_reply(token, conv_id, 1, timeout=30.0)
+    reply2, _ = wait_ai_reply(token, conv_id, baseline_ai + 1, timeout=30.0)
     expect(
         "工具是关着的" in (reply2.get("content") or ""),
         "allow_tools=false reply is text-only",

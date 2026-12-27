@@ -34,6 +34,7 @@ COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=builder /build/target/release/zakchat-server /usr/local/bin/zakchat-server
 COPY --from=builder /build/target/release/zakchat-gateway /usr/local/bin/zakchat-gateway
 
+WORKDIR /app
 USER zakchat
 ENV APP_HOST=0.0.0.0 \
     APP_PORT=8080

@@ -14,8 +14,8 @@ android {
         applicationId = "com.zakchat.android"
         minSdk = 23
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.1.4"
+        versionCode = 6
+        versionName = "0.1.5"
     }
 
     val signingFile = file(providers.environmentVariable("ZAKCHAT_KEYSTORE_PROPERTIES")

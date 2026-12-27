@@ -1,5 +1,6 @@
 //! Business services and shared helpers.
 
+pub mod ai;
 pub mod auth;
 pub mod conversation;
 pub mod email_code;
@@ -9,6 +10,7 @@ pub mod mail;
 pub mod media;
 pub mod message;
 pub mod moment;
+pub mod persona;
 pub mod pi;
 pub mod pi_cli;
 pub mod reply;

@@ -395,6 +395,22 @@ async fn trigger_and_distillation_enqueue_to_vc_queue_and_distill_apply_runs_asy
     assert_eq!(trig.2["contact_id"], contact_id);
     assert_eq!(trig.2["conversation_id"], conv_id);
 
+    // Owner BYOK config pointing at a mock LLM (7-dim persona JSON).
+    let mock = MockLlm::start(vec![mock_persona_response(
+        "喜欢茉莉花茶，说话安静简短，I love jasmine tea",
+    )])
+    .await;
+    let cfg = configure_byok(
+        &app,
+        &owner.token,
+        &mock.base_url,
+        "openai",
+        "mock-model",
+        "sk-owner-p2-key",
+    )
+    .await;
+    assert_eq!(cfg.status, StatusCode::OK, "{}", cfg.body);
+
     // Three owner impersonation texts -> async distillation (pending -> worker).
     let (owner_conv, _) = start_direct(&app, &owner, &contact_id).await;
     for content in [
@@ -447,6 +463,12 @@ async fn trigger_and_distillation_enqueue_to_vc_queue_and_distill_apply_runs_asy
     assert_eq!(done.body["message_count"], 3);
     let persona = done.body["result_persona"].as_str().unwrap();
     assert!(persona.contains("I love jasmine tea"));
+    assert_eq!(done.body["provider"], "openai");
+    assert_eq!(done.body["persona"]["dims"]["closeness"], 0.82);
+    assert_eq!(
+        done.body["persona"]["dim_labels"]["closeness"],
+        "亲近度（对对方的熟络程度）"
+    );
     assert!(
         done.body["applied_at"].is_string(),
         "mode=apply auto-applies"

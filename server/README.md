@@ -15,13 +15,60 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
 - `migrations/20261226000003_email_auth.sql`：邮箱注册/登录与资料完成度（`email`/`avatar_url` 兼容列、`IF NOT EXISTS` 安全补列、邮箱小写回填与唯一索引、放宽 `users_shape` 允许 `username=NULL` + `email` 真人账号、`users_email_lowercase`/`users_avatar_url_len` 约束）
 - `migrations/20261226000004_email_codes.sql`：邮箱验证码表 `email_codes` + `email_code_purpose` ENUM（`register` / `reset_password`）与查询/限流索引；只存 SHA-256，无明文验证码
 - `migrations/20261226000005_zak_id_and_vc_auto_accept.sql`（0.1.2）：`users.rain_id`→`users.zak_id`（列/约束/索引重命名，DO 块兼容已有库）；`virtual_contact_policies.auto_accept_friends boolean`（default 行默认 false）与 CHECK 约束
+- `migrations/20261227000001_ai_byok_and_persona.sql`（0.1.3）：`user_ai_settings`（用户级 BYOK，AES-256-GCM 密文 key）、`persona_distillations` 扩展（`trigger_source/provider/model/attempt_count`）、`vc_persona_distill_jobs`（自动重蒸馏 15s 去抖队列）
 - `models/`、`repos/`（`traits.rs` + `pg.rs` + `memory.rs`：生产 PostgreSQL，测试同构内存实现）
-- `services/`：auth/user/friend/conversation/message/group/moment/media/virtual_contact/sync/reply/pi/pi_cli/sandbox/sandbox_docker/sandbox_proxy/sandbox_token/vc_queue/mail（Resend）/email_code（验证码/找回密码）
+- `services/`：auth/user/friend/conversation/message/group/moment/media/virtual_contact/sync/reply/pi/pi_cli/sandbox/sandbox_docker/sandbox_proxy/sandbox_token/vc_queue/mail（Resend）/email_code（验证码/找回密码）/**ai（BYOK 加密配置 + 统一 LLM 客户端 + 智能建议 + BYOK 回复引擎）**/**persona（immortal-skill 七维人格蒸馏与去抖调度）**
 - `gateway/`：宿主 `sandbox-gateway`（`mod.rs` HTTP 端点 + `proxy.rs` 白名单正向代理）
 - `realtime/`：`RealtimeTransport`（`HubTransport` WS 开发通道；`SidecarTransport` MobileIMSDK `/internal/push` + `/internal/kick`）
 - `workers/`：`ReplyWorker`（防抖合并/串行/幂等/策略复查/退避重试/工具记忆）、`DistillationWorker`（异步人格蒸馏）、空闲沙箱回收
 - `storage/`：S3 SigV4 预签名（MinIO / S3，PUT 直传 + GET 短时签名）
-- `routes/`：OpenAPI 全部 99 个 operation 路由（含 `/users/by-rain-id/{zak_id}` 与虚拟联系人 POV/审批兼容别名）+ `/healthz` `/readyz` `/metrics`
+- `routes/`：OpenAPI 全部 104 个 operation 路由（含 `/users/by-rain-id/{zak_id}` 与虚拟联系人 POV/审批兼容别名）+ `/healthz` `/readyz` `/metrics`
+
+## 0.1.3（用户级 BYOK + immortal-skill 七维人格蒸馏）
+
+- **用户级 BYOK（一次配置，智能建议 + 虚拟联系人共用）**：表 `user_ai_settings`（`user_id` PK/FK、`provider`、`base_url`、`model`、
+  `api_key_encrypted`、`api_key_last4`、`key_version`、时间戳）。API Key 以 **AES-256-GCM** 加密落库（随机 12 字节 nonce，
+  密文格式 `v1:<base64(nonce)>:<base64(ciphertext+tag)>`），主密钥来自私有环境变量 `AI_CONFIG_SECRET`（≥32 字符，可配置；
+  缺失时保存 key 返回 **503 `ai_config_secret_not_configured`**，不落库）。所有 API/日志/错误只返回 `has_key` 与
+  `api_key_last4`，绝不含明文或密文 key。
+- **BYOK 接口（仅本人，登录态）**：
+  - `GET /api/v1/me/ai-config` → `{configured, provider, base_url, model, has_key, api_key_last4, updated_at}`（无配置返回 200 且 `configured=false`）。
+  - `PUT /api/v1/me/ai-config {provider, base_url?, model, api_key?}`：`api_key` 省略/空串保留旧 key（首次保存必填）；
+    `provider` 支持 `openai`（`https://api.openai.com/v1`）、`anthropic`（`https://api.anthropic.com/v1`）、
+    `deepseek`（`https://api.deepseek.com/v1`）、`openrouter`（`https://openrouter.ai/api/v1`）、`custom`（必填 `base_url`）；
+    校验 provider/model/url（http/https、无内嵌凭据、≤512）。兼容 OpenAI `/chat/completions` 与 Anthropic `/messages`
+    （`x-api-key` + `anthropic-version: 2023-06-01`）；DeepSeek/OpenRouter/custom 走 OpenAI 兼容接口。
+  - `DELETE /api/v1/me/ai-config` → 204（幂等）；`POST /api/v1/me/ai-config/test` 用当前配置真实调用一次轻量 completion
+    （成功 200 `{ok:true, provider, model, latency_ms}`；上游失败 200 `{ok:false, code, message}` 友好中文且不含 key；
+    未配置 400 `ai_not_configured`）。
+- **智能建议** `POST /api/v1/ai/suggestions`（body 仅接受 `refresh` + 可选 `context`≤200 字，不接受敏感字段）：服务端收集
+  未读消息、待处理好友申请、今日动态、虚拟联系人等真实数据，用当前用户 BYOK 生成 `{items:[{title, detail, action?}]}`（≤3 条，
+  JSON schema 校验 + 失败重试 1 次）；无 key 返回 `{status:"ai_not_configured", degraded:true, items:[]}`，模型/解析失败返回
+  `{status:"ai_error", degraded:true, items:[], error_code}`（绝不造假数据）。成功结果默认缓存 120s（`AI_SUGGESTIONS_CACHE_SECS`）。
+- **虚拟联系人共用创建者 key**：`ByokReplyEngine`（宿主侧）按 `owner_id` 取创建者 BYOK 配置调用模型，密钥不进入沙箱/Pi 容器
+  （`REPLY_ENGINE=auto`：`SANDBOX_RUNNER=stub` 用 `byok`，`docker/local` 仍用 Pi agent CLI；可显式设 `byok`/`pi`/`stub`）。
+  无 key 时沿用无模型路径返回明确 `NoReply`（`reply_engine_not_configured: ai_not_configured`），不产生假回复；不同用户的 key
+  严格隔离。回复 system prompt = 默认规则 + 手工 `persona` + 蒸馏人格（七维转自然语言 + 口头禅 + 摘要）+ 相关记忆 + 最近会话。
+- **immortal-skill 七维人格蒸馏**（参照 RainChat `persona.ts`，Rust 服务端实现，不在客户端跑 Python）：维度固定
+  `closeness`（亲近度）/`initiative`（主动度）/`stability`（情绪稳定）/`expressiveness`（表达能力）/`humor`（幽默感）/
+  `boundaries`（边界感）/`routine`（生活规律），0..1 + `quirks`/`catchphrases`/`topics`/`summary`/`tone`/`rhythm`/`name`；
+  中文标签（`dim_labels`）与来源版本 `immortal-skill-7d-v1`。`persona_distillations.result_persona` 与
+  `virtual_contacts.distilled_persona` 保存结构化 JSON 文本（≤4000 字符，兼容旧纯文本），`GET .../persona/distillations...`
+  同时返回 `persona` 结构化视图（`dims` 数值 + `dim_labels` + 摘要/口头禅/quirks/topics + `source_version`）与
+  `trigger_source`/`provider`/`model`/`attempt_count`/`finished_at`；`virtual_contact` 视图新增 `distilled_persona_data`。
+- **蒸馏来源隔离**：只读创建者以虚拟联系人身份说过的文字消息（`source='impersonation'` 且 `actor_id=创建者`）；**绝不读
+  `source='ai'` 消息**或他人消息。蒸馏结果只写 `distilled_persona`（`mode=apply` 或预览后 `apply`），不覆盖手工 `persona`。
+- **LLM 蒸馏**：通过统一 BYOK 调用模型（JSON schema 约束七维 0..1 + quirks/topics/summary），校验 JSON 可解析且含有效 `dims`，
+  数值 clamp 到 0..1、缺失默认 0.5、数组条目/长度归一化；脏输出（markdown fence/前后闲聊/越界值/字符串数字）自动重试
+  `DISTILL_MAX_ATTEMPTS`（默认 2）并记录 `attempt_count`；解析失败/无 key/模型错误记录 `failed` + `error_code`
+  （`ai_not_configured`/`invalid_output`/`llm_timeout`/`llm_rate_limited`/`llm_auth_failed`/`llm_error`/`insufficient_impersonation_samples`），
+  **保留旧 `distilled_persona`，不产出假人格**。
+- **自动重蒸馏（去抖 + 串行）**：每条新 `user`/`impersonation` 消息落库后对该虚拟联系人 upsert `vc_persona_distill_jobs`
+  （`due_at = now + DISTILL_DEBOUNCE_MS`，默认 15000ms，不阻塞发消息）；`DistillationWorker` 到点后按联系人串行创建
+  `trigger_source='auto'`、`mode='apply'` 的蒸馏任务（样本未变化时跳过），成功后自动写回 `distilled_persona` + 审计 + sync。
+  手动触发 `POST .../persona/distillations` 支持 `force=true` 立即强制重新蒸馏并取消待执行去抖任务；`mode=preview` 不覆盖。
+- **新增错误码**：`ai_not_configured`（400）、`ai_config_secret_not_configured`（503）、`ai_config_unreadable`/`ai_config_invalid`/
+  `llm_auth_failed`/`llm_timeout`/`llm_rate_limited`/`llm_error`（test/suggestions/蒸馏 `error_code`）。
 
 ## 0.1.2（生产修复 + 契约对齐）
 
@@ -159,6 +206,12 @@ cargo build --bins             # zakchat-server + zakchat-gateway
 
 测试覆盖（在 P1 85 路由/鉴权/好友/会话/媒体/朋友圈/群/同步基础上新增 P2）：
 
+- `ai_byok_persona_flow.rs`（0.1.3）：BYOK 配置 CRUD/校验/无 `AI_CONFIG_SECRET` 拒绝保存/AES-256-GCM 加密落库非明文/掩码返回/
+  删除幂等；`test` 真实 mock HTTP 断言 Bearer/`x-api-key`+`anthropic-version`、路径 `/chat/completions` 与 `/messages`、上游 401
+  友好错误不泄露 key；suggestions 服务端收集上下文、缓存/refresh、忽略敏感 body 字段、无 key 明确降级不造假数据、脏输出重试失败降级；
+  key 隔离（A 的 key 用于 A 的虚拟联系人/建议/蒸馏，B 无 key 不产生模型调用与假回复）；七维人格数值 clamp + label + 摘要/口头禅/
+  quirks/topics、来源隔离（只读 impersonation，不读 friend/ai）、预览不覆盖、apply 写回、脏输出重试 `attempt_count=2`、无 key/非法输出
+  保留旧人格；15s 去抖合并为单次自动蒸馏、样本未变跳过、自动 apply 后回复 system prompt 注入七维人格+手工 persona+记忆。
 - `virtual_contact_pov_flow.rs`（0.1.2）：创建者审批（列表/通过/拒绝、非创建者 403、状态冲突）、POV 好友/会话/发起会话/收发好友申请、虚拟联系人↔好友直达会话中创建者代发（source=impersonation/sender=vc/actor=owner）、以及 Android 下拉刷新调用的全部接口（含 `moments/feed?limit=100`）不再 404/405/422。
 - `friends_flow.rs`（0.1.2）：虚拟联系人好友申请默认 pending（`auto_accepted=false`）、创建者审批通过/拒绝、`auto_accept_friends` 默认策略开关（false↔true 及创建时指定）、`zak_id`/`rain_id` 输入别名。
 - `virtual_contacts_flow.rs` / `auth_flow.rs`（0.1.2）：任意已登录（非 Elite）用户可创建虚拟联系人；策略响应包含 `auto_accept_friends`；代发要求虚拟联系人为会话活跃成员。
@@ -203,6 +256,9 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
 | `RESEND_API_KEY` | Resend API Key（仅环境变量；不写仓库/日志；缺失时发信返回 503 `mail_not_configured`） |
 | `MAIL_FROM` | 发件人，默认 `ZakChat <no-reply@send.imnzak.cn>`（已验证域名 `send.imnzak.cn`） |
 | `RESEND_API_URL` | 可选，默认 `https://api.resend.com/emails`；测试可指向本地 mock |
+| `AI_CONFIG_SECRET`（≥32；生产私有 env 注入） / `AI_REQUEST_TIMEOUT_MS`（20000） / `AI_SUGGESTIONS_CACHE_SECS`（120） | 用户级 BYOK API Key 的 AES-256-GCM 主密钥与统一 LLM 超时/建议缓存；缺失时保存 key 返回 503 `ai_config_secret_not_configured` |
+| `REPLY_ENGINE`（`auto`/`byok`/`pi`/`stub`） | 虚拟联系人回复引擎；`auto` = `SANDBOX_RUNNER=stub` 走宿主 BYOK，其余走 Pi；`byok` 时密钥不进入沙箱 |
+| `DISTILL_DEBOUNCE_MS`（15000） / `DISTILL_MAX_ATTEMPTS`（2） | 新消息自动重蒸馏去抖窗口 / 单任务脏输出重试上限 |
 | `IM_JWT_SECRET`（≥32） / `IM_HOST` / `IM_TCP_PORT` / `IM_USE_TLS` | 设备级 `im_user_id` + `typ=im` JWT 24h |
 | `IM_SIDECAR_URL` / `INTERNAL_TOKEN` / `SIDECAR_RETRY_ATTEMPTS` / `SIDECAR_RETRY_BASE_MS` | MobileIMSDK sidecar 桥 + 重试 |
 | `REDIS_URL`（可选） / `VC_TRIGGER_STREAM` / `VC_DISTILL_STREAM` / `VC_CONTACT_LOCK_TTL_SECS` | P2 队列/锁；未设时 DB 轮询 + 进程内锁兜底 |
@@ -228,8 +284,8 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
 `groups`、`group_members`、`conversations`、`conversation_members`、`messages`、`message_attachments`、
 `attachments`、`moments`、`moments_media`、`moment_likes`、`moment_comments`、`virtual_contacts`、
 `virtual_contact_policies`、`memories`、`persona_distillations`、`vc_runs`、`vc_triggers`、`vc_run_events`、
-`vc_audit_logs`、`sandbox_sessions`、`sandbox_logs`、`sync_events`。
-（P2 迁移新增 `vc_triggers.available_at` 及索引；`20261226000003_email_auth.sql` 在 `users` 上补充 `email`/`avatar_url` 兼容列与约束；`20261226000004_email_codes.sql` 新增 `email_codes` 表与 `email_code_purpose` ENUM；`20261226000005_zak_id_and_vc_auto_accept.sql` 将 `users.rain_id` 迁移为 `users.zak_id` 并新增 `virtual_contact_policies.auto_accept_friends`，当前共 27 张业务表。）
+`vc_audit_logs`、`sandbox_sessions`、`sandbox_logs`、`sync_events`、`email_codes`、`user_ai_settings`、`vc_persona_distill_jobs`。
+（P2 迁移新增 `vc_triggers.available_at` 及索引；`20261226000003_email_auth.sql` 在 `users` 上补充 `email`/`avatar_url` 兼容列与约束；`20261226000004_email_codes.sql` 新增 `email_codes` 表与 `email_code_purpose` ENUM；`20261226000005_zak_id_and_vc_auto_accept.sql` 将 `users.rain_id` 迁移为 `users.zak_id` 并新增 `virtual_contact_policies.auto_accept_friends`；`20261227000001_ai_byok_and_persona.sql` 新增 `user_ai_settings`、扩展 `persona_distillations`、新增 `vc_persona_distill_jobs`，当前共 29 张业务表。）
 
 ## 错误与约定
 

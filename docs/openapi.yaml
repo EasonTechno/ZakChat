@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ZakChat API
-  version: 0.1.2
+  version: 0.1.3
   description: |
     ZakChat REST 契约（P0）。字段名、枚举值、错误码与 `docs/spec.md`、`docs/data-model.md`、`docs/architecture.md` 保持一致。
 
@@ -18,6 +18,13 @@ info:
     - 幂等：发送消息以 `(sender_id, client_msg_id)` 幂等；重复提交返回 200（首次 201）。虚拟联系人好友申请默认创建 `pending`（201）；仅当该虚拟联系人默认策略 `auto_accept_friends=true` 时自动通过（200，`auto_accepted=true`）。
     - 媒体：先 `POST /media/uploads` 获取预签名 PUT，直传对象存储后调用 `POST /media/uploads/{attachment_id}/complete`；附件在消息/动态 DTO 中带短时签名 `url`。
     - 实时：REST 为消息真相源；实时通道（MobileIMSDK S2C）只推送 `SyncEvent` 信封唤醒客户端，客户端随后调用 `GET /sync/events?cursor=` 增量拉取。
+    - 0.1.3 用户级 BYOK：`/me/ai-config` 一次配置（AES-256-GCM 加密落库，仅返回 `has_key`/`api_key_last4`），智能建议
+      `POST /ai/suggestions`、虚拟联系人回复（以创建者 key 经宿主调用，沙箱不接触密钥）与七维人格蒸馏共用同一套 key。
+      生产需注入私有环境变量 `AI_CONFIG_SECRET`（≥32 字符）；缺失时保存 key 返回 503 `ai_config_secret_not_configured`。
+    - 0.1.3 immortal-skill 七维人格蒸馏：`closeness/initiative/stability/expressiveness/humor/boundaries/routine`（0..1）
+      + `quirks/catchphrases/topics/summary`，仅读创建者 `source='impersonation'` 文字消息（不读 `ai`）；每条新消息落库后
+      按联系人 15s 去抖自动重蒸馏（`trigger_source="auto"`，成功后自动 apply 到 `distilled_persona`）；无 key/失败保留旧人格并
+      记录 `error_code`；手工 persona 永不被覆盖。
 servers:
   - url: https://api.zakchat.example
     description: 生产（占位域名；未配置域名前为 http://82.156.99.214）
@@ -29,7 +36,9 @@ tags:
   - name: Auth
     description: 注册、登录、刷新、登出、IM 登录凭证
   - name: Me
-    description: 当前用户与设备管理
+    description: 当前用户、设备管理与用户级 BYOK AI 配置
+  - name: AI
+    description: 用户级 BYOK 统一 AI（智能建议、虚拟联系人回复、人格蒸馏共用一套 key）
   - name: Users
     description: 用户资料、搜索
   - name: Friends
@@ -350,6 +359,100 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /api/v1/me/ai-config:
+    get:
+      tags: [Me, AI]
+      operationId: getMyAiConfig
+      summary: 获取当前用户的 BYOK AI 配置（永不返回明文 key）
+      description: |
+        仅本人（登录态）。无配置时返回 200 且 `configured=false`（其余字段为 null）；永远只返回 `has_key` 与
+        `api_key_last4`，不返回明文 API Key 或密文。
+      responses:
+        '200':
+          description: 当前用户 AI 配置（掩码）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AiConfig'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+    put:
+      tags: [Me, AI]
+      operationId: putMyAiConfig
+      summary: 保存/更新当前用户的 BYOK AI 配置（key 加密落库）
+      description: |
+        `api_key` 可选：省略或空串时保留旧 key（首次保存必须提供）。API Key 以 AES-256-GCM 加密落库，主密钥来自服务端
+        私有环境变量 `AI_CONFIG_SECRET`（≥32 字符，不写仓库/日志/响应）；未配置该变量时拒绝保存并返回
+        503 `ai_config_secret_not_configured`。`provider` 支持 `openai`（https://api.openai.com/v1）、
+        `anthropic`（https://api.anthropic.com/v1）、`deepseek`（https://api.deepseek.com/v1）、
+        `openrouter`（https://openrouter.ai/api/v1）、`custom`（必须填写 `base_url`）；预设 provider 也可覆盖 `base_url`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PutAiConfigRequest'}
+      responses:
+        '200':
+          description: 保存后的配置视图（仅 `has_key`/`api_key_last4`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AiConfig'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '503':
+          description: 服务端未配置 `AI_CONFIG_SECRET`（`ai_config_secret_not_configured`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+    delete:
+      tags: [Me, AI]
+      operationId: deleteMyAiConfig
+      summary: 删除当前用户的 AI 配置（幂等）
+      responses:
+        '204':
+          description: 已删除（无配置时同样 204）
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/me/ai-config/test:
+    post:
+      tags: [Me, AI]
+      operationId: testMyAiConfig
+      summary: 用当前配置真实调用一次轻量 completion 验证连通性
+      description: |
+        成功返回 200 `{ok:true, provider, model, latency_ms}`；上游失败仍返回 200 `{ok:false, code, message}`（友好中文错误，
+        如 `llm_auth_failed`/`llm_timeout`/`llm_rate_limited`/`llm_error`），绝不泄露 API Key。未配置返回 400 `ai_not_configured`。
+      responses:
+        '200':
+          description: 测试结果
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AiConfigTestResult'}
+        '400':
+          description: 尚未配置 AI Key（`ai_not_configured`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/ai/suggestions:
+    post:
+      tags: [AI]
+      operationId: createAiSuggestions
+      summary: 使用当前用户 BYOK 生成个性化智能建议
+      description: |
+        服务端收集当前用户真实数据（未读消息、待处理好友申请、今日动态、虚拟联系人等），使用当前用户 BYOK key 调用模型并
+        校验 JSON schema（≤3 条）；不接收敏感字段。无 key 返回 200 `{status:"ai_not_configured", degraded:true, items:[]}`；
+        模型或解析失败返回 `{status:"ai_error", degraded:true, items:[], error_code, message}`，绝不造假数据。
+        成功结果默认短时缓存 120s（`AI_SUGGESTIONS_CACHE_SECS`）；`refresh=true` 绕过缓存。
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AiSuggestionsRequest'}
+      responses:
+        '200':
+          description: 建议结果或明确降级状态
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AiSuggestionsResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
         '422': {$ref: '#/components/responses/ValidationError'}
   /api/v1/me/devices/{device_id}:
     put:
@@ -1918,7 +2021,14 @@ paths:
       tags: [VirtualContacts]
       operationId: createPersonaDistillation
       summary: 发起人格蒸馏（仅读 source=impersonation 且 actor=owner 的文字消息；仅创建者）
-      description: 异步任务；样本不足 3 条返回 422 `validation_error`（`details.reason="insufficient_impersonation_samples"`）。`mode="apply"` 时成功后自动应用。
+      description: |
+        异步任务：使用创建者 BYOK key 调用模型输出七维人格 JSON（`dims` 7 维 0..1 + `quirks` + `topics` + `summary`），
+        服务端做 schema 校验/clamp，脏输出最多重试 `DISTILL_MAX_ATTEMPTS` 次。仅读取 `source='impersonation'` 且
+        `actor_id=创建者` 的文字消息（不读 `ai` 回复/他人消息）。样本不足 3 条返回 422 `validation_error`
+        （`details.reason="insufficient_impersonation_samples"`）。`mode="apply"` 时成功后自动写回 `distilled_persona`；
+        `force=true` 取消待执行的自动去抖任务并立即重新蒸馏。无 key/失败时任务 `failed` 并记录 `error_code`
+        （如 `ai_not_configured`/`invalid_output`/`llm_timeout`），旧 `distilled_persona` 保持不变，不产出假人格。
+        每条新消息落库后还会按联系人 15s 去抖自动创建 `trigger_source="auto"`、`mode="apply"` 的蒸馏任务。
       parameters:
         - {$ref: '#/components/parameters/ContactIdPath'}
       requestBody:
@@ -3186,7 +3296,12 @@ components:
         user: {$ref: '#/components/schemas/UserSummary'}
         owner_id: {type: [string, 'null'], format: uuid, description: 仅 owner 视图返回，否则为 null}
         persona: {type: [string, 'null'], description: 仅 owner 视图返回}
-        distilled_persona: {type: [string, 'null'], description: 仅 owner 视图返回}
+        distilled_persona: {type: [string, 'null'], description: 仅 owner 视图返回；七维人格 JSON 文本（兼容旧纯文本）；手工 persona 永不被覆盖}
+        distilled_persona_data:
+          description: 仅 owner 视图返回；`distilled_persona` 的结构化七维视图（dims + dim_labels + summary + catchphrases + topics + quirks + source_version）；旧纯文本/未蒸馏为 null
+          oneOf:
+            - {$ref: '#/components/schemas/PersonaView'}
+            - {type: 'null'}
         tagline: {type: string}
         greeting: {type: string}
         group_reply_mode: {$ref: '#/components/schemas/GroupReplyMode'}
@@ -3287,6 +3402,89 @@ components:
         deleted_count: {type: integer, minimum: 0}
         cleared_at: {type: string, format: date-time}
         source: {type: [string, 'null'], enum: [manual, impersonation, ai, null], description: 本次清空的来源范围；null=全部}
+    AiConfig:
+      type: object
+      required: [configured, has_key]
+      properties:
+        configured: {type: boolean}
+        provider: {type: [string, 'null'], enum: [openai, anthropic, deepseek, openrouter, custom, null]}
+        base_url: {type: [string, 'null'], format: uri}
+        model: {type: [string, 'null']}
+        has_key: {type: boolean, description: 是否已保存 API Key（永不返回明文/密文）}
+        api_key_last4: {type: [string, 'null'], description: 掩码后的后 4 位}
+        updated_at: {type: [string, 'null'], format: date-time}
+    PutAiConfigRequest:
+      type: object
+      required: [provider, model]
+      properties:
+        provider: {type: string, enum: [openai, anthropic, deepseek, openrouter, custom]}
+        base_url: {type: [string, 'null'], format: uri, maxLength: 512, description: 'custom 必填；其他 provider 省略时使用预设地址'}
+        model: {type: string, minLength: 1, maxLength: 128}
+        api_key: {type: [string, 'null'], minLength: 3, maxLength: 512, writeOnly: true, description: '可选；省略/空串保留旧 key；服务端 AES-256-GCM 加密存储，不落日志、不回显'}
+    AiConfigTestResult:
+      type: object
+      required: [ok]
+      properties:
+        ok: {type: boolean}
+        provider: {type: [string, 'null']}
+        model: {type: [string, 'null']}
+        latency_ms: {type: [integer, 'null'], minimum: 0}
+        code: {type: [string, 'null'], enum: [ai_config_secret_not_configured, ai_config_unreadable, ai_config_invalid, llm_timeout, llm_rate_limited, llm_auth_failed, llm_error, null]}
+        message: {type: [string, 'null'], description: 友好中文提示，不含 API Key}
+    AiSuggestionsRequest:
+      type: object
+      properties:
+        refresh: {type: boolean, default: false, description: 忽略短时缓存强制重新生成}
+        context: {type: [string, 'null'], maxLength: 200, description: '可选用户补充关注点；敏感数据由服务端收集，不接收'}
+    AiSuggestionItem:
+      type: object
+      required: [title, detail]
+      properties:
+        title: {type: string, maxLength: 60}
+        detail: {type: string, maxLength: 200}
+        action: {type: [string, 'null'], maxLength: 80}
+    AiSuggestionsResponse:
+      type: object
+      required: [status, degraded, items, generated_at, cached]
+      properties:
+        status: {type: string, enum: [ok, ai_not_configured, ai_error]}
+        degraded: {type: boolean, description: 无 key 或模型失败时为 true（items 必为空，不造假数据）}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/AiSuggestionItem'}
+        generated_at: {type: string, format: date-time}
+        cached: {type: boolean}
+        error_code: {type: [string, 'null']}
+        message: {type: [string, 'null']}
+    PersonaDims:
+      type: object
+      description: immortal-skill 七维人格（每维 0..1，数值越高该特质越强）
+      required: [closeness, initiative, stability, expressiveness, humor, boundaries, routine]
+      properties:
+        closeness: {type: number, minimum: 0, maximum: 1, description: 亲近度（对对方的熟络程度）}
+        initiative: {type: number, minimum: 0, maximum: 1, description: 主动度（主动开启话题的程度）}
+        stability: {type: number, minimum: 0, maximum: 1, description: 情绪稳定（情绪与态度的稳定程度）}
+        expressiveness: {type: number, minimum: 0, maximum: 1, description: 表达能力（话多、使用表情与语气词的程度）}
+        humor: {type: number, minimum: 0, maximum: 1, description: 幽默感（开玩笑、自嘲的频率）}
+        boundaries: {type: number, minimum: 0, maximum: 1, description: 边界感（保持距离、拒绝越界的程度）}
+        routine: {type: number, minimum: 0, maximum: 1, description: 生活规律（作息与回复节奏的固定程度）}
+    PersonaView:
+      type: object
+      required: [name, tone, rhythm, catchphrases, summary, topics, quirks, dims, dim_labels, source_version]
+      properties:
+        name: {type: string}
+        tone: {type: string}
+        rhythm: {type: string}
+        catchphrases: {type: array, items: {type: string}, maxItems: 5}
+        summary: {type: string}
+        topics: {type: array, items: {type: string}, maxItems: 6}
+        quirks: {type: array, items: {type: string}, maxItems: 5}
+        dims: {$ref: '#/components/schemas/PersonaDims'}
+        dim_labels:
+          type: object
+          additionalProperties: {type: string}
+          description: 七维中文标签映射（与 dims 键一一对应）
+        source_version: {type: string, description: '人格来源版本，如 immortal-skill-7d-v1'}
     DistillationStatus:
       type: string
       enum: [pending, running, succeeded, failed]
@@ -3294,6 +3492,7 @@ components:
       type: object
       properties:
         mode: {type: string, enum: [preview, apply], default: preview}
+        force: {type: boolean, default: false, description: 强制立即重新蒸馏（取消防抖中的自动任务）}
     ApplyDistillationRequest:
       type: object
       properties:
@@ -3307,13 +3506,22 @@ components:
         requested_by: {type: string, format: uuid}
         mode: {type: string, enum: [preview, apply]}
         status: {$ref: '#/components/schemas/DistillationStatus'}
+        trigger_source: {type: string, enum: [manual, auto], description: 'manual=接口手动触发；auto=新消息去抖自动触发'}
         message_count: {type: integer, description: 参与蒸馏的 impersonation 文字消息条数}
-        result_persona: {type: [string, 'null'], maxLength: 4000}
-        error_code: {type: [string, 'null']}
+        result_persona: {type: [string, 'null'], maxLength: 4000, description: '成功时为七维人格 JSON 文本（Persona）；失败为 null'}
+        persona:
+          description: 由 `result_persona` 解析出的结构化七维人格（含 dims 数值 + dim_labels + summary + catchphrases + topics + quirks + source_version）；失败/旧纯文本结果为 null
+          oneOf:
+            - {$ref: '#/components/schemas/PersonaView'}
+            - {type: 'null'}
+        provider: {type: [string, 'null'], description: 使用的 BYOK provider 名称}
+        model: {type: [string, 'null'], description: 使用的模型名称}
+        attempt_count: {type: integer, minimum: 0, description: 模型调用尝试次数（脏输出重试递增）}
+        error_code: {type: [string, 'null'], description: 'ai_not_configured / invalid_output / llm_timeout / llm_rate_limited / llm_auth_failed / llm_error / insufficient_impersonation_samples / virtual_contact_deleted'}
         applied_at: {type: [string, 'null'], format: date-time}
         created_at: {type: string, format: date-time}
         started_at: {type: [string, 'null'], format: date-time}
-        finished_at: {type: [string, 'null'], format: date-time}
+        finished_at: {type: [string, 'null'], format: date-time, description: 完成时间（更新时间）}
     DistillationListResponse:
       type: object
       required: [items, has_more]

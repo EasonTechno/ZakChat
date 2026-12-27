@@ -134,6 +134,16 @@ pub async fn build_vc_view(
         } else {
             None
         },
+        distilled_persona_data: if is_owner {
+            vc.distilled_persona
+                .as_deref()
+                .and_then(|raw| {
+                    crate::models::persona::parse_stored_persona(raw, &user.display_name)
+                })
+                .map(|p| crate::models::persona::PersonaView::from(&p))
+        } else {
+            None
+        },
         tagline: vc.tagline.clone(),
         greeting: vc.greeting.clone(),
         group_reply_mode: vc.group_reply_mode,
@@ -1196,6 +1206,16 @@ pub async fn create_distillation(
             "已有进行中的蒸馏任务",
         ));
     }
+    // A manual distillation request supersedes any pending debounced auto job
+    // (the samples it would have used are already being distilled now);
+    // `force=true` is accepted for clients that want to explicitly force a
+    // fresh run with the latest samples.
+    let _force = req.force.unwrap_or(false);
+    let _ = state
+        .repos
+        .virtual_contacts
+        .delete_distill_job(contact_id)
+        .await;
     let messages = state
         .repos
         .messages
@@ -1214,8 +1234,16 @@ pub async fn create_distillation(
         ));
     }
     let now = Utc::now();
-    // P2: async state machine pending -> running -> succeeded/failed, executed
-    // by `DistillationWorker` (see workers/distillation_worker.rs). Samples are
+    let sample_texts: Vec<String> = messages
+        .iter()
+        .filter_map(|m| m.content.as_deref().map(str::trim))
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    let sample_hash = crate::services::persona::sample_hash(&sample_texts);
+    // Async state machine pending -> running -> succeeded/failed, executed by
+    // `DistillationWorker` (see workers/distillation_worker.rs) using the
+    // owner's BYOK key + immortal-skill 7-dimension JSON schema. Samples are
     // only `source='impersonation'` text messages sent by the owner as the
     // virtual contact — AI replies and friend messages are never read.
     let distillation = PersonaDistillation {
@@ -1225,7 +1253,7 @@ pub async fn create_distillation(
         mode: mode.clone(),
         status: DistillationStatus::Pending,
         message_count: messages.len() as i32,
-        sample_hash: None,
+        sample_hash: Some(sample_hash),
         result_persona: None,
         error_code: None,
         applied_at: None,
@@ -1233,6 +1261,10 @@ pub async fn create_distillation(
         created_at: now,
         started_at: None,
         finished_at: None,
+        trigger_source: "manual".to_string(),
+        provider: None,
+        model: None,
+        attempt_count: 0,
     };
     let saved = state
         .repos

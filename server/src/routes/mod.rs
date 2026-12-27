@@ -60,6 +60,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/me", get(handlers::get_me).patch(handlers::update_me))
         .route("/me/password", put(handlers::change_password))
         .route(
+            "/me/ai-config",
+            get(handlers::get_ai_config)
+                .put(handlers::put_ai_config)
+                .delete(handlers::delete_ai_config),
+        )
+        .route("/me/ai-config/test", post(handlers::test_ai_config))
+        .route("/ai/suggestions", post(handlers::ai_suggestions))
+        .route(
             "/me/devices/{device_id}",
             put(handlers::update_device).delete(handlers::delete_device),
         )

@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
+use crate::models::ai::UserAiSetting;
 use crate::models::attachment::Attachment;
 use crate::models::conversation::{Conversation, ConversationMember, ConversationType};
 use crate::models::email_code::{EmailCode, EmailCodePurpose};
@@ -54,6 +55,8 @@ struct MemoryData {
     sync_events: Vec<SyncEvent>,
     next_sync_event_id: i64,
     email_codes: Vec<EmailCode>,
+    ai_settings: Vec<UserAiSetting>,
+    distill_jobs: Vec<PersonaDistillJob>,
 }
 
 impl MemoryData {
@@ -115,7 +118,8 @@ pub fn memory_repos() -> Repos {
         virtual_contacts: Arc::new(MemoryVirtualContactRepo(store.clone())),
         sync: Arc::new(MemorySyncRepo(store.clone())),
         groups: Arc::new(MemoryGroupRepo(store.clone())),
-        email_codes: Arc::new(MemoryEmailCodeRepo(store)),
+        email_codes: Arc::new(MemoryEmailCodeRepo(store.clone())),
+        ai_settings: Arc::new(MemoryAiSettingsRepo(store)),
     }
 }
 
@@ -129,6 +133,41 @@ pub struct MemoryVirtualContactRepo(MemoryStore);
 pub struct MemorySyncRepo(MemoryStore);
 pub struct MemoryGroupRepo(MemoryStore);
 pub struct MemoryEmailCodeRepo(MemoryStore);
+pub struct MemoryAiSettingsRepo(MemoryStore);
+
+#[async_trait]
+impl UserAiSettingsRepo for MemoryAiSettingsRepo {
+    async fn find_ai_setting(&self, user_id: Uuid) -> AppResult<Option<UserAiSetting>> {
+        self.0.with(|db| {
+            Ok(db
+                .ai_settings
+                .iter()
+                .find(|s| s.user_id == user_id)
+                .cloned())
+        })
+    }
+    async fn upsert_ai_setting(&self, setting: UserAiSetting) -> AppResult<UserAiSetting> {
+        self.0.with(|db| {
+            if let Some(existing) = db
+                .ai_settings
+                .iter_mut()
+                .find(|s| s.user_id == setting.user_id)
+            {
+                *existing = setting.clone();
+            } else {
+                db.ai_settings.push(setting.clone());
+            }
+            Ok(setting)
+        })
+    }
+    async fn delete_ai_setting(&self, user_id: Uuid) -> AppResult<bool> {
+        self.0.with(|db| {
+            let before = db.ai_settings.len();
+            db.ai_settings.retain(|s| s.user_id != user_id);
+            Ok(db.ai_settings.len() < before)
+        })
+    }
+}
 
 #[async_trait]
 impl UserRepo for MemoryUserRepo {
@@ -1893,6 +1932,55 @@ impl VirtualContactRepo for MemoryVirtualContactRepo {
             };
             *existing = distillation;
             Ok(Some(existing.clone()))
+        })
+    }
+    async fn upsert_distill_job(&self, job: PersonaDistillJob) -> AppResult<PersonaDistillJob> {
+        self.0.with(|db| {
+            if let Some(existing) = db
+                .distill_jobs
+                .iter_mut()
+                .find(|j| j.contact_id == job.contact_id)
+            {
+                *existing = job.clone();
+            } else {
+                db.distill_jobs.push(job.clone());
+            }
+            Ok(job)
+        })
+    }
+    async fn claim_due_distill_jobs(
+        &self,
+        limit: i64,
+        now: DateTime<Utc>,
+    ) -> AppResult<Vec<PersonaDistillJob>> {
+        self.0.with(|db| {
+            let mut indices: Vec<usize> = db
+                .distill_jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| j.due_at <= now)
+                .map(|(i, _)| i)
+                .collect();
+            indices.sort_by_key(|i| (db.distill_jobs[*i].due_at, db.distill_jobs[*i].contact_id));
+            let limit = limit.max(0) as usize;
+            if indices.len() > limit {
+                let _ = indices.split_off(limit);
+            }
+            let mut claimed = Vec::new();
+            let mut removed = Vec::new();
+            for i in indices {
+                removed.push(db.distill_jobs[i].contact_id);
+                claimed.push(db.distill_jobs[i].clone());
+            }
+            db.distill_jobs.retain(|j| !removed.contains(&j.contact_id));
+            Ok(claimed)
+        })
+    }
+    async fn delete_distill_job(&self, contact_id: Uuid) -> AppResult<bool> {
+        self.0.with(|db| {
+            let before = db.distill_jobs.len();
+            db.distill_jobs.retain(|j| j.contact_id != contact_id);
+            Ok(db.distill_jobs.len() < before)
         })
     }
     async fn insert_trigger(&self, trigger: VcTrigger) -> AppResult<VcTrigger> {

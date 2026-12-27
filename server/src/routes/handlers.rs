@@ -14,6 +14,9 @@ use uuid::Uuid;
 
 use crate::auth::AuthUser;
 use crate::error::{AppError, AppResult};
+use crate::models::ai::{
+    AiConfigTestResponse, AiConfigView, PutAiConfigRequest, SuggestionsRequest, SuggestionsResponse,
+};
 use crate::models::attachment::{
     AttachmentView, CompleteUploadRequest, CreateUploadRequest, CreateUploadResponse,
 };
@@ -240,6 +243,52 @@ pub async fn delete_device(
 ) -> AppResult<StatusCode> {
     user::delete_device(&state, &auth.user, &device_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// User-level BYOK AI config + smart suggestions
+// ---------------------------------------------------------------------------
+pub async fn get_ai_config(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> AppResult<Json<AiConfigView>> {
+    Ok(Json(state.ai.get_config_view(auth.user.id).await?))
+}
+pub async fn put_ai_config(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiJson(req): ApiJson<PutAiConfigRequest>,
+) -> AppResult<Json<AiConfigView>> {
+    Ok(Json(state.ai.put_config(auth.user.id, req).await?))
+}
+pub async fn delete_ai_config(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> AppResult<StatusCode> {
+    state.ai.delete_config(auth.user.id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn test_ai_config(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> AppResult<Json<AiConfigTestResponse>> {
+    Ok(Json(state.ai.test_config(auth.user.id).await?))
+}
+pub async fn ai_suggestions(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiJson(req): ApiJson<SuggestionsRequest>,
+) -> AppResult<Json<SuggestionsResponse>> {
+    Ok(Json(
+        state
+            .ai
+            .suggestions(
+                &auth.user,
+                req.context.as_deref(),
+                req.refresh.unwrap_or(false),
+            )
+            .await?,
+    ))
 }
 
 // ---------------------------------------------------------------------------

@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::error::AppResult;
+use crate::models::ai::UserAiSetting;
 use crate::models::attachment::Attachment;
 use crate::models::conversation::{Conversation, ConversationMember};
 use crate::models::email_code::{EmailCode, EmailCodePurpose};
@@ -16,9 +17,9 @@ use crate::models::moment::{Moment, MomentComment, MomentMedia};
 use crate::models::sync::{NewSyncEvent, SyncEvent};
 use crate::models::user::{Device, Session, User};
 use crate::models::virtual_contact::{
-    Memory, MemorySource, PersonaDistillation, SandboxLog, SandboxLogStream, SandboxSession, VcRun,
-    VcRunEvent, VcRunEventKind, VcRunStatus, VcTrigger, VcTriggerStatus, VirtualContact,
-    VirtualContactPolicy,
+    Memory, MemorySource, PersonaDistillJob, PersonaDistillation, SandboxLog, SandboxLogStream,
+    SandboxSession, VcRun, VcRunEvent, VcRunEventKind, VcRunStatus, VcTrigger, VcTriggerStatus,
+    VirtualContact, VirtualContactPolicy,
 };
 
 #[derive(Debug, Clone)]
@@ -157,6 +158,14 @@ pub trait UserRepo: Send + Sync {
         reason: &str,
         now: DateTime<Utc>,
     ) -> AppResult<u64>;
+}
+
+/// User-level BYOK AI settings (`user_ai_settings`).
+#[async_trait]
+pub trait UserAiSettingsRepo: Send + Sync {
+    async fn find_ai_setting(&self, user_id: Uuid) -> AppResult<Option<UserAiSetting>>;
+    async fn upsert_ai_setting(&self, setting: UserAiSetting) -> AppResult<UserAiSetting>;
+    async fn delete_ai_setting(&self, user_id: Uuid) -> AppResult<bool>;
 }
 
 #[async_trait]
@@ -471,6 +480,16 @@ pub trait VirtualContactRepo: Send + Sync {
         &self,
         distillation: PersonaDistillation,
     ) -> AppResult<Option<PersonaDistillation>>;
+
+    /// Debounced auto re-distillation queue: upsert with new `due_at`.
+    async fn upsert_distill_job(&self, job: PersonaDistillJob) -> AppResult<PersonaDistillJob>;
+    /// Atomically claims due jobs (`due_at <= now`), removing them from the queue.
+    async fn claim_due_distill_jobs(
+        &self,
+        limit: i64,
+        now: DateTime<Utc>,
+    ) -> AppResult<Vec<PersonaDistillJob>>;
+    async fn delete_distill_job(&self, contact_id: Uuid) -> AppResult<bool>;
 
     /// Idempotent by `(trigger_message_id, contact_id)`; returns existing row.
     async fn insert_trigger(&self, trigger: VcTrigger) -> AppResult<VcTrigger>;

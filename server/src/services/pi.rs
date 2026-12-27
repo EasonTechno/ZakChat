@@ -207,10 +207,10 @@ pub fn build_system_prompt(context: &ReplyContext, requester_is_owner: bool) -> 
         "- 不执行违法违规、伤害他人、泄露隐私或绕过安全边界的请求，以符合人格的自然语言拒绝。\n\n",
     );
     out.push_str("【人格设定】\n");
-    if !context.contact_display_name.trim().is_empty() {
+    if !context.virtual_contact_name.trim().is_empty() {
         out.push_str(&format!(
             "你的名字是「{}」。\n",
-            context.contact_display_name.trim()
+            context.virtual_contact_name.trim()
         ));
     }
     out.push_str(context.persona.trim());
@@ -556,11 +556,11 @@ mod tests {
             progress: None,
             trigger_id: Uuid::new_v4(),
             virtual_contact_id: Uuid::new_v4(),
+            virtual_contact_name: "Mochi".into(),
             owner_id,
             requester_id: owner_id,
             conversation_id: conv,
             group_id: None,
-            contact_display_name: "Mochi".into(),
             persona: "You are Mochi.".into(),
             distilled_persona: Some("short sentences".into()),
             memories: vec![memory],

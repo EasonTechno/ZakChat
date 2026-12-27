@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/EasonTechno/ZakChat/releases/download/v0.1.2/ZakChat-0.1.2-release.apk"><b>下载 v0.1.2 APK</b></a>
+  <a href="https://github.com/EasonTechno/ZakChat/releases/download/v0.1.3/ZakChat-0.1.3-release.apk"><b>下载 v0.1.3 APK</b></a>
   &nbsp;·&nbsp;
   <a href="https://82.156.99.214/healthz">服务状态</a>
   &nbsp;·&nbsp;
@@ -13,11 +13,11 @@
 </p>
 
 <p align="center">
-  <img src="assets/screens-1.png" alt="ZakChat 0.1.2 真实截图：首页、朋友圈、外观" width="100%" />
+  <img src="assets/screens-1.png" alt="ZakChat 0.1.3 真实截图：主页五卡堆叠、资料页五连击、控制面板" width="100%" />
 </p>
 
 <p align="center">
-  <img src="assets/screens-2.png" alt="ZakChat 0.1.2 真实截图：登录、新的朋友、聊天" width="100%" />
+  <img src="assets/screens-2.png" alt="ZakChat 0.1.3 真实截图：消息真实头像、群聊、虚拟联系人" width="100%" />
 </p>
 
 <p align="center"><sub><b>产品矩阵</b> · <b>ZakChat</b> · <a href="https://github.com/EasonTechno/ZakMusic">ZakMusic</a> · <a href="https://github.com/EasonTechno/ZakTodo">ZakTodo</a> · <a href="https://github.com/EasonTechno/LinkerFrame">LinkerFrame</a> · <a href="https://github.com/EasonTechno/USACO-AKer">USACO AKer</a> · <a href="https://github.com/EasonTechno/USACO-Cert">USACO Cert</a></sub></p>
@@ -29,7 +29,7 @@
 
 - **Android**：Kotlin 2.3 · Jetpack Compose · mochi-compose 0.7.1 · SQLite 本地优先 · Coil
 - **服务端**：Rust 1.85 · Axum · PostgreSQL 16 · Redis · MinIO/S3 · WebSocket
-- **0.1.2 更新**：ZakID 登录、注册流程优化、iOS 配色与液态玻璃外观、虚拟联系人审批 / POV 代发、好友申请、朋友圈刷新修复
+- **0.1.3 更新**：修复聊天页液态玻璃闪退；主页五卡堆叠 / 展开；虚拟联系人资料页五连击进入控制面板；他人资料只读；群聊真实头像堆叠；POV 代发修复
 - **文档**：[`app/README.md`](app/README.md) · [`server/README.md`](server/README.md) · [`infra/README.md`](infra/README.md) · [`docs/`](docs/)
 
 ```bash

@@ -1,17 +1,22 @@
 package com.zakchat.android.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -22,7 +27,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.data.model.Conversation
@@ -125,6 +133,34 @@ fun HomeTab(
     val todayStart = remember { startOfTodayMillis() }
     val dateLabel = remember { SimpleDateFormat("M月d日 EEEE", Locale.CHINA).format(Date()) }
     var expanded by rememberSaveable { mutableStateOf(false) }
+    val scrollState = rememberScrollState()
+    // 收起回堆叠态时回到页顶，配合下方禁滚确保卡堆始终完整可见
+    LaunchedEffect(expanded) {
+        if (!expanded && scrollState.value != 0) scrollState.animateScrollTo(0)
+    }
+    // 堆叠态禁止页面滚动：任何方向的拖动都在 Initial 阶段被拦截消费，由卡堆手势接管；
+    // 展开后的铺开列表模式不挂拦截器，正常滚动。
+    val scrollBlockModifier = if (!expanded) {
+        Modifier.pointerInput(Unit) {
+            val slop = viewConfiguration.touchSlop
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val pointerId = down.id
+                var total = Offset.Zero
+                var exceeded = false
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                    if (!change.pressed) break
+                    total += change.position - change.previousPosition
+                    if (!exceeded && total.getDistance() > slop) exceeded = true
+                    if (exceeded) event.changes.forEach { it.consume() }
+                }
+            }
+        }
+    } else {
+        Modifier
+    }
 
     fun conversationTitle(conv: Conversation): String = when (conv.kind) {
         ConversationKind.Group -> groups.firstOrNull { it.id == conv.groupId }?.name ?: conv.title
@@ -314,6 +350,8 @@ fun HomeTab(
     MochiLargeTitleScaffold(
         title = "主页",
         subtitle = dateLabel,
+        modifier = Modifier.fillMaxSize().then(scrollBlockModifier),
+        scrollState = scrollState,
         actions = {
             MochiBarIconButton(onClick = { expanded = !expanded }) {
                 MochiLucideIcon(

@@ -275,7 +275,8 @@ fun MainTabsScreen() {
         )
     }
 
-    MochiTabScaffold(items = tabs, state = tabState) { page ->
+    // 底栏常驻：主页展开列表可滚动后若底栏随滚动收起，收起回堆叠态（禁滚）时无法再通过滚动唤回底栏
+    MochiTabScaffold(items = tabs, state = tabState, collapseOnScroll = false) { page ->
         when (page) {
             0 -> HomeTab(
                 onOpenChats = {

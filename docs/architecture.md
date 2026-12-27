@@ -74,7 +74,7 @@ ZakChat/
 │   │   ├── sync/                      # SyncEngine：bootstrap/events 拉取/应用
 │   │   └── ui/                        # MochiTheme 根、通用 mochi 组合、格式化
 │   ├── feature/
-│   │   ├── auth/  chats/  chat/  contacts/  groups/  moments/
+│   │   ├── auth/  home/  chats/  chat/  contacts/  groups/  moments/
 │   │   ├── virtual/                   # 创建、控制面板、代发、记忆、日志、沙箱
 │   │   ├── profile/  settings/  media/
 │   │   └── showcase/                  # P1 组件 showcase（逐组件实机演示）
@@ -110,16 +110,17 @@ ZakChat/
 |---|---|---|
 | ADR-001 | Monorepo：`app/`（Kotlin Compose）+ `server/`（Rust axum）+ `infra/` + `docs/` | 已接受 |
 | ADR-002 | 服务端技术栈：Rust + axum + sqlx + PostgreSQL 16（pgvector）+ Redis 7 + S3 兼容存储（MinIO） | 已接受 |
-| ADR-003 | 实时通信：采用方案 A（MobileIMSDK Android SDK + Java/Netty sidecar），但**仅限定为 S2C 推送/唤醒通道** | 已接受（附回退条件） |
+| ADR-003 | 实时通信：采用方案 A（MobileIMSDK Android SDK + Java/Netty sidecar），但**仅限定为 S2C 推送/唤醒通道** | 已接受（owner 2026-12-26 确认方案 A；附回退条件） |
 | ADR-004 | 消息真相源与同步：REST 写入 + `sync_events` 事务外箱 + 游标增量拉取；推送只是唤醒/快路径 | 已接受 |
 | ADR-005 | 多端：设备级 `im_user_id`（`u<uid32>d<dev12>`），同账号多设备不互踢；同设备重登互踢 | 已接受 |
 | ADR-006 | 虚拟联系人触发与执行：Postgres 触发器表 + Redis Stream + 每联系人串行 + 防抖合并 + `client_msg_id=run_id` 幂等写回 | 已接受 |
-| ADR-007 | 沙箱隔离：每联系人独立 Docker 容器；`internal` 网络 + 白名单代理；密钥只留 `sandbox-gateway`；`allowTools` 双重执行 | 已接受 |
+| ADR-007 | 沙箱隔离：每联系人独立 Docker 容器；`internal` 网络 + 白名单代理；密钥只留 `sandbox-gateway`；`allowTools` 双重执行；Pi 运行时 = 现成 agent CLI（P2 选型，P1 冻结适配器契约） | 已接受（owner 2026-12-26 确认运行时方向） |
 | ADR-008 | 记忆与人格：全局唯一 `memories`（来源枚举）+ pgvector 检索；蒸馏只读 `source='impersonation'` | 已接受 |
 | ADR-009 | 媒体：私有 S3 桶 + 预签名 PUT/GET；附件状态机 `pending → ready → deleted` | 已接受 |
-| ADR-010 | Android 客户端：单 Activity Compose + mochi 100% UI + Room + Outbox + `RealtimeTransport` 抽象 | 已接受 |
+| ADR-010 | Android 客户端：单 Activity Compose + mochi 100% UI + Room + Outbox + `RealtimeTransport` 抽象 + Coil 仅作非 UI 图片加载基础设施 | 已接受（Coil 于 2026-12-26 获 owner 批准） |
 | ADR-011 | 鉴权：JWT access 15m + 不透明 refresh 30d（轮换 + 重用检测）+ IM token 共享密钥验签 | 已接受 |
 | ADR-012 | 可观测与运维：tracing JSON、Prometheus 指标、请求 ID、每日备份、单机 compose | 已接受 |
+| ADR-013 | 图片编辑器（mochi 缺口 G1）：mochi 外壳控件 + 自写 Compose Canvas 编辑画布，作为**唯一特批豁免**，严格限定在 `app/feature/media/editor/canvas/` | 已接受（owner 2026-12-26 确认方案 C） |
 
 ### ADR-001：Monorepo 结构
 
@@ -150,7 +151,7 @@ ZakChat/
 
 #### 推荐结论
 
-**采用方案 A（MobileIMSDK Android SDK + Java/Netty sidecar），但限定为「只读的实时通知通道」**：
+**采用方案 A（MobileIMSDK Android SDK + Java/Netty sidecar），但限定为「只读的实时通知通道」**。**owner 已于 2026-12-26 确认方案 A**（版本锁定开源版 v6.4，Apache-2.0；TCP TLS/端口细节仍待定，见 `spec.md` §14.2）：
 
 1. **发送不走 IM SDK**：所有业务写操作（发消息、已读、加好友、建群、朋友圈、虚拟联系人命令）只走 Rust REST `/api/v1/*`。客户端登录 IM 后不再调用 `LocalDataSender.sendCommonData` 发业务消息；服务端不实现 `onTransferMessage4C2C` 业务转发（保留默认日志/拒绝即可），`onTransferMessage4C2S` 仅处理内置协议与可选 ping。
 2. **S2C 只推「信封」**：Rust `RealtimePublisher` 把 `SyncEvent` 封装为 `RealtimeEnvelope` JSON（`v/event_id/type/ts/data`），经内部 HTTP `POST /internal/push` 交给 sidecar；sidecar 调用 `LocalSendHelper.sendData(im_user_id, envelopeJson, QoS=true, typeu=1001, observer)` 发往该设备。在线则客户端 `ChatMessageEvent.onRecieveMessage` 收到并立即触发 `/sync/events` 拉取（快路径可直接插入 `data.message`，但不推进游标）。
@@ -385,7 +386,7 @@ sequenceDiagram
 
 ### ADR-010：Android 客户端
 
-- **决策**：单 Activity + `MochiTheme` + `MochiNavHost`（`mochi-nav-typed` 类型安全路由）；UI 100% mochi 组件（`mochi-compose` + `mochi-icons` + `mochi-markdown` 等官方模块）；状态：ViewModel + StateFlow + Repository；本地：Room（缓存/Outbox/同步游标）+ DataStore（token/device_id）；网络：OkHttp + Retrofit + kotlinx.serialization；实时：`RealtimeTransport` 接口，默认 `MobileImSdkTransport` 包装 `MobileIMSDK4a_tcp`；后台：WorkManager 做 outbox 重试、sync 追赶、媒体续传；图片解码/加载用 Coil（**非 UI 组件库**，待 owner 在 `mochi-components.md` §5 确认）。
+- **决策**：单 Activity + `MochiTheme` + `MochiNavHost`（`mochi-nav-typed` 类型安全路由）；UI 100% mochi 组件（`mochi-compose` + `mochi-icons` + `mochi-markdown` 等官方模块），**唯一例外**是图片编辑器的 Compose Canvas 画布（ADR-013）；状态：ViewModel + StateFlow + Repository；本地：Room（缓存/Outbox/同步游标）+ DataStore（token/device_id）；网络：OkHttp + Retrofit + kotlinx.serialization；实时：`RealtimeTransport` 接口，默认 `MobileImSdkTransport` 包装 `MobileIMSDK4a_tcp`；后台：WorkManager 做 outbox 重试、sync 追赶、媒体续传；图片解码/加载用 Coil（**仅非 UI 基础设施**：下载/解码/缓存为 `ImageBitmap`/`Painter`，展示一律走 mochi 内容槽；owner 2026-12-26 已批准，见 `mochi-components.md` §6 G2）。**默认液态玻璃（owner 2026-12-26）**：根 `MochiTheme(materials = mochiGlassMaterials(...))` 默认开启；仅当 `core/ui` 一处运行时检测到模拟器 SwiftShader（`Build` 字段 + `GL_RENDERER` 含 `SwiftShader`）不可用时启动阶段回退为 `MochiMaterials()` 并记录日志，真机始终保持液态玻璃；页面内禁止外观/玻璃分支；debug 可用 `BuildConfig` 覆盖 auto/on/off。**导航结构（owner 2026-12-26）**：底部 4 Tab = 主页（AI 建议五卡，规则聚合，无新后端接口，空态兜底，无演示数据）/ 消息（聊天 + 联系人合并，标题栏下 `MochiSegmentedControl`/`MochiTabRow` 切换）/ 朋友圈 / 我的。
 - **理由**：mochi 自身基于 Compose/AndroidX，需要 compileSdk 36 / minSdk 23 / Kotlin 2.3；单 Activity 便于 mochi 导航过渡与共享工具栏；Room 缓存是 local-first 的基础。
 - **模块约束**：`feature/*` 只能依赖 `core/*`；`core/ui` 封装 mochi 主题与通用组合；任何 `androidx.compose.material3.*` 控件引入会被 CI 静态检查（grep）拦截；mochi lint（`./gradlew :app:lint`）纳入门禁。
 - **UI 质量基线**：所有页面以 mochi 官方 demo app（`mochi-showcase` / `example` 页与官方 demo APK，参考 `MochiAppStarter.kt` 与 `example/.../demo/pages/*`）为效果与动效基准；优先复用官方 demo 的组件组合与主题/材质接线（`MochiTheme` + `ProvideMochiOverscroll` + `rememberMochiNavigator`/`MochiNavHost` + `mochiEnableEdgeToEdge()`），逐页对照验收，详见 `mochi-components.md`。
@@ -399,6 +400,19 @@ sequenceDiagram
 
 - **决策**：`tracing` + `tracing-subscriber` JSON 日志到 stdout；`tower-http` `TraceLayer` 生成/透传 `X-Request-Id`；`/metrics`（Prometheus，仅内网）暴露 `http_requests_total`、`http_request_duration_seconds`、`ws_connections`、`sync_events_total`、`vc_triggers_total{status}`、`vc_runs_total{status}`、`vc_run_duration_seconds`、`sandbox_sessions_active`、`sandbox_start_duration_seconds`、`llm_tokens_total{kind}`、`push_total{provider,result}`；`/healthz`（进程存活）与 `/readyz`（DB/Redis 可用）；每日 `pg_dump` + MinIO 版本化；日志驱动轮转。
 - **监控栈**：`infra/docker-compose.yml` 默认不部署 Prometheus/Grafana（单机省内存），提供 `observability` profile 可选启用；P3 至少保证指标端点可抓取。
+
+### ADR-013：图片编辑器（mochi 缺口 G1，唯一特批豁免）
+
+- **背景**：mochi-compose 0.7.1 不含图片编辑组件（裁剪/旋转/滤镜/涂鸦）；owner 于 2026-12-26 决策采用方案 C。
+- **决策**：图片编辑器采用「**mochi 外壳控件 + 自写 Compose Canvas 编辑画布**」：
+  - 外壳 100% 使用 mochi 发布组件：`MochiToolbarScaffold`/`MochiTitleBar`、`MochiBottomToolbar`/`MochiBarGroup`/`MochiBarButton`/`MochiBarIconButton`、`MochiSegmentedControl`、`MochiChipGroup`/`MochiChip`、`MochiSlider`/`MochiIntensitySlider`、`MochiColorPickerSheet`、`MochiLoadingButton`、`MochiDialog`、`MochiToastHost`、`MochiActivityIndicator`；颜色/形状/文字样式/触感取 `MochiTheme`。
+  - 自写范围**仅限** `app/feature/media/editor/canvas/` 包：`EditorCanvas`（裁剪框、涂鸦笔迹、预览合成，Compose `Canvas` + 手势）与 `EditorBitmapOps`（纯 Kotlin/Android `Bitmap` 位图运算：裁剪、90° 旋转、翻转、滤镜栅格化、涂鸦栅格化、EXIF 方向归一/剥离、降采样与导出）。
+  - 其它任何包/页面**不得**出现自写可复用 UI 组件；不得引入第三方图片编辑库。
+  - 入口：聊天附件预览、朋友圈发布已选图、头像选择（详见 `spec.md` §8.3、`mochi-components.md` §3.1）。
+  - 数据流：Photo Picker/文件选择器 URI → 解码降采样到编辑分辨率 `Bitmap` → `EditorCanvas` 非破坏性编辑 → 导出新临时文件（长边 ≤ 2560、≤ 20MiB、剥离 GPS EXIF）→ 统一 `POST /media/uploads` 上传；原图不被覆盖、取消不产生附件。
+- **CI 门禁**：UI 策略脚本只对 `app/feature/media/editor/canvas/` 放行自写 Canvas/位图代码；其它路径检测到自写可复用 `@Composable` 控件或白名单外 UI 库依赖即失败；依赖清单中不得出现图片编辑 SDK。
+- **理由**：满足 owner「App 内图片编辑（裁剪/旋转/滤镜/涂鸦）」需求，同时把自写 UI 面积压到最小且可审计；外壳交互与视觉仍与官方 demo 一致。
+- **后果**：`core/ui` 不新增通用自绘控件；`feature/media` 内的编辑器实现被限制在单一包内，测试（bitmap ops 单测 + UI 测试 + 官方 demo 外壳对照）覆盖；`showcase` 不收录 Canvas 画布（非 mochi 组件）。
 
 ## 5. 云端数据 + 本地缓存同步策略（local-first）
 
@@ -486,7 +500,7 @@ sequenceDiagram
 | `zakchat-worker`（vc 模块） | 消费触发、防抖合并、加锁、Run 编排、调沙箱、写事件/消息、重试；清理任务；兜底扫表补投。 |
 | Sandbox Orchestrator（worker 内） | 通过 Docker API（unix socket）管理容器/卷/exec/日志采集；维护 `sandbox_sessions`；空闲回收；生成 `SANDBOX_TOKEN`。 |
 | `sandbox-gateway`（Rust 服务，`server/crates/zakchat-gateway` 或独立 bin） | ① `/internal/sandbox/v1/llm/chat`：验签沙箱 JWT、校验 `allow_tools` 与工具白名单、注入模型密钥、转发 LLM（OpenAI 兼容）、统计 tokens、限流与预算；② `/internal/sandbox/v1/http/fetch` + 内嵌 HTTP 代理 `:3128`（CONNECT 白名单）；③ 内部服务调用 `/internal/llm/complete`（供记忆抽取/蒸馏使用，服务 token 鉴权）；④ 健康检查。 |
-| Pi runtime（沙箱内） | 读取 `RunRequest` JSON（stdin 或 `POST /run`），执行 agent 循环：调用网关 LLM、按 `tools[]` 执行工具、输出 NDJSON 事件流（stdout）与最终 `final`。 |
+| Pi runtime（沙箱内） | **现成 agent CLI**（owner 已决策 2026-12-26；具体 CLI 选型 P2 确定，P1 冻结本接口并以 fake runtime 跑通链路），由 `pi-runtime` 适配器封装：读取 `RunRequest` JSON（stdin 或 `POST /run`），执行 agent 循环（经 `GATEWAY_URL` 调网关 LLM、按 `tools[]` 执行工具），输出 NDJSON 事件流（stdout）与最终 `final`。CLI 不得使用自带 API key 或直连公网。 |
 
 ### 6.2 触发与 Run 流水线（伪代码）
 
@@ -545,7 +559,7 @@ Worker 处理单条触发：
 
 ### 6.3 沙箱编排细节
 
-- **镜像**：`zakchat/sandbox-pi:<git-sha>` 由 `infra/sandbox/Dockerfile` 构建；基础镜像 `debian:bookworm-slim`（非 root 用户 `pi` uid 10001）；内置 `pi`（Pi 运行时，待 owner 确认，见 `spec.md` §14）、`bash`、`curl`、`python3`（可选）、`jq`；安装位置 `/opt/pi`；entrypoint `infra/sandbox/entrypoint.sh` 只做环境变量校验与 `exec /opt/pi/pi --serve`（监听 `0.0.0.0:7070` 供 orchestrator 调用）。
+- **镜像**：`zakchat/sandbox-pi:<git-sha>` 由 `infra/sandbox/Dockerfile` 构建；基础镜像 `debian:bookworm-slim`（非 root 用户 `pi` uid 10001）；内置**现成 agent CLI**（owner 2026-12-26 决策：使用现成 agent CLI；具体选型 P2 确定，由 `pi-runtime` 适配器封装为 `/opt/pi/pi --serve` 形态，P1 用 fake CLI 实现同一契约）、`bash`、`curl`、`python3`（可选）、`jq`；入口 `infra/sandbox/entrypoint.sh` 只做环境变量校验与 `exec /opt/pi/pi --serve`（监听 `0.0.0.0:7070` 供 orchestrator 调用）。适配器层负责把 CLI 的原生输出转换为 `thought`/`tool_call`/`tool_result`/`final` 事件，并强制其 LLM 请求只指向 `GATEWAY_URL`。
 - **每联系人固定配置**：容器名 `zakchat-vc-{contact_id}`；卷 `vc-workspace-{contact_id}:/workspace`；`--label zakchat.vc={contact_id}`；`--label zakchat.managed=true`；`--network zakchat_sandbox`；`--add-host` 不需要（同网络用服务名 `sandbox-gateway`）；环境：`VC_ID`、`RUN_SERVER=0.0.0.0:7070`、`GATEWAY_URL=http://sandbox-gateway:8090`、`HTTPS_PROXY=http://sandbox-gateway:3128`、`HTTP_PROXY=http://sandbox-gateway:3128`、`NO_PROXY=sandbox-gateway,localhost,127.0.0.1`；**不注入** `SANDBOX_TOKEN` 为容器常驻环境（按 Run 通过 orchestrator 的受认证请求头传递，进一步缩小泄露窗口；Pi 接受 `Authorization: Bearer <token>` 调网关）。
 - **沙箱内 `sandbox-gateway` 之外不可达**：`zakchat_sandbox` 网络 `internal: true`，无默认路由到外网；沙箱只能解析 `sandbox-gateway`（Docker 内置 DNS 别名）；`sandbox-gateway` 同时加入 `zakchat_egress`（普通 bridge）获得出网能力。Docker 的 `internal` 网络禁止外部路由，需确保 `sandbox-gateway` 不开启 IP forward 转发（host 上 `iptables` 不做 MASQUERADE 到 sandbox 网段）。
 - **工具执行**：工具在沙箱进程内由 Pi 执行（`bash` 在 `/workspace` 下）、`http_fetch` 与 bash 中的 `curl/wget` 走 `HTTPS_PROXY` 网关代理；`bash` 不设置 `--privileged`、无 sudo；命令级超时由 Pi 控制（默认 20s）。
@@ -739,4 +753,5 @@ PUSH_PROVIDER=log
 ## 8. 演进与未决
 
 - 多机扩展（当单机不足）：`api` 无状态可多副本（Caddy 负载均衡）；`worker` 可按 Streams 消费组水平扩展（`vc:lock:{contact_id}` 已保证串行）；`mobileimsdk-gateway` 需会话粘性/多实例在线表同步（此时考虑切换方案 B，见 ADR-003 回退路径）；`zakchat_sandbox` 改为独立 runner 主机（worker 通过远程 Docker API/mTLS 管理，接口不变）。
-- 与 `spec.md` §14 相同的待确认问题（Pi 运行时、模型供应商、mochi 缺口、推送通道、MobileIMSDK 版本/部署、服务器/域名/证书、注册策略、群规则、数据保留）会直接影响本文件的参数与镜像选择；默认值已在文中标注。Elite 门槛已于 0.1.2 取消。
+- **已确认（owner 2026-12-26）**：MobileIMSDK 方案 A（S2C 唤醒）、沙箱 Pi 运行时使用现成 agent CLI（选型 P2 定，P1 冻结适配器契约）、图片编辑 G1 方案 C（ADR-013）、Coil 仅作非 UI 图片加载基础设施（G2）；**0.1.2**：ZakID 品牌统一（`zak_id`）、取消 Elite 门槛、虚拟联系人好友申请默认 pending + 创建者审批/POV、`auto_accept_friends` 默认策略、朋友圈 feed limit 上限 200。
+- **仍待确认**（同 `spec.md` §14.2，未决时按文中默认值执行）：Pi CLI 具体选型、LLM 供应商与 embedding 维度、mochi 其余缺口（G3/G4/G10 与 G5–G9/G11）、离线推送通道、MobileIMSDK 生产 TLS/端口细节、服务器 82.156.99.214 规格/域名/证书、注册策略、群规则、数据保留；Elite 开通方式已随 0.1.2 取消门槛而关闭。

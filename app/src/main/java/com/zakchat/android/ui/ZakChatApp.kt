@@ -1,0 +1,247 @@
+package com.zakchat.android.ui
+
+import android.os.Build
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import com.zakchat.android.AppGraph
+import com.zakchat.android.data.model.Appearance
+import com.zakchat.android.ui.glue.LocalBrowser
+import com.zakchat.android.ui.glue.LocalGraph
+import com.zakchat.android.ui.glue.LocalNav
+import com.zakchat.android.ui.glue.LocalToast
+import com.zakchat.android.ui.glue.Routes
+import com.zakchat.android.ui.screens.AboutScreen
+import com.zakchat.android.ui.screens.AppearanceScreen
+import com.zakchat.android.ui.screens.ChatScreen
+import com.zakchat.android.ui.screens.ContactProfileScreen
+import com.zakchat.android.ui.screens.FriendRequestsScreen
+import com.zakchat.android.ui.screens.GroupCreateScreen
+import com.zakchat.android.ui.screens.HomeTab
+import com.zakchat.android.ui.screens.ImageEditorScreen
+import com.zakchat.android.ui.screens.MeTab
+import com.zakchat.android.ui.screens.MessagesTab
+import com.zakchat.android.ui.screens.MomentComposeScreen
+import com.zakchat.android.ui.screens.MomentsTab
+import com.zakchat.android.ui.screens.NotificationsScreen
+import com.zakchat.android.ui.screens.ProfileEditScreen
+import com.zakchat.android.ui.screens.ServerConfigScreen
+import com.zakchat.android.ui.screens.ShowcaseScreen
+import com.zakchat.android.ui.screens.StorageScreen
+import com.zakchat.android.ui.screens.VirtualContactCreateScreen
+import com.zakchat.android.ui.screens.VirtualContactProfileScreen
+import com.zakchat.android.ui.screens.VirtualControlPanelScreen
+import com.zakchat.android.ui.screens.VirtualSandboxScreen
+import com.zakchat.android.ui.screens.VirtualUnlockScreen
+import kotlinx.collections.immutable.persistentListOf
+import ui.feice.mochi.basic.MochiBrowserSheet
+import ui.feice.mochi.basic.MochiEmptyState
+import ui.feice.mochi.basic.MochiTabItem
+import ui.feice.mochi.basic.MochiToastHost
+import ui.feice.mochi.basic.ProvideMochiBrowserUriHandler
+import ui.feice.mochi.basic.ProvideMochiTextToolbar
+import ui.feice.mochi.basic.mochiSheetBackdrop
+import ui.feice.mochi.basic.rememberMochiBrowserState
+import ui.feice.mochi.basic.rememberMochiToastState
+import ui.feice.mochi.effect.overscroll.ProvideMochiOverscroll
+import ui.feice.mochi.effect.privacy.MochiPrivacyScreen
+import ui.feice.mochi.icons.MochiIconStyle
+import ui.feice.mochi.icons.MochiLucideIcon
+import ui.feice.mochi.navigation.MochiBackButton
+import ui.feice.mochi.navigation.MochiLazyCompactTitleScaffold
+import ui.feice.mochi.navigation.MochiNavHost
+import ui.feice.mochi.navigation.MochiTabScaffold
+import ui.feice.mochi.navigation.rememberMochiNavigator
+import ui.feice.mochi.navigation.rememberMochiTabScaffoldState
+import ui.feice.mochi.theme.ColorSchemeMode
+import ui.feice.mochi.theme.MochiDefaults
+import ui.feice.mochi.theme.MochiGraphics
+import ui.feice.mochi.theme.MochiGraphicsLevel
+import ui.feice.mochi.theme.MochiTheme
+import ui.feice.mochi.theme.ThemeController
+import ui.feice.mochi.theme.mochiGlassMaterials
+
+/**
+ * ZakChat 应用根：MochiTheme（含 AGSL 液态玻璃材质）、越界回弹、Mochi 文本选择工具栏、
+ * 字符串路由导航栈与全局 Toast。所有页面与浮层都来自 mochi-compose。
+ */
+@Composable
+fun ZakChatApp(graph: AppGraph) {
+    val settings by graph.settings.settings.collectAsState()
+    val controller = remember { ThemeController(colorSchemeMode = ColorSchemeMode.MonetSystem) }
+    LaunchedEffect(settings.appearance) {
+        controller.colorSchemeMode = when (settings.appearance) {
+            Appearance.System -> ColorSchemeMode.MonetSystem
+            Appearance.Light -> ColorSchemeMode.MonetLight
+            Appearance.Dark -> ColorSchemeMode.MonetDark
+        }
+    }
+    LaunchedEffect(settings.seedColorArgb) {
+        controller.keyColor = Color(settings.seedColorArgb)
+    }
+    // 液态玻璃材质：按官方 demo 用法默认启用 mochiGlassMaterials()（MochiGlassDefaults.Regular + MochiScrollEdge.Default）。
+    // 仅当运行在模拟器 / 软件 GPU（SwiftShader 下 AGSL 会在 HWUI RenderThread 触发 SIGSEGV）时运行时自动回退为实色材质；
+    // 真机硬件 GPU 始终按用户设置（默认开启）使用液态玻璃。
+    // 软件 GPU / 模拟器（SwiftShader）上同步关闭着色器与模糊，避免 AGSL 在 HWUI RenderThread 触发 SIGSEGV；
+    // 必须在首次组合前生效（不能等 LaunchedEffect），否则聊天页等首帧仍可能触发 AGSL 崩溃。
+    val softwareGpu = remember {
+        isSoftwareGpu().also { software ->
+            if (software) {
+                MochiGraphics.glslEnabled = false
+                MochiGraphics.level = MochiGraphicsLevel.Mid
+            }
+        }
+    }
+    val liquidGlass = settings.liquidGlass && !softwareGpu
+    val materials = remember(liquidGlass) {
+        if (liquidGlass) mochiGlassMaterials() else ui.feice.mochi.theme.MochiMaterials(scrollEdge = null)
+    }
+
+    MochiTheme(controller = controller, materials = materials) {
+        val nav = rememberMochiNavigator(Routes.MAIN)
+        val toast = rememberMochiToastState()
+        val browser = rememberMochiBrowserState()
+        CompositionLocalProvider(
+            LocalGraph provides graph,
+            LocalNav provides nav,
+            LocalToast provides toast,
+            LocalBrowser provides browser,
+        ) {
+            ProvideMochiBrowserUriHandler(browser) {
+                ProvideMochiOverscroll {
+                    ProvideMochiTextToolbar {
+                        MochiPrivacyScreen(enabled = true) {
+                            Box(Modifier.fillMaxSize().background(MochiDefaults.groupedBackground())) {
+                                Box(Modifier.fillMaxSize().mochiSheetBackdrop(browser.sheetState)) {
+                                    MochiNavHost(navigator = nav, modifier = Modifier.fillMaxSize()) { route ->
+                                        ZakChatRoute(route)
+                                    }
+                                    MochiToastHost(toast)
+                                }
+                                MochiBrowserSheet(state = browser)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun isSoftwareGpu(): Boolean {
+    val fp = Build.FINGERPRINT.lowercase()
+    val hw = Build.HARDWARE.lowercase()
+    val product = Build.PRODUCT.lowercase()
+    val model = Build.MODEL.lowercase()
+    val manufacturer = Build.MANUFACTURER.lowercase()
+    val board = Build.BOARD.lowercase()
+    return fp.startsWith("generic") || fp.contains("emulator") || fp.contains("sdk_gphone") || fp.contains("sdk_phone") ||
+        hw.contains("ranchu") || hw.contains("goldfish") || hw.contains("vbox") || hw.contains("emulator") ||
+        board.contains("goldfish") || board.contains("ranchu") || board.contains("vbox") ||
+        product.contains("sdk") || product.contains("emulator") ||
+        model.contains("emulator") || model.contains("android sdk built for") ||
+        manufacturer.contains("genymotion") || manufacturer.contains("google") && model.contains("sdk")
+}
+
+@Composable
+private fun ZakChatRoute(route: String) {
+    val graph = LocalGraph.current
+    when {
+        route == Routes.MAIN -> MainTabsScreen()
+        route.startsWith("chat/") -> ChatScreen(conversationId = route.removePrefix("chat/"))
+        route == Routes.VIRTUAL_NEW -> VirtualContactCreateScreen()
+        route.startsWith("virtual/") && route.endsWith("/unlock") ->
+            VirtualUnlockScreen(virtualId = route.removePrefix("virtual/").removeSuffix("/unlock"))
+        route.startsWith("virtual/") && route.endsWith("/panel") ->
+            VirtualControlPanelScreen(virtualId = route.removePrefix("virtual/").removeSuffix("/panel"))
+        route.startsWith("virtual/") && route.endsWith("/sandbox") ->
+            VirtualSandboxScreen(virtualId = route.removePrefix("virtual/").removeSuffix("/sandbox"))
+        route.startsWith("virtual/") -> VirtualContactProfileScreen(virtualId = route.removePrefix("virtual/"))
+        route == Routes.CONTACT_REQUESTS -> FriendRequestsScreen()
+        route == Routes.GROUP_NEW -> GroupCreateScreen()
+        route.startsWith("contact/") -> ContactProfileScreen(contactId = route.removePrefix("contact/"))
+        route == Routes.MOMENT_COMPOSE -> MomentComposeScreen()
+        route == Routes.PROFILE_EDIT -> ProfileEditScreen()
+        route == Routes.SETTINGS_APPEARANCE -> AppearanceScreen()
+        route == Routes.SETTINGS_NOTIFICATIONS -> NotificationsScreen()
+        route == Routes.SETTINGS_STORAGE -> StorageScreen()
+        route == Routes.SETTINGS_ABOUT -> AboutScreen()
+        route == Routes.SETTINGS_SERVER -> ServerConfigScreen()
+        route == Routes.SHOWCASE -> ShowcaseScreen()
+        route == Routes.EDITOR -> ImageEditorScreen()
+        else -> MochiLazyCompactTitleScaffold(title = "页面不存在", navigationIcon = { MochiBackButton() }) {
+            item {
+                MochiEmptyState(
+                    title = "找不到这个页面",
+                    message = "返回上一页继续使用 ZakChat。",
+                    icon = { MochiLucideIcon("circle-alert", size = 48.dp) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun MainTabsScreen() {
+    val graph = LocalGraph.current
+    val conversations by graph.chat.conversations.collectAsState()
+    val tabState = rememberMochiTabScaffoldState()
+    var messagesPage by rememberSaveable { mutableIntStateOf(0) }
+    val unread = conversations.sumOf { it.unreadCount }
+
+    val tabs = remember(unread) {
+        persistentListOf(
+            MochiTabItem(
+                label = "主页",
+                selectedIcon = { tint -> MochiLucideIcon("house", tint = tint, style = MochiIconStyle.Filled) },
+            ) { tint -> MochiLucideIcon("house", tint = tint) },
+            MochiTabItem(
+                label = "消息",
+                selectedIcon = { tint -> MochiLucideIcon("message-circle", tint = tint, style = MochiIconStyle.Filled) },
+                badge = if (unread > 0) unread.coerceAtMost(99).toString() else null,
+            ) { tint -> MochiLucideIcon("message-circle", tint = tint) },
+            MochiTabItem(
+                label = "朋友圈",
+                selectedIcon = { tint -> MochiLucideIcon("images", tint = tint, style = MochiIconStyle.Filled) },
+            ) { tint -> MochiLucideIcon("images", tint = tint) },
+            MochiTabItem(
+                label = "我的",
+                selectedIcon = { tint -> MochiLucideIcon("circle-user-round", tint = tint, style = MochiIconStyle.Filled) },
+            ) { tint -> MochiLucideIcon("circle-user-round", tint = tint) },
+        )
+    }
+
+    MochiTabScaffold(items = tabs, state = tabState) { page ->
+        when (page) {
+            0 -> HomeTab(
+                onOpenChats = {
+                    messagesPage = 0
+                    tabState.select(1)
+                },
+                onOpenContacts = {
+                    messagesPage = 1
+                    tabState.select(1)
+                },
+                onOpenMoments = { tabState.select(2) },
+            )
+            1 -> MessagesTab(page = messagesPage, onPageChange = { messagesPage = it })
+            2 -> MomentsTab()
+            else -> MeTab(onReplayGuide = {
+                graph.settings.setGuideSeen(false)
+                tabState.select(0)
+            })
+        }
+    }
+}

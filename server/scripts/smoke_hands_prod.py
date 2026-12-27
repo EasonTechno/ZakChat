@@ -234,6 +234,18 @@ def phase_prepare():
         "exec timeout returns 124/timed_out",
         timed,
     )
+    # Workspace persistence across container rebuild (host directory bind).
+    sandbox_exec(owner_token, vc_id, "echo persist-marker > /workspace/keep.txt", 5000)
+    restarted = req_json(
+        "POST", f"/api/v1/virtual-contacts/{vc_id}/sandbox/restart", owner_token, None, 200
+    )
+    expect(restarted.get("status") == "running", "sandbox restarted", restarted)
+    kept = sandbox_exec(owner_token, vc_id, "cat /workspace/keep.txt", 5000)
+    expect(
+        "persist-marker" in kept.get("stdout", ""),
+        "workspace file persists across container rebuild",
+        kept,
+    )
 
     state = {
         "suffix": suffix,
@@ -244,7 +256,7 @@ def phase_prepare():
         "other_email": other_email,
         "vc_id": vc_id,
         "conv_id": conv_id,
-        "sandbox_session_id": started.get("session_id"),
+        "sandbox_session_id": restarted.get("session_id"),
     }
     with open(STATE_FILE, "w") as fh:
         json.dump(state, fh)

@@ -7,9 +7,14 @@ ARG DOCKER_CLI_IMAGE=docker:27-cli
 ARG RUST_IMAGE=rust:1-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-slim
 ARG APT_MIRROR=""
+ARG CARGO_MIRROR=""
 FROM ${DOCKER_CLI_IMAGE} AS dockercli
 
 FROM ${RUST_IMAGE} AS builder
+ARG CARGO_MIRROR=""
+RUN if [ -n "$CARGO_MIRROR" ]; then \
+      printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "sparse+%s/"\n' "${CARGO_MIRROR%/}" > /usr/local/cargo/config.toml; \
+    fi
 WORKDIR /build
 
 COPY Cargo.toml Cargo.lock ./

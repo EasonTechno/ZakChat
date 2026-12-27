@@ -620,7 +620,6 @@ fun ServerConfigScreen() {
                 MochiListRow(title = "同步", value = "GET /api/v1/sync/bootstrap · events?cursor=", leading = { MochiLucideIcon("refresh-cw") })
                 MochiListRow(title = "会话与消息", value = "/api/v1/conversations · messages", leading = { MochiLucideIcon("message-circle") })
                 MochiListRow(title = "实时", value = if (BuildConfig.DEBUG) "WS /api/v1/realtime/ws" else "WSS /api/v1/realtime/ws", leading = { MochiLucideIcon("radio") })
-                MochiListRow(title = "虚拟联系人", value = "/api/v1/virtual-contacts/…（策略/记忆/蒸馏/沙箱）", leading = { MochiLucideIcon("sparkles") })
             }
         }
         item(key = "server-space") {

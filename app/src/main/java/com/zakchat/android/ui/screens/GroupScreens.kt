@@ -659,7 +659,7 @@ fun GroupMembersScreen(groupId: String) {
                             subtitle = when (member.role) {
                                 GroupMemberRole.Owner -> "群主 · 可管理群资料与成员"
                                 GroupMemberRole.Admin -> "管理员 · 可修改群资料与移除成员"
-                                GroupMemberRole.Member -> if (member.isVirtual) "虚拟联系人" else "群成员"
+                                GroupMemberRole.Member -> "群成员"
                             },
                             leading = { MochiAvatarFor(member.name, member.avatarPath, 40.dp) },
                             status = {
@@ -817,7 +817,7 @@ private fun AddMembersSheet(group: Group, state: MochiSheetState) {
             MochiSearchBar(
                 query = query,
                 onQueryChange = { query = it },
-                placeholder = "搜索好友或虚拟联系人",
+                placeholder = "搜索好友",
             )
             val existingIds = (group.memberIds + group.ownerId + selected).toSet()
             val keyword = query.trim()
@@ -837,7 +837,7 @@ private fun AddMembersSheet(group: Group, state: MochiSheetState) {
                     candidates.forEach { (id, name, avatar) ->
                         MochiListRow(
                             title = name,
-                            subtitle = if (virtuals.any { it.id == id }) "虚拟联系人" else "好友",
+                            subtitle = "好友",
                             leading = { MochiAvatarFor(name, avatar, 36.dp) },
                             checked = id in selected,
                             onClick = {

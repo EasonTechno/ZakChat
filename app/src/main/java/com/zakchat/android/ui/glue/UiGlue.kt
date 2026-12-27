@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
+import java.nio.charset.Charset
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import coil.size.Scale
@@ -323,16 +324,72 @@ fun groupMembersOf(
     }.sortedWith(compareBy({ it.role.ordinal }, { it.name.lowercase() }))
 }
 
+/** GB2312 一级字库按拼音排序的 23 个首字母边界（A–Z，无 I/U/V） */
+private val Gb2312InitialBounds = intArrayOf(
+    0xB0A1, 0xB0C5, 0xB2C1, 0xB4EE, 0xB6EA, 0xB7A2, 0xB8C1, 0xB9FE,
+    0xBBF7, 0xBFA6, 0xC0AC, 0xC2E8, 0xC4C3, 0xC5B6, 0xC5BE, 0xC6DA,
+    0xC8BB, 0xC8F6, 0xCBFA, 0xCDDA, 0xCEF4, 0xD1B9, 0xD4D1,
+)
+private const val Gb2312InitialLetters = "ABCDEFGHJKLMNOPQRSTWXYZ"
+private const val Gb2312Level1Start = 0xB0A1
+private const val Gb2312Level1End = 0xD7F9
+
+/** 常见多音字姓氏按姓氏读音取首字母 */
+private val PinyinNameOverrides: Map<Char, Char> = mapOf(
+    '曾' to 'Z', '单' to 'S', '解' to 'X', '区' to 'O', '仇' to 'Q', '查' to 'Z',
+    '任' to 'R', '朴' to 'P', '尉' to 'Y', '乐' to 'Y', '盖' to 'G', '缪' to 'M',
+    '覃' to 'Q', '翟' to 'Z', '都' to 'D', '万' to 'W', '薄' to 'B', '卜' to 'B',
+    '召' to 'S', '折' to 'S', '繁' to 'P', '员' to 'Y', '长' to 'C', '重' to 'C',
+    '石' to 'S', '沈' to 'S', '藏' to 'Z', '种' to 'C',
+)
+
+/** Android 10+ 用 ICU Han-Latin 转换补全 GB2312 二级字库（如「鑫」「淼」等少见名字用字） */
+private val hanTransliterator: android.icu.text.Transliterator? by lazy {
+    if (android.os.Build.VERSION.SDK_INT < 29) {
+        null
+    } else {
+        runCatching { android.icu.text.Transliterator.getInstance("Han-Latin") }.getOrNull()
+    }
+}
+
+private fun hanInitialViaIcu(c: Char): Char? {
+    if (android.os.Build.VERSION.SDK_INT < 29) return null
+    val transliterator = hanTransliterator ?: return null
+    val converted = runCatching { transliterator.transliterate(c.toString()) }.getOrNull() ?: return null
+    return converted.firstOrNull { it in 'a'..'z' || it in 'A'..'Z' }?.uppercaseChar()
+}
+
+private fun gb2312InitialOfChar(c: Char): Char {
+    val bytes = runCatching { c.toString().toByteArray(Charset.forName("GB2312")) }.getOrNull()
+    if (bytes == null || bytes.size != 2) return '#'
+    val code = ((bytes[0].toInt() and 0xFF) shl 8) or (bytes[1].toInt() and 0xFF)
+    if (code < Gb2312Level1Start || code > Gb2312Level1End) return '#'
+    var index = 0
+    for (i in Gb2312InitialBounds.indices) {
+        if (code >= Gb2312InitialBounds[i]) index = i else break
+    }
+    return Gb2312InitialLetters[index]
+}
+
+/** 首字符的拉丁首字母：英文取大写，中文取拼音首字母，其余（数字/符号/emoji）归 `#`。 */
+fun latinInitialOfChar(c: Char): Char {
+    if (c in 'A'..'Z') return c
+    if (c in 'a'..'z') return c.uppercaseChar()
+    if (c.code < 0x80) return '#'
+    PinyinNameOverrides[c]?.let { return it }
+    hanInitialViaIcu(c)?.let { return it }
+    return gb2312InitialOfChar(c)
+}
+
 fun initialsOf(name: String): String {
     val trimmed = name.trim()
     if (trimmed.isEmpty()) return "?"
     val parts = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
-    return if (parts.size >= 2) {
-        (parts[0].take(1) + parts[1].take(1)).uppercase(Locale.getDefault())
-    } else {
-        // 单字昵称：统一取首字符（中文取首字、英文取首字母大写），圆形头像里更干净
-        trimmed.take(1).uppercase(Locale.getDefault())
-    }
+    val picks = if (parts.size >= 2) listOf(parts[0], parts[1]) else listOf(parts[0])
+    val initials = picks.mapNotNull { part ->
+        part.firstOrNull()?.let { latinInitialOfChar(it) }
+    }.joinToString("")
+    return initials.ifBlank { "#" }
 }
 
 // ------------------------------------------------------------------ 时间 / 字节

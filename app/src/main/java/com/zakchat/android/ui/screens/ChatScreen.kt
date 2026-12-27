@@ -87,7 +87,6 @@ import com.zakchat.android.ui.glue.shouldShowTimeStamp
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ui.feice.mochi.basic.MochiBarIconButton
@@ -280,13 +279,14 @@ fun ChatScreen(conversationId: String) {
     val backdrop = rememberMochiBackdrop()
     val lightbox = rememberMochiLightboxState()
     val mentionSheet = rememberMochiSheetState()
+    val emojiSheet = rememberMochiSheetState()
     val shareSheet = rememberMochiSheetState()
     val shareOptionsSheet = rememberMochiSheetState()
+    var emojiPackIndex by remember { mutableIntStateOf(0) }
     val context = LocalContext.current
     val browser = LocalBrowser.current
     val favoriteIds by graph.favorites.ids.collectAsState()
     var forwardMessage by remember { mutableStateOf<Message?>(null) }
-    var aiNotice by remember(conversationId) { mutableStateOf<String?>(null) }
     val replyTo = replyToId?.let { id -> messages.firstOrNull { it.id == id } }
     val openPeerProfile: () -> Unit = {
         when (conversation.kind) {
@@ -395,7 +395,6 @@ fun ChatScreen(conversationId: String) {
             }
             return
         }
-        val targetVirtual = virtual
         scope.launch {
             runCatching {
                 graph.chat.sendMessage(
@@ -409,31 +408,12 @@ fun ChatScreen(conversationId: String) {
                     replyToId = reply?.id,
                     mentions = activeMentions,
                 )
-            }.onSuccess { sent ->
+            }.onSuccess {
                 draft = ""
                 replyToId = null
                 mentionNames.clear()
                 graph.chatDrafts.clear(conversationId)
                 graph.chat.setDraft(conversationId, "")
-                if (conversation.kind == ConversationKind.Virtual && text.isNotEmpty() && pending.isEmpty()) {
-                    aiNotice = null
-                    val sentAt = sent.createdAt
-                    scope.launch {
-                        delay(4500)
-                        val replied = graph.chat.messages.value.any { m ->
-                            m.conversationId == conversationId && !m.outgoing && m.kind != MessageKind.System &&
-                                (targetVirtual == null || m.senderId == targetVirtual.id) && m.createdAt >= sentAt
-                        }
-                        if (!replied) {
-                            val latest = targetVirtual?.let { v -> graph.virtualContacts.virtualContacts.value.firstOrNull { it.id == v.id } }
-                            aiNotice = if (latest != null && !latest.autoReply) {
-                                "自动回复已关闭（策略 auto_reply=false），对方未回复"
-                            } else {
-                                "服务端未返回回复：AI 运行时未配置或暂不可用（按服务端策略跳过）"
-                            }
-                        }
-                    }
-                }
             }.onFailure { error ->
                 toast.show("发送失败：${(error as? ApiException)?.userMessage() ?: error.message ?: "未知错误"}")
             }
@@ -452,12 +432,6 @@ fun ChatScreen(conversationId: String) {
     LaunchedEffect(draft) { graph.chat.setDraft(conversationId, draft) }
     LaunchedEffect(conversationId, conversation.unreadCount, messages.size) {
         if (conversation.unreadCount > 0) graph.chat.markRead(conversationId)
-    }
-    LaunchedEffect(virtual?.id, messages.lastOrNull()?.id) {
-        val last = messages.lastOrNull()
-        if (last != null && !last.outgoing && last.kind != MessageKind.System && (virtual == null || last.senderId == virtual.id)) {
-            aiNotice = null
-        }
     }
     LaunchedEffect(messages.size, conversationId) {
         if (messages.isNotEmpty()) listState.animateScrollToItem(0)
@@ -551,18 +525,6 @@ fun ChatScreen(conversationId: String) {
                                 style = MochiTheme.textStyles.footnote,
                             )
                         }
-                    }
-                }
-                if (aiNotice != null) {
-                    Box(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        MochiListStatusChip(
-                            text = aiNotice.orEmpty(),
-                            containerColor = MochiTheme.colorScheme.secondaryContainer,
-                            contentColor = MochiTheme.colorScheme.onSecondaryContainer,
-                        )
                     }
                 }
                 if (syncFailed) {
@@ -755,6 +717,15 @@ fun ChatScreen(conversationId: String) {
                     attachmentTray = {
                         MochiListSection {
                             MochiListRow(
+                                title = "表情",
+                                subtitle = "选择表情并插入消息",
+                                leading = { MochiLucideIcon("smile") },
+                                onClick = {
+                                    trayExpanded = false
+                                    emojiSheet.show()
+                                },
+                            )
+                            MochiListRow(
                                 title = "相册",
                                 subtitle = "系统 Photo Picker / 多选最多 9 张",
                                 leading = { MochiLucideIcon("images") },
@@ -858,6 +829,40 @@ fun ChatScreen(conversationId: String) {
                             },
                         )
                     }
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 表情选择 sheet
+    MochiSheet(state = emojiSheet) {
+        MochiSheetHeader(
+            title = "表情",
+            navigationIcon = {
+                MochiBarIconButton(onClick = { emojiSheet.hide() }) {
+                    MochiLucideIcon("x", contentDescription = "关闭")
+                }
+            },
+        )
+        MochiSheetContent {
+            MochiChipGroup(contentPadding = PaddingValues(0.dp)) {
+                EmojiPacks.forEachIndexed { index, pack ->
+                    MochiChip(
+                        label = pack.first,
+                        selected = emojiPackIndex == index,
+                        onClick = { emojiPackIndex = index },
+                    )
+                }
+            }
+            MochiChipGroup(wrap = true, contentPadding = PaddingValues(0.dp)) {
+                EmojiPacks.getOrNull(emojiPackIndex)?.second?.forEach { emoji ->
+                    MochiChip(
+                        label = emoji,
+                        selected = false,
+                        onClick = {
+                            if (!groupDissolved) draft = draft + emoji
+                        },
+                    )
                 }
             }
         }
@@ -1667,3 +1672,49 @@ private fun MessageBubbleBlock(
         }
     }
 }
+
+/** 表情面板分类与表情（常用 / 笑脸 / 手势 / 爱心 / 动物 / 食物 / 活动 / 自然）。 */
+private val EmojiPacks: List<Pair<String, List<String>>> = listOf(
+    "常用" to listOf(
+        "😀", "😂", "🤣", "😊", "😍", "🥰", "😘", "😎", "🤩", "🥳",
+        "😅", "😭", "😡", "🤔", "🙃", "😴", "🤗", "🤯", "😱", "👍",
+        "👏", "🙏", "💪", "❤️", "🔥", "✨", "🎉", "🌟", "👌", "🤝",
+        "😉", "🥺", "😇", "🙂", "🤪", "😋",
+    ),
+    "笑脸" to listOf(
+        "😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣", "☺️", "😊",
+        "😇", "🙂", "🙃", "😉", "😌", "😍", "🥰", "😘", "😗", "😙",
+        "😚", "😋", "😛", "😝", "😜", "🤪", "🤨", "🧐", "🤓", "😎",
+        "🥳", "🤗", "🤭", "🤫", "🤔", "😐", "😴", "🥺", "😢", "😭",
+    ),
+    "手势" to listOf(
+        "👋", "🤚", "🖐️", "✋", "🖖", "👌", "🤌", "🤏", "✌️", "🤞",
+        "🫰", "🤟", "🤘", "🤙", "👈", "👉", "👆", "👇", "☝️", "👍",
+        "👎", "✊", "👊", "🤛", "🤜", "👏", "🙌", "👐", "🤲", "🤝",
+        "🙏", "💪",
+    ),
+    "爱心" to listOf(
+        "❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "🤍", "🤎", "💔",
+        "❣️", "💕", "💞", "💓", "💗", "💖", "💘", "💝", "💟", "😻",
+    ),
+    "动物" to listOf(
+        "🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼", "🐨", "🐯",
+        "🦁", "🐮", "🐷", "🐸", "🐵", "🐔", "🐧", "🐦", "🐤", "🦄",
+        "🐝", "🐢", "🐙", "🦋", "🐳", "🐬", "🐘", "🦒", "🦊", "🐿️",
+    ),
+    "食物" to listOf(
+        "🍎", "🍊", "🍋", "🍉", "🍇", "🍓", "🍒", "🥭", "🍍", "🥥",
+        "🍕", "🍔", "🍟", "🌭", "🍿", "🍰", "🍩", "🍪", "🍫", "🍬",
+        "🍭", "🧋", "☕", "🍵", "🍺", "🥂", "🍜", "🍣", "🍚", "🥗",
+    ),
+    "活动" to listOf(
+        "⚽", "🏀", "🏈", "⚾", "🎾", "🏐", "🎱", "🏓", "🏸", "🥅",
+        "🏆", "🥇", "🎮", "🎯", "🎲", "🎸", "🎹", "🎤", "🎧", "🎬",
+        "🎨", "🎁", "🎈", "🎉", "🎊", "🎭", "🎪", "🎳", "🏹", "🎿",
+    ),
+    "自然" to listOf(
+        "🌞", "🌝", "🌚", "🌙", "⭐", "🌟", "✨", "⚡", "🔥", "💥",
+        "❄️", "🌈", "☁️", "⛅", "🌧️", "⛈️", "🌊", "🍀", "🌸", "🌹",
+        "🌺", "🌻", "🌼", "🌴", "🌵", "🍁", "🍂", "🍃", "🌲", "🌳",
+    ),
+)

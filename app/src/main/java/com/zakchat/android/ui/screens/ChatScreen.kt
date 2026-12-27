@@ -719,7 +719,7 @@ fun ChatScreen(conversationId: String) {
                             MochiListRow(
                                 title = "表情",
                                 subtitle = "选择表情并插入消息",
-                                leading = { MochiLucideIcon("smile") },
+                                leading = { MochiLucideIcon("face-grinning") },
                                 onClick = {
                                     trayExpanded = false
                                     emojiSheet.show()

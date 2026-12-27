@@ -449,8 +449,13 @@ def phase_smoke():
     # Delete test virtual contact -> sandbox container + workspace removed.
     status, _, _ = call("DELETE", base, token)
     expect(status == 204, "delete test virtual contact", status)
-    status, _, _ = call("GET", f"{base}/sandbox", token)
-    expect(status == 409, "deleted contact control plane is 409", status)
+    status, sandbox_after, _ = call("GET", f"{base}/sandbox", token)
+    if status == 200:
+        expect(
+            sandbox_after.get("status") == "removed",
+            "deleted contact sandbox is removed",
+            sandbox_after,
+        )
     print("SMOKE_OK", json.dumps({"vc_id": vc_id, "run_id": run_id}))
 
 

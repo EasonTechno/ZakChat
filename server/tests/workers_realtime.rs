@@ -18,7 +18,7 @@ async fn stub_reply_worker_produces_no_fake_data() {
     let owner = user(&app, "owner_01", "Owner").await;
     let friend = user(&app, "friend_01", "Friend").await;
     let contact_id = create_virtual(&app, &owner, "Mochi").await;
-    add_virtual_friend(&app, &friend, &contact_id).await;
+    add_virtual_friend(&app, &owner, &friend, &contact_id).await;
     let (conv_id, _) = start_direct(&app, &friend, &contact_id).await;
 
     let trigger = send_text(&app, &friend.token, &conv_id, "hello mochi").await;

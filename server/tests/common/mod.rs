@@ -355,7 +355,7 @@ impl TestApp {
 pub struct TestUser {
     pub id: String,
     pub token: String,
-    pub rain_id: String,
+    pub zak_id: String,
     pub refresh_token: String,
     pub device_id: String,
     pub username: String,
@@ -401,7 +401,7 @@ pub async fn user(app: &TestApp, username: &str, display_name: &str) -> TestUser
     TestUser {
         id: res.body["user"]["id"].as_str().unwrap().to_string(),
         token: res.str("access_token").to_string(),
-        rain_id: res.body["user"]["rain_id"].as_str().unwrap().to_string(),
+        zak_id: res.body["user"]["zak_id"].as_str().unwrap().to_string(),
         refresh_token: res.str("refresh_token").to_string(),
         device_id,
         username: username.to_string(),
@@ -472,17 +472,44 @@ pub async fn create_virtual(app: &TestApp, owner: &TestUser, display_name: &str)
     res.body["user"]["id"].as_str().unwrap().to_string()
 }
 
+/// Sends a friend request to a virtual contact (stays pending by default) and
+/// has the owner approve it on the contact's behalf.
 pub async fn add_virtual_friend(
     app: &TestApp,
+    owner: &TestUser,
     friend: &TestUser,
     contact_id: &str,
 ) -> TestResponse {
-    app.post(
-        "/api/v1/friends/requests",
-        Some(&friend.token),
-        Some(json!({ "user_id": contact_id })),
-    )
-    .await
+    let req = app
+        .post(
+            "/api/v1/friends/requests",
+            Some(&friend.token),
+            Some(json!({ "user_id": contact_id })),
+        )
+        .await;
+    assert_eq!(
+        req.status,
+        StatusCode::CREATED,
+        "virtual contact request must stay pending by default: {}",
+        req.body
+    );
+    assert_eq!(req.body["status"], "pending");
+    assert_eq!(req.body["auto_accepted"], false);
+    let req_id = req.id().to_string();
+    let accepted = app
+        .post(
+            &format!("/api/v1/virtual-contacts/{contact_id}/friend-requests/{req_id}/accept"),
+            Some(&owner.token),
+            None,
+        )
+        .await;
+    assert_eq!(
+        accepted.status,
+        StatusCode::OK,
+        "owner approve failed: {}",
+        accepted.body
+    );
+    accepted
 }
 
 pub async fn start_direct(app: &TestApp, caller: &TestUser, peer_id: &str) -> (String, StatusCode) {

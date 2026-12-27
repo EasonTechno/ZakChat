@@ -77,9 +77,9 @@ dependencies {
 | Values | `MochiSlider`、`MochiStepSlider`、`MochiVerticalSlider`、`MochiListSliderRow` | `components/slider.md` | 记忆重要度（1–5，`MochiStepSlider`）、聊天文字大小/压缩质量设置；showcase | P1/P2 |
 | Values | `MochiIntensitySlider` | `components/intensity-slider.md` | showcase；图片编辑若获批准后的滤镜强度控件（见 §6 G1） | P1 |
 | Values | `MochiStepper` | `components/stepper.md` | 设置页数值项（图片压缩长边、最大工具轮次展示）；showcase | P1 |
-| Input | `MochiTextField`、`MochiInlineTextField`、`MochiListTextFieldRow`、`MochiCodeField`、`MochiListFormRow` | `components/textfield.md` | 登录（`secure=true`）、昵称/签名、人格编辑、群公告/群昵称、评论、发消息输入、rainId 搜索 | P1/P2 |
+| Input | `MochiTextField`、`MochiInlineTextField`、`MochiListTextFieldRow`、`MochiCodeField`、`MochiListFormRow` | `components/textfield.md` | 登录（`secure=true`）、昵称/签名、人格编辑、群公告/群昵称、评论、发消息输入、zakId 搜索 | P1/P2 |
 | Input | `MochiIntField`、`MochiKeypad` | `components/int-field.md` | showcase；设置数值项；`MochiKeypad` 预留应用锁（P2 不启用） | P1 |
-| Input | `MochiSuggestionField` | `components/suggestion-field.md` | 搜索建议、添加好友（rainId/昵称候选）、@ 提及候选、按好友选择策略覆盖 | P1/P2 |
+| Input | `MochiSuggestionField` | `components/suggestion-field.md` | 搜索建议、添加好友（zakId/昵称候选）、@ 提及候选、按好友选择策略覆盖 | P1/P2 |
 | Input | `MochiComposerBar`、`MochiComposerReplyBanner`、`MochiComposerIconButton` | `components/composer-bar.md` | 单聊/群聊输入栏、朋友圈评论输入、代发模式输入（`MochiComposerReplyBanner` 显示「正在以 XX 身份发言」）；附件 tray 用 `MochiListSection`+`MochiListRow`（相册/拍照/文件） | P1/P2 |
 | Input | `MochiMessageRow`、`MochiMessageBubble`、`MochiMessagePosition`、`MochiMessageBubbleDefaults`、`withMochiItemAnimation()` | `components/message-bubble.md` | 全部聊天消息（文字/图片/文件/系统/AI/代发）、长按 `MochiContextMenu` 包裹气泡 | P1/P2 |
 | Input | `MochiEditMenu`、`Modifier.mochiEditMenu`、`MochiEditMenuBox`、`ProvideMochiTextToolbar`、`MochiTextToolbar`、`MochiEditMenuItem` | `components/edit-menu.md` | 消息长按横向快捷操作（复制/回复/转发/撤回）、全 App 文本选择 Mochi 工具栏 | P1/P2 |
@@ -108,7 +108,7 @@ dependencies {
 | Display | `MochiBarChart`、`MochiLineChart`、`MochiSectorChart`、`MochiChartDefaults`、`MochiCounterText` | `components/chart.md` | 控制面板：tokens 趋势、Run 时延、事件/来源分布 | P1/P2 |
 | Graphics | `MochiLucideIcon`、`MochiIconStyle`、`MochiIcon`、`MochiMorphIcon`、`MochiIcons`、`MochiIconDraw`（`mochi-icons` 模块） | `components/icons.md` | 全 App 唯一图标来源（Lucide 名称；`Outline`/`Filled`/`Sharp`） | P1/P2 |
 | Graphics | `MochiSymbol`、`Modifier.mochiSymbolEffect`、`MochiSymbolEffectOptions`、`MochiSymbolBounceDirection`、`MochiDiscreteSymbolEffect`、`MochiIndefiniteSymbolEffect`、`MochiVariableColorSymbol` | `components/symbol-effects.md` | 消息发送/已读状态图标、点赞/回应动效、AI 运行中指示、同步成功反馈 | P1/P2 |
-| Graphics | `Modifier.mochiPrivacy`、`MochiPrivacyBox`、`MochiPrivacyScreen`、`MochiPrivacyStyle`、`MochiPrivacyDefaults` | `components/privacy.md` | 切后台隐藏聊天/人格/记忆内容（`MochiPrivacyScreen`）、记忆/人格/rainId 掩码（`MochiPrivacyBox`） | P1/P2 |
+| Graphics | `Modifier.mochiPrivacy`、`MochiPrivacyBox`、`MochiPrivacyScreen`、`MochiPrivacyStyle`、`MochiPrivacyDefaults` | `components/privacy.md` | 切后台隐藏聊天/人格/记忆内容（`MochiPrivacyScreen`）、记忆/人格/zakId 掩码（`MochiPrivacyBox`） | P1/P2 |
 | Graphics | `MochiRoundedRectangle`、`MochiCapsule`、`MochiSuperellipse`、`MochiExpressiveShapes`、`MochiMorphBox`、`MochiMorphIndicator`、`MochiConcentricContainer`、`MochiPolygon`、`MochiAnimatedCornerShape` | `components/shapes.md` | 全 App 连续曲率形状；消息发送状态 morph 指示；控制面板图标 morph | P1/P2 |
 | Graphics | `MochiSurface`、`MochiHorizontalDivider`、`MochiVerticalDivider`、`MochiSurfaceDefaults` | `components/surface.md` | 页面分组底色、卡片面、列表分隔线 | P1/P2 |
 | Graphics | `MochiProgressiveImage`、`createMochiBlurThumbnail`、`MochiBlurCrossfade`、`MochiBlurVisibility`、`MochiStreamingText`、`MochiBlurText`、`MochiFlyInText`、`MochiCounterText`、`MochiBlurRevealText` | `guide/content-transitions.md`、`guide/effects.md` | 图片渐进清晰（朋友圈/头像/Lightbox）；AI 回复流式文字（`MochiStreamingText`）；数字滚动 | P1/P2 |
@@ -148,7 +148,7 @@ dependencies {
 ### S02 登录 / 注册（P1 UI 壳 + P2 接通）
 
 - **路由**：`auth/login`、`auth/register`
-- **mochi 组合**：`MochiLargeTitleScaffold(title = "ZakChat")` + `MochiListSection`（表单）内 `MochiListTextFieldRow`（用户名/rainId、密码 `MochiTextField(secure = true)`、昵称）+ `MochiLoadingButton`（登录/注册）+ `MochiButton(style = Text)`（切换注册）+ `MochiToastHost`（错误提示）+ `MochiPrivacyScreen`（后台遮罩）。
+- **mochi 组合**：`MochiLargeTitleScaffold(title = "ZakChat")` + `MochiListSection`（表单）内 `MochiListTextFieldRow`（用户名/zakId、密码 `MochiTextField(secure = true)`、昵称）+ `MochiLoadingButton`（登录/注册）+ `MochiButton(style = Text)`（切换注册）+ `MochiToastHost`（错误提示）+ `MochiPrivacyScreen`（后台遮罩）。
 - **官方 demo 对照**：`TextInputPage.kt`、`LoadingButtonDemo.kt`、`ToastPage.kt`；起步参考 `MochiAppStarter.kt`。
 - **验收点**：P1 静态可交互壳，视觉/动效对齐官方 demo；P2 真实接口：错误码映射（`invalid_credentials`、`virtual_login_forbidden`、`username_taken`、`rate_limited`），提交中 `MochiLoadingButton` 禁用防连点，刷新失败跳回并 `MochiToast` 提示，未输入时按钮禁用，键盘避让与 IME 动作正确，无障碍标签完整。
 
@@ -229,29 +229,29 @@ dependencies {
 ### S10 通信录 / 好友 / 群列表（P2）
 
 - **路由**：`main/contacts`、`contacts/add`、`profile/{userId}`、`virtual-contacts`
-- **mochi 组合**：`MochiLazyLargeTitleScaffold(title = "通讯录")` + `MochiSearchBar`（点开 `MochiSearchToolbar`）+ `MochiTabRow`（好友/申请/群）+ `MochiBadgedBox`（申请角标）+ `MochiListSection` + `MochiListRow(leading = MochiAvatar, title = 昵称, subtitle = rainId, trailing = MochiListStatusChip("虚拟联系人") / 申请状态)` + `MochiSwipeRow`（接受/拒绝申请、删除好友）+ `MochiLoadMore` + `MochiEmptyState`；添加好友：`MochiSheet` + `MochiSuggestionField`（rainId/昵称实时候选）+ `MochiTextField`（验证消息）+ `MochiLoadingButton("添加")` + `MochiToast`；个人主页：`MochiLargeTitleScaffold` + `MochiFramedAvatar` + `MochiStatRow`（动态/好友）+ `MochiButton("发消息")`/`MochiButton("加好友")` + `MochiListSection`（资料、`MochiListRow("rainId", value = ...)`、`MochiPrivacyBox`）+ 虚拟联系人「控制面板」入口（仅 `is_owner=true` → `MochiListButton`）。
+- **mochi 组合**：`MochiLazyLargeTitleScaffold(title = "通讯录")` + `MochiSearchBar`（点开 `MochiSearchToolbar`）+ `MochiTabRow`（好友/申请/群）+ `MochiBadgedBox`（申请角标）+ `MochiListSection` + `MochiListRow(leading = MochiAvatar, title = 昵称, subtitle = zakId, trailing = MochiListStatusChip("虚拟联系人") / 申请状态)` + `MochiSwipeRow`（接受/拒绝申请、删除好友）+ `MochiLoadMore` + `MochiEmptyState`；添加好友：`MochiSheet` + `MochiSuggestionField`（zakId/昵称实时候选）+ `MochiTextField`（验证消息）+ `MochiLoadingButton("添加")` + `MochiToast`；个人主页：`MochiLargeTitleScaffold` + `MochiFramedAvatar` + `MochiStatRow`（动态/好友）+ `MochiButton("发消息")`/`MochiButton("加好友")` + `MochiListSection`（资料、`MochiListRow("zakId", value = ...)`、`MochiPrivacyBox`）+ 虚拟联系人「控制面板」入口（仅 `is_owner=true` → `MochiListButton`）。
 - **官方 demo 对照**：`ListPage.kt`、`ListEditPage.kt`、`AvatarPage.kt`、`TextInputPage.kt`（SuggestionField）、`SheetPage.kt`、`TabBarPage.kt`、`StatDemo.kt`、`RefreshPage.kt`、`ToastPage.kt`。
 - **验收点**：① 对虚拟联系人点「加好友」直接变「发消息」并 `MochiToast`「已添加，开始聊天吧」（自动通过）；② 申请接受/拒绝滑动动效对齐官方 `ListEditPage`；③ 搜索防抖与结果含虚拟联系人标识；④ 个人主页墓碑态（「该用户已注销」+ 按钮禁用）；⑤ 控制面板入口仅 owner 可见；⑥ 空态/骨架/错误态齐全。
 
 ### S11 我的 / 设置（P2）
 
 - **路由**：`main/me`、`settings`、`settings/appearance`、`settings/about`
-- **mochi 组合**：`MochiLargeTitleScaffold(title = "我")` + `MochiFramedAvatar` + 昵称/rainId（`MochiListRow`）+ `MochiListStatusChip("Elite")`；`MochiListSection` 分组行：我的虚拟联系人（trailing `MochiBadge` 数量）、编辑资料、外观（`MochiListRow` → `MochiColorPickerSheet` + `MochiSelectFrame`+`MochiMiniature`）、隐私（`MochiSwitch` 后台遮罩）、通知、设备管理（`MochiListSection` + `MochiListRow` + `MochiDialog` 确认）、关于/协议（`MochiListRow` → `MochiBrowserSheet` 或 `MochiMarkdown`）、退出登录（`MochiButton(style = Destructive)` + `MochiDialog`）；`MochiGuideHost` 可选引导。
+- **mochi 组合**：`MochiLargeTitleScaffold(title = "我")` + `MochiFramedAvatar` + 昵称/zakId（`MochiListRow`）+ `MochiListSection` 分组行：我的虚拟联系人（trailing `MochiBadge` 数量）、编辑资料、外观（`MochiListRow` → `MochiColorPickerSheet` + `MochiSelectFrame`+`MochiMiniature`）、隐私（`MochiSwitch` 后台遮罩）、通知、设备管理（`MochiListSection` + `MochiListRow` + `MochiDialog` 确认）、关于/协议（`MochiListRow` → `MochiBrowserSheet` 或 `MochiMarkdown`）、退出登录（`MochiButton(style = Destructive)` + `MochiDialog`）；`MochiGuideHost` 可选引导。
 - **官方 demo 对照**：`NavBarPage.kt`、`ListPage.kt`、`ColorPickerPage.kt`、`PrivacyPage.kt`、`BrowserPage.kt`、`MarkdownPage.kt`、`DialogPage.kt`、`SwitchPage.kt`、`AvatarPage.kt`、`StatDemo.kt`。
 - **验收点**：① 主题切换过渡对齐官方 `ColorPickerPage`/主题示例；② 隐私遮罩切后台生效；③ 设备移除后本机登出；④ 协议页用 `MochiBrowserSheet` 或 `MochiMarkdown` 打开；⑤ 退出登录二次确认。
 
 ### S12 虚拟联系人列表与创建/编辑（P2）
 
 - **路由**：`virtual-contacts`、`virtual-contacts/new`、`virtual-contacts/{id}/edit`
-- **mochi 组合**：列表：`MochiLazyLargeTitleScaffold(title = "我的虚拟联系人")` + `MochiListSection` + `MochiListRow(leading = MochiAvatar, title = 昵称, subtitle = tagline/「已注销」, trailing = MochiListStatusChip("运行中"/"已注销") + chevron)` + `MochiFloatingActionButton("plus")` + `MochiEmptyState` + `MochiToastHost`；非 Elite 时 FAB 隐藏/禁用并说明「Elite 用户可用」；创建/编辑：`MochiLazyCompactTitleScaffold(title = "创建虚拟联系人")` + `MochiListSection`：头像（`MochiAvatarButton` → 系统 Photo Picker，或 `MochiSelectFrame` 预设头像）、昵称 `MochiListTextFieldRow`、一句话介绍 `MochiListTextFieldRow`、开场白 `MochiListTextFieldRow`、人格 `MochiTextField`（多行 + 字数）、群回复模式 `MochiSegmentedControl(["仅 @ 回复", "群内都回复"])`、默认策略 `MochiListRow(trailing = MochiSwitch)` × autoReply/allowTools、底部 `MochiLoadingButton("创建")` + `MochiDialog` 确认 + `MochiToast`。
+- **mochi 组合**：列表：`MochiLazyLargeTitleScaffold(title = "我的虚拟联系人")` + `MochiListSection` + `MochiListRow(leading = MochiAvatar, title = 昵称, subtitle = tagline/「已注销」, trailing = MochiListStatusChip("运行中"/"已注销") + chevron)` + `MochiFloatingActionButton("plus")` + `MochiEmptyState` + `MochiToastHost`；创建/编辑：`MochiLazyCompactTitleScaffold(title = "创建虚拟联系人")` + `MochiListSection`：头像（`MochiAvatarButton` → 系统 Photo Picker，或 `MochiSelectFrame` 预设头像）、昵称 `MochiListTextFieldRow`、一句话介绍 `MochiListTextFieldRow`、开场白 `MochiListTextFieldRow`、人格 `MochiTextField`（多行 + 字数）、群回复模式 `MochiSegmentedControl(["仅 @ 回复", "群内都回复"])`、默认策略 `MochiListRow(trailing = MochiSwitch)` × autoReply/allowTools/auto_accept_friends、底部 `MochiLoadingButton("创建")` + `MochiDialog` 确认 + `MochiToast`。
 - **官方 demo 对照**：`ListPage.kt`、`TextInputPage.kt`、`SegmentedPage.kt`、`SwitchPage.kt`、`AvatarPage.kt`、`SelectFrame` 示例、`LoadingButtonDemo.kt`、`RefreshPage.kt`（EmptyState）、`DialogPage.kt`。
-- **验收点**：① 非 Elite 点击创建收到 403 `elite_required` 时有明确文案；② 创建成功进入控制面板/列表；③ 编辑保存后 `MochiToast` 并刷新；④ 校验：昵称 1–32、人格必填 1–8000；⑤ 仅 owner 可进入编辑；⑥ 已注销条目只读展示。
+- **验收点**：① 任意已登录用户均可点击创建（无 Elite 提示）；② 创建成功进入控制面板/列表；③ 编辑保存后 `MochiToast` 并刷新；④ 校验：昵称 1–32、人格必填 1–8000；⑤ 仅 owner 可进入编辑；⑥ 已注销条目只读展示。
 
 ### S13 虚拟联系人控制面板（P2，核心）
 
 - **路由**：`virtual-contacts/{contactId}/panel?tab=overview|persona|policy|runs|memory|sandbox`
 - **mochi 组合**：
-  - 骨架：`MochiToolbarScaffold` + `MochiCompactTitleScaffold(title = 昵称, subtitle = rainId, leading = MochiBackButton, trailing = MochiBarIconDropdown（重启沙箱/编辑资料/删除）)` + `MochiTabRow`（6 个 Tab 横滑：概览/人格/策略/运行/记忆/沙箱）+ 内容区 `MochiLazyCompactTitleScaffold` + `MochiToastHost` + `MochiSkeleton` + `MochiPrivacyScreen`/`MochiPrivacyBox`（记忆/人格/思考日志可开启隐私遮罩）。
+  - 骨架：`MochiToolbarScaffold` + `MochiCompactTitleScaffold(title = 昵称, subtitle = zakId, leading = MochiBackButton, trailing = MochiBarIconDropdown（重启沙箱/编辑资料/删除）)` + `MochiTabRow`（6 个 Tab 横滑：概览/人格/策略/运行/记忆/沙箱）+ 内容区 `MochiLazyCompactTitleScaffold` + `MochiToastHost` + `MochiSkeleton` + `MochiPrivacyScreen`/`MochiPrivacyBox`（记忆/人格/思考日志可开启隐私遮罩）。
   - **概览**：`MochiStatRow { MochiStat(好友数), MochiStat(总 Run), MochiStat(成功率, unit = "%"), MochiStat(tokens) }` + `MochiListSection`：`MochiListRow("自动回复", trailing = MochiSwitch)`、`MochiListRow("允许工具", trailing = MochiSwitch)`、`MochiListPickerRow("群回复模式", value)` → `MochiSheet` 选择；沙箱状态行（`MochiListStatusChip`）；最近 Run 用 `MochiCardStack`（进行中/失败卡片堆叠，点卡片进 Run 详情）。
   - **人格**：`MochiTextField`（persona 编辑）+ `MochiExpandableText`（distilled_persona 只读）+ `MochiLoadingButton("人格蒸馏")`（打开 `MochiSheet`：`MochiLazySheetScaffold` 选 preview/apply，提交后 `MochiTaskProgressCard`/`MochiActivityIndicator` 轮询，结果 `MochiExpandableText` + `MochiButton("应用")` + `MochiDialog` 确认）+ 蒸馏历史 `MochiListSection` + `MochiListRow(value = 时间, trailing = MochiListStatusChip(status))`。
   - **策略**：`MochiListSection`（好友覆盖列表）`MochiListRow(leading = MochiAvatar, title = 好友昵称, subtitle = 生效策略摘要, trailing = MochiIconDropdown)` → `MochiSheet`（`MochiLazySheetScaffold` + 每项 `MochiSegmentedControl(["跟随默认","开","关"])` 或 `MochiRadioButton` + `MochiButton("保存")` + `MochiButton("移除覆盖", Destructive)`）；添加覆盖：`MochiListButton("添加好友覆盖")` → `MochiSheet` + `MochiSuggestionField` 选好友。
@@ -290,7 +290,7 @@ dependencies {
 | G4 | **应用内相机拍摄 UI** | mochi 无相机组件 | 拍照发图 | **A（推荐）**：系统相机 Intent（系统 UI）；**B**：CameraX + 自写预览 UI（违反硬约束，不推荐） | 按 A 执行，隐藏应用内相机 |
 | G5 | **语音消息录制/播放与波形** | mochi 无音频录制/波形/播放控件 | 规格外（`spec.md` §13 明确不做） | A：不做；B：系统录音机 Intent（体验差）；C：批准第三方库 | 不做，不出现入口 |
 | G6 | **视频消息 / 视频播放器** | mochi 无视频播放组件（`MochiWebPreviewCard` 仅网页） | 规格外（朋友圈不含视频、消息仅文字/图片/文件） | A：不做；B：批准第三方播放器库（Media3 + 自写控制条仍需特批） | 不做 |
-| G7 | **二维码生成/扫描** | mochi 无 QR 组件 | 加好友/群/分享用 rainId 搜索与 `MochiShareSheet` 分享卡片即可 | A：不做扫码加好友；B：批准第三方 QR 库并限定 UI | 不做 |
+| G7 | **二维码生成/扫描** | mochi 无 QR 组件 | 加好友/群/分享用 zakId 搜索与 `MochiShareSheet` 分享卡片即可 | A：不做扫码加好友；B：批准第三方 QR 库并限定 UI | 不做 |
 | G8 | **文件/PDF/Office 内嵌预览** | mochi 无文档预览组件；`MochiBrowserSheet` 仅网页 | 文件消息仅显示 `MochiTaskProgressCard` 元信息 + 下载 | A（推荐）：下载后调用系统「打开方式」；B：内嵌预览需第三方库（待批） | 按 A |
 | G9 | **地图/位置分享** | mochi 无地图组件 | 规格外 | 不做 | 不做 |
 | G10 | **Compose Foundation 布局原语边界** | 任何真实页面都需要在 mochi slot 内用 `Box/Row/Column/LazyColumn/Image` 摆放 mochi 组件/图片 | 全部页面 | **A（推荐）**：确认「布局原语 + `Image` 承载」不属于自写 UI 组件；**B**：零排布（不现实） | 按 A 执行，CI 仅拦截其它 UI 库与自写可复用控件 |

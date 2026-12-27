@@ -8,7 +8,7 @@
 
 | 约束 | 来源 | 架构含义 |
 |---|---|---|
-| 独立于 RainChat，服务端 Rust 全新实现 | owner | 不复用 `rainchat-server`；`server/` 下独立 Cargo workspace。 |
+| 独立品牌（历史背景：不再复用旧服务实现），服务端 Rust 全新实现 | owner | `server/` 下独立 Cargo workspace。 |
 | UI 100% 使用 mochi-compose 现成组件 | owner | App 只依赖 `io.github.feice11:mochi-compose` 及其官方模块（icons/nav-typed/navigation3/markdown/ios/nothing），不引入 Material3 控件或其它 UI 库；缺口走决策流程（见 `mochi-components.md`）。 |
 | 聊天基础设施用成熟开源 SDK | owner | 选型见 ADR-003。 |
 | 云端数据 + 本地缓存，Android 先行 | owner | Room 本地缓存 + 云端真相源 + 增量同步游标（ADR-004、§5）。 |
@@ -124,7 +124,7 @@ ZakChat/
 ### ADR-001：Monorepo 结构
 
 - **决策**：单仓库四顶层目录：`app/`（Kotlin Compose）、`server/`（Rust axum workspace）、`infra/`（compose/网关/沙箱/脚本）、`docs/`（规格、架构、契约）。
-- **理由**：P0–P3 由同一小团队推进，接口契约（`docs/openapi.yaml`）与两端代码同仓变更、原子提交；CI 可用路径过滤分别跑 Android 与 Rust；避免 RainChat 历史包袱。
+- **理由**：P0–P3 由同一小团队推进，接口契约（`docs/openapi.yaml`）与两端代码同仓变更、原子提交；CI 可用路径过滤分别跑 Android 与 Rust；避免旧系统历史包袱（历史背景）。
 - **后果**：Android Gradle 与 Cargo 各自独立构建目录；大型二进制/构建产物不入库（`.gitignore` 已覆盖 `app/build/`、`server/target/`）。
 
 ### ADR-002：服务端技术栈
@@ -599,7 +599,7 @@ Worker 处理单条触发：
 | 能力 | 中间件/函数 | 判定 | 失败 |
 |---|---|---|---|
 | 登录态 | `AuthUser` extractor | JWT 有效、`typ=access`、设备未吊销、用户未删除且 `is_virtual=false` | 401/403 `account_disabled` |
-| 创建虚拟联系人 | `require_elite` | `auth.is_elite == true` | 403 `elite_required` |
+| 创建虚拟联系人 | 无（0.1.2 取消 Elite） | 任意已登录用户 | — |
 | 控制面（编辑/删除/策略/代发/记忆/蒸馏/Runs/沙箱） | `require_virtual_owner` | 目标 `users.is_virtual=true` 且 `owner_id == auth.user_id`（先 404 不存在） | 403 `not_virtual_owner` |
 | 已删除虚拟联系人写操作 | 在 owner 校验之后 | `deleted_at IS NOT NULL` | 409 `virtual_contact_deleted` |
 | 代发 | `require_virtual_owner` + `ensure_member(contact_id, conversation_id)` + `ensure_member(auth.user_id, conversation_id)` | 二者均为活跃成员 | 403 `not_in_conversation` |
@@ -739,4 +739,4 @@ PUSH_PROVIDER=log
 ## 8. 演进与未决
 
 - 多机扩展（当单机不足）：`api` 无状态可多副本（Caddy 负载均衡）；`worker` 可按 Streams 消费组水平扩展（`vc:lock:{contact_id}` 已保证串行）；`mobileimsdk-gateway` 需会话粘性/多实例在线表同步（此时考虑切换方案 B，见 ADR-003 回退路径）；`zakchat_sandbox` 改为独立 runner 主机（worker 通过远程 Docker API/mTLS 管理，接口不变）。
-- 与 `spec.md` §14 相同的待确认问题（Pi 运行时、模型供应商、Elite、mochi 缺口、推送通道、MobileIMSDK 版本/部署、服务器/域名/证书、注册策略、群规则、数据保留）会直接影响本文件的参数与镜像选择；默认值已在文中标注。
+- 与 `spec.md` §14 相同的待确认问题（Pi 运行时、模型供应商、mochi 缺口、推送通道、MobileIMSDK 版本/部署、服务器/域名/证书、注册策略、群规则、数据保留）会直接影响本文件的参数与镜像选择；默认值已在文中标注。Elite 门槛已于 0.1.2 取消。

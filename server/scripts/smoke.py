@@ -35,15 +35,19 @@ def req_json(method, path, token, body, expected):
 alice=reg('smoke_alice'); bob=reg('smoke_bob'); carol=reg('smoke_carol')
 at=alice['access_token']; bt=bob['access_token']; ct=carol['access_token']
 me=req_json('GET','/api/v1/me',at,None,200); expect(me['username'] if 'username' in me else True,'me',me)
-expect(me['rain_id']=='smoke_alice','rain_id',me)
+expect(me['zak_id']=='smoke_alice','zak_id',me)
 # friends
 fr=req_json('POST','/api/v1/friends/requests',at,{'user_id':bob['user']['id']},201); rid=fr['id']
 req_json('POST',f'/api/v1/friends/requests/{rid}/accept',bt,None,200)
 f_list=req_json('GET','/api/v1/friends',at,None,200); expect(any(i['user']['id']==bob['user']['id'] for i in f_list['items']),'friend list',f_list)
 # virtual contact
 vc=req_json('POST','/api/v1/virtual-contacts',at,{'display_name':'Mochi','persona':'你是 Mochi。'},201); vid=vc['user']['id']
-s,b,_=call('POST','/api/v1/friends/requests',ct,{'user_id':vid}); expect(s==200 and b['auto_accepted'],'virtual auto accept',(s,b))
-s,b,_=call('POST','/api/v1/friends/requests',bt,{'user_id':vid}); expect(s==200 and b['auto_accepted'],'virtual auto accept bob',(s,b))
+s,b,_=call('POST','/api/v1/friends/requests',ct,{'user_id':vid}); expect(s==201 and b['status']=='pending' and not b['auto_accepted'],'virtual request pending',(s,b))
+req_json('POST',f'/api/v1/virtual-contacts/{vid}/friend-requests/{b["id"]}/accept',at,None,200)
+s,b,_=call('POST','/api/v1/friends/requests',bt,{'user_id':vid}); expect(s==201 and b['status']=='pending' and not b['auto_accepted'],'virtual request pending bob',(s,b))
+req_json('POST',f'/api/v1/virtual-contacts/{vid}/friend-requests/{b["id"]}/accept',at,None,200)
+pov=req_json('GET',f'/api/v1/virtual-contacts/{vid}/pov/friends',at,None,200); expect(any(i['user']['id']==bob['user']['id'] for i in pov['items']),'pov friends',pov)
+pov_conv=req_json('GET',f'/api/v1/virtual-contacts/{vid}/pov/conversations',at,None,200); expect(isinstance(pov_conv['items'],list),'pov conversations',pov_conv)
 # direct conversation alice-bob & bob-virtual
 conv=req_json('POST','/api/v1/conversations',at,{'type':'direct','peer_user_id':bob['user']['id']},201); cid=conv['id']
 s,b,_=call('POST','/api/v1/conversations',at,{'type':'direct','peer_user_id':bob['user']['id']}); expect(s==200 and b['id']==cid,'conv idempotent',(s,b))

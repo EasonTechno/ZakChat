@@ -261,13 +261,13 @@ pub async fn search_users(
         .await?,
     ))
 }
-pub async fn get_user_by_rain_id(
+pub async fn get_user_by_zak_id(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-    ApiPath(rain_id): ApiPath<String>,
+    ApiPath(zak_id): ApiPath<String>,
 ) -> AppResult<Json<UserView>> {
     Ok(Json(
-        user::get_user_by_rain_id(&state, &auth.user, &rain_id).await?,
+        user::get_user_by_zak_id(&state, &auth.user, &zak_id).await?,
     ))
 }
 pub async fn get_user(
@@ -845,6 +845,134 @@ pub async fn impersonate(
     ApiJson(req): ApiJson<ImpersonateRequest>,
 ) -> AppResult<(StatusCode, Json<MessageView>)> {
     let (view, created) = virtual_contact::impersonate(&state, &auth.user, contact_id, req).await?;
+    Ok((
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(view),
+    ))
+}
+// Owner-side friend request approval + virtual contact POV (owner only)
+pub async fn list_vc_friend_requests(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<FriendRequestsQuery>,
+) -> AppResult<Json<FriendshipListResponse>> {
+    let limit = crate::validation::normalize_limit(q.limit, 20, 100)?;
+    let offset = crate::cursor::decode_offset(q.cursor.as_deref())?;
+    Ok(Json(
+        virtual_contact::list_contact_friend_requests(
+            &state,
+            &auth.user,
+            contact_id,
+            q.direction.as_deref(),
+            q.status,
+            limit,
+            offset,
+        )
+        .await?,
+    ))
+}
+pub async fn accept_vc_friend_request(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((contact_id, request_id)): ApiPath<(Uuid, Uuid)>,
+) -> AppResult<Json<FriendshipView>> {
+    Ok(Json(
+        virtual_contact::accept_contact_friend_request(&state, &auth.user, contact_id, request_id)
+            .await?,
+    ))
+}
+pub async fn reject_vc_friend_request(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((contact_id, request_id)): ApiPath<(Uuid, Uuid)>,
+) -> AppResult<Json<FriendshipView>> {
+    Ok(Json(
+        virtual_contact::reject_contact_friend_request(&state, &auth.user, contact_id, request_id)
+            .await?,
+    ))
+}
+pub async fn vc_pov_friends(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<FriendsQuery>,
+) -> AppResult<Json<FriendListResponse>> {
+    let limit = crate::validation::normalize_limit(q.limit, 100, 500)?;
+    let offset = crate::cursor::decode_offset(q.cursor.as_deref())?;
+    Ok(Json(
+        virtual_contact::pov_friends(
+            &state,
+            &auth.user,
+            contact_id,
+            q.q.as_deref(),
+            limit,
+            offset,
+        )
+        .await?,
+    ))
+}
+pub async fn vc_pov_friend_requests(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<FriendRequestsQuery>,
+) -> AppResult<Json<FriendshipListResponse>> {
+    let limit = crate::validation::normalize_limit(q.limit, 20, 100)?;
+    let offset = crate::cursor::decode_offset(q.cursor.as_deref())?;
+    Ok(Json(
+        virtual_contact::pov_friend_requests(
+            &state,
+            &auth.user,
+            contact_id,
+            q.direction.as_deref(),
+            q.status,
+            limit,
+            offset,
+        )
+        .await?,
+    ))
+}
+pub async fn vc_pov_send_friend_request(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<CreateFriendRequest>,
+) -> AppResult<(StatusCode, Json<FriendshipView>)> {
+    let (view, auto) =
+        virtual_contact::pov_send_friend_request(&state, &auth.user, contact_id, req).await?;
+    Ok((
+        if auto {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        },
+        Json(view),
+    ))
+}
+pub async fn vc_pov_conversations(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<PageQuery>,
+) -> AppResult<Json<ConversationListResponse>> {
+    let (limit, offset) = page(q.limit, q.cursor.as_deref(), 50, 100)?;
+    Ok(Json(
+        virtual_contact::pov_conversations(&state, &auth.user, contact_id, limit, offset).await?,
+    ))
+}
+pub async fn vc_pov_start_conversation(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(contact_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<PovStartConversationRequest>,
+) -> AppResult<(StatusCode, Json<ConversationView>)> {
+    let (view, created) =
+        virtual_contact::pov_start_conversation(&state, &auth.user, contact_id, req).await?;
     Ok((
         if created {
             StatusCode::CREATED

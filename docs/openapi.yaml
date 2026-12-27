@@ -1,20 +1,21 @@
 openapi: 3.1.0
 info:
   title: ZakChat API
-  version: 0.1.0
+  version: 0.1.2
   description: |
     ZakChat REST 契约（P0）。字段名、枚举值、错误码与 `docs/spec.md`、`docs/data-model.md`、`docs/architecture.md` 保持一致。
 
     ## 约定
     - 认证：`Authorization: Bearer <access_token>`（JWT，15 分钟）。刷新令牌通过 `POST /api/v1/auth/refresh` 轮换。
     - 错误统一结构 `ErrorEnvelope`：`{"error":{"code":"...","message":"...","details":{},"request_id":"..."}}`；HTTP 状态见各响应，`error.code` 为稳定契约值。
-    - **虚拟联系人控制面**（编辑/删除/策略/代发/记忆/蒸馏/Runs/沙箱）仅创建者（owner）可访问；其他已登录用户一律返回 **403 `not_virtual_owner`**（响应体示例见 `components/responses/NotVirtualOwner`）。
+    - **虚拟联系人控制面与 POV**（编辑/删除/策略/代发/记忆/蒸馏/Runs/沙箱、好友申请审批、POV 好友/会话/申请、`POST /virtual-contacts` 外的所有 `/virtual-contacts/{contact_id}/…`）仅创建者（owner）可访问；其他已登录用户一律返回 **403 `not_virtual_owner`**（响应体示例见 `components/responses/NotVirtualOwner`）。创建虚拟联系人本身对所有已登录用户开放（0.1.2 起不再需要 Elite）。
     - 虚拟联系人账号不可登录：`POST /auth/login` 命中虚拟账号返回 403 `virtual_login_forbidden`；`/auth/refresh` 同理拒绝。
-    - 邮箱注册/登录：`POST /auth/register` 接受 `email`（主流邮箱域名白名单，trim + 小写归一化；非白名单域名返回 400 `email_domain_not_allowed`，重复返回 409 `email_taken`）与 `password`，`display_name` 可选；兼容旧 `username` 注册。`POST /auth/login` 接受 `email`/`identifier`/`username`（邮箱大小写不敏感）或既有 username/rain_id；错误统一 401 `invalid_credentials`。
+    - 0.1.2 变更：RainID 品牌统一为 **ZakID**（字段 `zak_id`，路径 `/users/by-zak-id/{zak_id}`；历史输入别名 `rain_id` 仅作兼容）；创建虚拟联系人取消 Elite 门槛（任意已登录用户可创建）；虚拟联系人好友申请默认 `pending`，创建者可通过审批接口或 POV 接口代其处理；默认策略新增 `auto_accept_friends`（默认 false）。
+    - 邮箱注册/登录：`POST /auth/register` 接受 `email`（主流邮箱域名白名单，trim + 小写归一化；非白名单域名返回 400 `email_domain_not_allowed`，重复返回 409 `email_taken`）与 `password`，`display_name` 可选；兼容旧 `username` 注册。`POST /auth/login` 接受 `email`/`identifier`/`username`（邮箱大小写不敏感）或既有 username/zak_id；错误统一 401 `invalid_credentials`。
     - 资料完成度：`profile_completed = display_name 非空且最终 avatar_url 非空`，仅 `register/login/refresh` 的 `user` 与 `/me`（SelfUser）返回 `email` / `profile_completed`；公开用户资料不返回 email。
     - 邮箱验证码（Resend）：`POST /auth/email-code` 发送 6 位数字验证码（只存 SHA-256、10 分钟有效、单次消费、最多 5 次尝试；同邮箱 60s 冷却、每小时 ≤10 次，可选 IP 每小时 ≤30 次）。`MAIL_ENABLED=true` 时 `POST /auth/register` 必须携带 `code`（`400 code_required/code_invalid/code_expired/code_too_many_attempts`）；`MAIL_ENABLED=false` 时沿用无码注册（测试/本地兼容）。找回密码走 `/auth/password/forgot` + `/auth/password/reset`（成功后吊销全部 refresh tokens）；对不存在邮箱返回相同 202 防枚举但不发信。
     - 列表分页：`cursor`（不透明）+ `limit`；消息历史使用 `before_seq`/`after_seq` + `limit`，结果按 `seq DESC` 返回。
-    - 幂等：发送消息以 `(sender_id, client_msg_id)` 幂等；重复提交返回 200（首次 201）。加好友对虚拟联系人自动通过并返回 200。
+    - 幂等：发送消息以 `(sender_id, client_msg_id)` 幂等；重复提交返回 200（首次 201）。虚拟联系人好友申请默认创建 `pending`（201）；仅当该虚拟联系人默认策略 `auto_accept_friends=true` 时自动通过（200，`auto_accepted=true`）。
     - 媒体：先 `POST /media/uploads` 获取预签名 PUT，直传对象存储后调用 `POST /media/uploads/{attachment_id}/complete`；附件在消息/动态 DTO 中带短时签名 `url`。
     - 实时：REST 为消息真相源；实时通道（MobileIMSDK S2C）只推送 `SyncEvent` 信封唤醒客户端，客户端随后调用 `GET /sync/events?cursor=` 增量拉取。
 servers:
@@ -100,7 +101,7 @@ paths:
                   value:
                     error: {code: code_too_many_attempts, message: 验证码尝试次数过多，请重新获取, details: {}, request_id: req_code_attempts}
         '409':
-          description: 邮箱已注册（`email_taken`）或用户名/rain_id 冲突（`username_taken` / `rain_id_taken`）
+          description: 邮箱已注册（`email_taken`）或用户名/zak_id 冲突（`username_taken` / `zak_id_taken`）
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorEnvelope'}
@@ -209,8 +210,8 @@ paths:
     post:
       tags: [Auth]
       operationId: login
-      summary: 登录（邮箱 / 既有用户名 / rain_id；虚拟联系人账号不可登录）
-      description: '`email`、`identifier` 或 `username` 任一提供：邮箱（大小写不敏感，归一化后匹配）或既有 `username`/`rain_id`。所有账号不存在/密码错误统一 401 `invalid_credentials`。命中 `is_virtual=true` 的用户返回 403 `virtual_login_forbidden`。'
+      summary: 登录（邮箱 / 既有用户名 / zak_id；虚拟联系人账号不可登录）
+      description: '`email`、`identifier` 或 `username` 任一提供：邮箱（大小写不敏感，归一化后匹配）或既有 `username`/`zak_id`。所有账号不存在/密码错误统一 401 `invalid_credentials`。命中 `is_virtual=true` 的用户返回 403 `virtual_login_forbidden`。'
       security: []
       requestBody:
         required: true
@@ -393,7 +394,7 @@ paths:
           in: query
           required: true
           schema: {type: string, minLength: 1, maxLength: 64}
-          description: rain_id 精确或 display_name 模糊匹配
+          description: zak_id 精确或 display_name 模糊匹配
         - {$ref: '#/components/parameters/Limit'}
         - {$ref: '#/components/parameters/Cursor'}
       responses:
@@ -403,13 +404,30 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/UserListResponse'}
         '401': {$ref: '#/components/responses/Unauthorized'}
-  /api/v1/users/by-rain-id/{rain_id}:
+  /api/v1/users/by-zak-id/{zak_id}:
     get:
       tags: [Users]
-      operationId: getUserByRainId
-      summary: 按 rainId 查询用户资料
+      operationId: getUserByZakId
+      summary: 按 zakId 查询用户资料
       parameters:
-        - {$ref: '#/components/parameters/RainIdPath'}
+        - {$ref: '#/components/parameters/ZakIdPath'}
+      responses:
+        '200':
+          description: 用户资料
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/users/by-rain-id/{zak_id}:
+    get:
+      tags: [Users]
+      operationId: getUserByRainIdCompat
+      deprecated: true
+      summary: 按 ZakID 查询用户资料（历史兼容别名；新客户端使用 /users/by-zak-id/{zak_id}）
+      description: '仅作旧客户端兼容（历史 RainID 路径名），语义与 `/users/by-zak-id/{zak_id}` 完全相同。'
+      parameters:
+        - {$ref: '#/components/parameters/ZakIdPath'}
       responses:
         '200':
           description: 用户资料
@@ -439,10 +457,11 @@ paths:
     post:
       tags: [Friends]
       operationId: createFriendRequest
-      summary: 发送好友申请（目标为未删除虚拟联系人时自动通过）
+      summary: 发送好友申请（虚拟联系人默认 pending，auto_accept_friends=true 时自动通过）
       description: |
-        - 目标 `is_virtual=true` 且 `deleted_at IS NULL` → 自动创建 `accepted` 关系，返回 **200**，`status="accepted"`、`auto_accepted=true`。
-        - 目标为真人 → 创建 `pending` 申请，返回 **201**。
+        - 目标为真人，或目标为虚拟联系人但默认策略 `auto_accept_friends=false`（默认）→ 创建 `pending` 申请，返回 **201**，`status="pending"`、`auto_accepted=false`。虚拟联系人申请由创建者通过 `/virtual-contacts/{id}/friend-requests` 审批。
+        - 目标为未删除虚拟联系人且其默认策略 `auto_accept_friends=true` → 自动创建 `accepted` 关系并创建直达会话，返回 **200**，`status="accepted"`、`auto_accepted=true`。
+        - 请求体接受 `user_id` 或 `zak_id`（`zak_id` 为规范字段；历史输入别名 `rain_id` 仍兼容）。
         - 目标已删除或不存在 → 404 `not_found`；目标为已删除虚拟联系人 → 409 `virtual_contact_deleted`；已有 pending/accepted → 409 `already_friends`；加自己 → 422。
       requestBody:
         required: true
@@ -451,7 +470,7 @@ paths:
             schema: {$ref: '#/components/schemas/CreateFriendRequest'}
       responses:
         '200':
-          description: 自动通过（虚拟联系人）或幂等命中已有 accepted 关系
+          description: 自动通过（目标虚拟联系人且 default policy auto_accept_friends=true）
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Friendship'}
@@ -1091,7 +1110,10 @@ paths:
       operationId: getMomentsFeed
       summary: 朋友圈流（自己 + 好友的 friends 可见 + 所有人 public 可见）
       parameters:
-        - {$ref: '#/components/parameters/Limit'}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 200, default: 20}
+          description: '0.1.2：上限提升到 200（Android 下拉刷新固定传 limit=100）'
         - {$ref: '#/components/parameters/Cursor'}
       responses:
         '200':
@@ -1107,7 +1129,9 @@ paths:
       summary: 某用户的动态（按可见性过滤）
       parameters:
         - {$ref: '#/components/parameters/UserIdPath'}
-        - {$ref: '#/components/parameters/Limit'}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 200, default: 20}
         - {$ref: '#/components/parameters/Cursor'}
       responses:
         '200':
@@ -1321,10 +1345,10 @@ paths:
     post:
       tags: [VirtualContacts]
       operationId: createVirtualContact
-      summary: 创建虚拟联系人（仅 Elite 用户）
+      summary: 创建虚拟联系人（任意已登录用户）
       description: |
-        创建 `users(is_virtual=true, owner_id=当前用户)`、`virtual_contacts`、默认策略（`auto_reply=true, allow_tools=true`），并自动建立创建者↔虚拟联系人的 accepted 好友关系。
-        非 Elite 返回 403 `elite_required`。
+        0.1.2 起取消 Elite 门槛，任意已登录用户均可创建。
+        创建 `users(is_virtual=true, owner_id=当前用户)`、`virtual_contacts`、默认策略（`auto_reply=true, allow_tools=true, auto_accept_friends=false`，可由 `policy` 覆盖），并自动建立创建者↔虚拟联系人的 accepted 好友关系。
       requestBody:
         required: true
         content:
@@ -1337,13 +1361,6 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/VirtualContact'}
         '401': {$ref: '#/components/responses/Unauthorized'}
-        '403':
-          description: 非 Elite（`elite_required`）
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
-              example:
-                error: {code: elite_required, message: 只有 Elite 用户可以创建虚拟联系人, details: {}, request_id: req_30}
         '422': {$ref: '#/components/responses/ValidationError'}
   /api/v1/virtual-contacts/mine:
     get:
@@ -1444,7 +1461,8 @@ paths:
     put:
       tags: [VirtualContacts]
       operationId: putVirtualContactDefaultPolicy
-      summary: 设置默认策略（autoReply / allowTools；仅创建者）
+      summary: 设置默认策略（autoReply / allowTools / auto_accept_friends；仅创建者）
+      description: '`auto_accept_friends` 默认 false：虚拟联系人收到的好友申请保持 pending，由创建者在面板/审批接口通过或拒绝；设为 true 后新的好友申请自动通过（200，`auto_accepted=true`）。省略该字段按 false 处理。'
       parameters:
         - {$ref: '#/components/parameters/ContactIdPath'}
       requestBody:
@@ -1512,6 +1530,259 @@ paths:
         '403': {$ref: '#/components/responses/NotVirtualOwner'}
         '404': {$ref: '#/components/responses/NotFound'}
 
+  # ───────────────────────────── VirtualContacts: Friend-request approval & POV ─────────────────────────────
+  /api/v1/virtual-contacts/{contact_id}/friend-requests:
+    get:
+      tags: [VirtualContacts]
+      operationId: listVirtualContactFriendRequests
+      summary: 虚拟联系人的好友申请列表（创建者审批队列 / POV；仅创建者）
+      description: '返回 `Friendship` 列表（含 requester/addressee/message/status）。`direction`: incoming=别人申请加虚拟联系人（默认）；outgoing=虚拟联系人发出的申请；all=全部。`status`: pending/accepted/rejected。非创建者 403 `not_virtual_owner`。'
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - name: direction
+          in: query
+          schema: {type: string, enum: [incoming, outgoing, all], default: incoming}
+        - name: status
+          in: query
+          schema: {type: string, enum: [pending, accepted, rejected]}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 好友申请列表
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FriendshipListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    post:
+      tags: [VirtualContacts]
+      operationId: sendVirtualContactFriendRequestCompat
+      deprecated: true
+      summary: 以虚拟联系人身份发送好友申请（历史兼容别名；推荐 POST /pov/friends/requests）
+      description: '与 `POST /api/v1/virtual-contacts/{contact_id}/pov/friends/requests` 等价。'
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateFriendRequest'}
+      responses:
+        '200':
+          description: 自动通过（目标虚拟联系人开启了 auto_accept_friends）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Friendship'}
+        '201':
+          description: 已发出 pending 申请
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Friendship'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 已存在好友/申请（`already_friends`）或虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /api/v1/virtual-contacts/{contact_id}/friend-requests/{request_id}/accept:
+    post:
+      tags: [VirtualContacts]
+      operationId: acceptVirtualContactFriendRequest
+      summary: 创建者代虚拟联系人通过好友申请（仅创建者）
+      description: '仅当该申请的被申请人（addressee）是此虚拟联系人时有效；通过后建立 accepted 好友关系并创建直达会话（含虚拟联系人↔申请人的会话），通知双方 sync_events。'
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - {$ref: '#/components/parameters/FriendshipIdPath'}
+      responses:
+        '200':
+          description: 已通过（返回更新后的 Friendship）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Friendship'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /api/v1/virtual-contacts/{contact_id}/friend-requests/{request_id}/reject:
+    post:
+      tags: [VirtualContacts]
+      operationId: rejectVirtualContactFriendRequest
+      summary: 创建者代虚拟联系人拒绝好友申请（仅创建者）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - {$ref: '#/components/parameters/FriendshipIdPath'}
+      responses:
+        '200':
+          description: 已拒绝（返回更新后的 Friendship）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Friendship'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /api/v1/virtual-contacts/{contact_id}/friends:
+    get:
+      tags: [VirtualContacts]
+      operationId: listVirtualContactFriendsCompat
+      deprecated: true
+      summary: 虚拟联系人视角好友列表（历史兼容别名；推荐 GET /pov/friends）
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - name: q
+          in: query
+          schema: {type: string, maxLength: 64}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 好友列表（与 GET /friends 同结构）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FriendListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/virtual-contacts/{contact_id}/pov/friends:
+    get:
+      tags: [VirtualContacts]
+      operationId: listVirtualContactPovFriends
+      summary: POV：虚拟联系人的好友/联系人列表（仅创建者）
+      description: '以虚拟联系人视角返回其 accepted 好友（与 GET /friends 同结构：`{items:[{user,is_virtual,friend_since}],next_cursor,has_more}`）。非创建者 403 `not_virtual_owner`。'
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - name: q
+          in: query
+          schema: {type: string, maxLength: 64}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 好友列表
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FriendListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/virtual-contacts/{contact_id}/pov/conversations:
+    get:
+      tags: [VirtualContacts]
+      operationId: listVirtualContactPovConversations
+      summary: POV：虚拟联系人的会话列表（仅创建者）
+      description: '以虚拟联系人视角返回其会话列表（与 GET /conversations 同结构）。'
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 会话列表
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ConversationListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    post:
+      tags: [VirtualContacts]
+      operationId: startVirtualContactPovConversation
+      summary: POV：以虚拟联系人身份发起或打开与好友的私聊（仅创建者）
+      description: '与 POST /conversations 同语义（要求双方为 accepted 好友，幂等）；新会话返回 201，已存在返回 200。'
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PovStartConversationRequest'}
+      responses:
+        '200':
+          description: 已存在的会话
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Conversation'}
+        '201':
+          description: 新建的会话
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Conversation'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          description: 非创建者（`not_virtual_owner`）或对方不是虚拟联系人的好友（`friend_required`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /api/v1/virtual-contacts/{contact_id}/pov/friends/requests:
+    get:
+      tags: [VirtualContacts]
+      operationId: listVirtualContactPovFriendRequests
+      summary: POV：虚拟联系人的好友申请列表（仅创建者）
+      description: '以虚拟联系人视角查询其收到/发出的好友申请（与 GET /friends/requests 同结构）。'
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+        - name: direction
+          in: query
+          schema: {type: string, enum: [incoming, outgoing, all], default: incoming}
+        - name: status
+          in: query
+          schema: {type: string, enum: [pending, accepted, rejected]}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 好友申请列表
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FriendshipListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    post:
+      tags: [VirtualContacts]
+      operationId: sendVirtualContactPovFriendRequest
+      summary: POV：以虚拟联系人身份发起好友申请（仅创建者）
+      description: '`requester` 为虚拟联系人；目标接收方按正常好友申请处理（待对方通过，`status="pending"`，201）。'
+      parameters:
+        - {$ref: '#/components/parameters/ContactIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateFriendRequest'}
+      responses:
+        '200':
+          description: 自动通过（目标虚拟联系人开启了 auto_accept_friends）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Friendship'}
+        '201':
+          description: 已发出 pending 申请
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Friendship'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 已存在好友/申请（`already_friends`）或虚拟联系人已注销（`virtual_contact_deleted`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+
   # ───────────────────────────── VirtualContacts: Impersonation ─────────────────────────────
   /api/v1/virtual-contacts/{contact_id}/impersonate:
     post:
@@ -1519,9 +1790,9 @@ paths:
       operationId: impersonateVirtualContact
       summary: 创建者代虚拟联系人发言（文字/图片/文件；不触发 AI 回复）
       description: |
-        以虚拟联系人身份在指定会话（直接或群）发送消息：`sender_id=contact_id`、`source="impersonation"`、`actor_id=当前创建者`。
-        要求：调用者是创建者；虚拟联系人未注销；调用者与该虚拟联系人均为目标会话活跃成员。
-        非创建者返回 403 `not_virtual_owner`。
+        以虚拟联系人身份在指定会话（直接或群）发送消息：`sender_id=contact_id`、`source="impersonation"`、`actor_id=当前创建者`，落库 `meta.impersonated_by=创建者`。
+        要求：调用者是创建者；虚拟联系人未注销；虚拟联系人是目标会话的活跃成员（创建者无需是会话成员——支持 POV 模式下在虚拟联系人↔好友的直达会话中代发）。
+        非创建者返回 403 `not_virtual_owner`；虚拟联系人不在会话中返回 403 `not_in_conversation`。
       parameters:
         - {$ref: '#/components/parameters/ContactIdPath'}
       requestBody:
@@ -1971,8 +2242,8 @@ components:
       in: path
       required: true
       schema: {type: string, format: uuid}
-    RainIdPath:
-      name: rain_id
+    ZakIdPath:
+      name: zak_id
       in: path
       required: true
       schema: {type: string, pattern: '^[a-z0-9_]{4,24}$'}
@@ -2150,7 +2421,6 @@ components:
         - refresh_token_reused
         - forbidden
         - not_virtual_owner
-        - elite_required
         - virtual_login_forbidden
         - account_disabled
         - not_in_conversation
@@ -2170,7 +2440,7 @@ components:
         - mail_disabled
         - mail_not_configured
         - mail_send_failed
-        - rain_id_taken
+        - zak_id_taken
         - already_friends
         - friend_request_exists
         - already_member
@@ -2220,10 +2490,10 @@ components:
         revoked_at: {type: [string, 'null'], format: date-time}
     UserSummary:
       type: object
-      required: [id, rain_id, display_name, is_virtual]
+      required: [id, zak_id, display_name, is_virtual]
       properties:
         id: {type: string, format: uuid}
-        rain_id: {type: string}
+        zak_id: {type: string}
         display_name: {type: string}
         avatar_url: {type: [string, 'null'], format: uri}
         avatar_url_expires_at: {type: [string, 'null'], format: date-time}
@@ -2306,7 +2576,7 @@ components:
         new_password: {type: string, minLength: 8, maxLength: 72}
     LoginRequest:
       type: object
-      description: '`identifier` / `email` / `username` 任一提供；邮箱大小写不敏感，兼容既有 username 与 rain_id。'
+      description: '`identifier` / `email` / `username` 任一提供；邮箱大小写不敏感，兼容既有 username 与 zak_id。'
       required: [password, device]
       anyOf:
         - required: [identifier]
@@ -2315,7 +2585,7 @@ components:
       properties:
         identifier:
           type: string
-          description: 邮箱、username 或 rain_id（兼容旧字段）
+          description: 邮箱、username 或 zak_id（兼容旧字段）
           minLength: 1
           maxLength: 254
         email: {type: string, format: email, description: 邮箱登录简写（大小写不敏感）}
@@ -2394,10 +2664,14 @@ components:
     # ───────────── Friends ─────────────
     CreateFriendRequest:
       type: object
-      description: user_id 与 rain_id 二选一必填
+      description: user_id 与 zak_id 二选一必填（历史输入别名 rain_id 仍兼容，仅反序列化）
       properties:
         user_id: {type: string, format: uuid}
-        rain_id: {type: string, pattern: '^[a-z0-9_]{4,24}$'}
+        zak_id: {type: string, pattern: '^[a-z0-9_]{4,24}$'}
+        rain_id:
+          type: string
+          deprecated: true
+          description: 历史输入别名，等价于 zak_id；新客户端请使用 zak_id
         message: {type: string, maxLength: 100}
     Friendship:
       type: object
@@ -2405,7 +2679,7 @@ components:
       properties:
         id: {type: string, format: uuid}
         status: {type: string, enum: [pending, accepted, rejected]}
-        auto_accepted: {type: boolean, description: 'true 表示目标为虚拟联系人而自动通过'}
+        auto_accepted: {type: boolean, description: 'true 表示目标为虚拟联系人且其 default policy auto_accept_friends=true 而自动通过'}
         requester: {$ref: '#/components/schemas/UserSummary'}
         addressee: {$ref: '#/components/schemas/UserSummary'}
         message: {type: [string, 'null']}
@@ -2871,10 +3145,12 @@ components:
       description: 群聊回复模式：仅被 @ 时回复 / 群内任意真人消息都回复
     PolicyValues:
       type: object
-      required: [auto_reply, allow_tools]
+      description: 默认策略（default scope）。`auto_accept_friends` 仅 default 生效（按好友覆盖不支持，恒为 null/省略）。
+      required: [auto_reply, allow_tools, auto_accept_friends]
       properties:
         auto_reply: {type: boolean}
         allow_tools: {type: boolean}
+        auto_accept_friends: {type: boolean, default: false, description: 是否自动通过虚拟联系人收到的好友申请（默认 false，保持 pending 由创建者审批）}
     FriendPolicyValues:
       type: object
       description: 按好友覆盖；null 或省略表示继承默认策略
@@ -2951,6 +3227,11 @@ components:
         overrides:
           type: array
           items: {$ref: '#/components/schemas/FriendPolicy'}
+    PovStartConversationRequest:
+      type: object
+      required: [user_id]
+      properties:
+        user_id: {type: string, format: uuid, description: 虚拟联系人的好友 userId}
     ImpersonateRequest:
       type: object
       required: [client_msg_id, conversation_id, content_type]

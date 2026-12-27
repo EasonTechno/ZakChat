@@ -736,6 +736,7 @@ async fn resend_http_contract_uses_env_key_and_from_header_with_code_in_html() {
         ("RESEND_API_KEY", "re_env_secret_key"),
         ("MAIL_FROM", "ZakChat <no-reply@send.imnzak.cn>"),
         ("RESEND_API_URL", endpoint.as_str()),
+        ("SANDBOX_RUNNER", "stub"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))

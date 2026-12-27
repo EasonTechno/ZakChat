@@ -145,13 +145,13 @@ pub async fn build_vc_view(
     })
 }
 
-async fn generate_rain_id(state: &AppState) -> AppResult<String> {
+async fn generate_zak_id(state: &AppState) -> AppResult<String> {
     for _ in 0..8 {
         let candidate = format!("vc_{}", hex::encode(rand::random::<[u8; 6]>()));
         if state
             .repos
             .users
-            .find_by_rain_id(&candidate)
+            .find_by_zak_id(&candidate)
             .await?
             .is_none()
         {
@@ -159,7 +159,7 @@ async fn generate_rain_id(state: &AppState) -> AppResult<String> {
         }
     }
     Err(AppError::internal(anyhow::anyhow!(
-        "failed to allocate virtual rain_id"
+        "failed to allocate virtual zak_id"
     )))
 }
 
@@ -209,9 +209,7 @@ pub async fn create_virtual_contact(
     caller: &User,
     req: CreateVirtualContactRequest,
 ) -> AppResult<VirtualContactView> {
-    if !caller.is_elite {
-        return Err(AppError::elite_required());
-    }
+    // Any authenticated user may create virtual contacts (Elite gate removed in 0.1.2).
     let display_name = validate_display_name(&req.display_name)?;
     let persona = validate_persona(&req.persona, "persona")?;
     let bio = validate_bio(req.bio.as_deref().unwrap_or(""))?;
@@ -221,13 +219,14 @@ pub async fn create_virtual_contact(
     let policy_values = req.policy.unwrap_or(PolicyValues {
         auto_reply: crate::services::DEFAULT_AUTO_REPLY,
         allow_tools: crate::services::DEFAULT_ALLOW_TOOLS,
+        auto_accept_friends: crate::services::DEFAULT_AUTO_ACCEPT_FRIENDS,
     });
     let now = Utc::now();
     let contact_id = Uuid::new_v4();
-    let rain_id = generate_rain_id(state).await?;
+    let zak_id = generate_zak_id(state).await?;
     let user = User {
         id: contact_id,
-        rain_id,
+        zak_id,
         username: None,
         email: None,
         password_hash: None,
@@ -262,6 +261,7 @@ pub async fn create_virtual_contact(
         friend_user_id: None,
         auto_reply: Some(policy_values.auto_reply),
         allow_tools: Some(policy_values.allow_tools),
+        auto_accept_friends: Some(policy_values.auto_accept_friends),
         updated_by: Some(caller.id),
         created_at: now,
         updated_at: now,
@@ -292,7 +292,7 @@ pub async fn create_virtual_contact(
         contact_id,
         caller.id,
         "virtual_contact_created",
-        serde_json::json!({"rain_id": user.rain_id}),
+        serde_json::json!({"zak_id": user.zak_id}),
         now,
     )
     .await;
@@ -591,12 +591,13 @@ pub async fn put_default_policy(
         friend_user_id: None,
         auto_reply: Some(values.auto_reply),
         allow_tools: Some(values.allow_tools),
+        auto_accept_friends: Some(values.auto_accept_friends),
         updated_by: Some(caller.id),
         created_at: now,
         updated_at: now,
     };
     let saved = state.repos.virtual_contacts.upsert_policy(policy).await?;
-    audit(state, contact_id, caller.id, "policy_updated", serde_json::json!({"scope":"default","auto_reply":values.auto_reply,"allow_tools":values.allow_tools}), now).await;
+    audit(state, contact_id, caller.id, "policy_updated", serde_json::json!({"scope":"default","auto_reply":values.auto_reply,"allow_tools":values.allow_tools,"auto_accept_friends":values.auto_accept_friends}), now).await;
     let policies = state
         .repos
         .virtual_contacts
@@ -657,6 +658,7 @@ pub async fn put_friend_policy(
         friend_user_id: Some(friend_user_id),
         auto_reply: values.auto_reply,
         allow_tools: values.allow_tools,
+        auto_accept_friends: None,
         updated_by: Some(caller.id),
         created_at: now,
         updated_at: now,
@@ -761,22 +763,38 @@ pub async fn impersonate(
     else {
         return Err(AppError::not_found());
     };
+    // Impersonation is allowed in any conversation the virtual contact itself
+    // belongs to (POV), including direct chats between the contact and a friend
+    // where the owner is not a conversation member.
     let Some(member) = state
         .repos
         .conversations
-        .find_member(conversation.id, caller.id)
+        .find_member(conversation.id, contact_id)
         .await?
     else {
         return Err(AppError::forbidden(
             "not_in_conversation",
-            "创建者必须是该会话的活跃成员才能代发",
+            "虚拟联系人不在该会话中，无法代发",
         ));
     };
     if member.left_at.is_some() {
         return Err(AppError::forbidden(
             "not_in_conversation",
-            "创建者必须是该会话的活跃成员才能代发",
+            "虚拟联系人已退出该会话，无法代发",
         ));
+    }
+    if conversation.conversation_type == crate::models::conversation::ConversationType::Direct {
+        let active = state
+            .repos
+            .conversations
+            .list_members(conversation.id, true)
+            .await?;
+        if !active.iter().any(|m| m.user_id == contact_id) {
+            return Err(AppError::forbidden(
+                "not_in_conversation",
+                "虚拟联系人不在该会话中，无法代发",
+            ));
+        }
     }
     if conversation.conversation_type == crate::models::conversation::ConversationType::Group {
         if let Some(gid) = conversation.group_id {
@@ -827,6 +845,150 @@ pub async fn impersonate(
         .await;
     }
     Ok((view, created))
+}
+
+// ---------------------------------------------------------------------------
+// Owner-side friend request approval + virtual contact POV (owner only)
+// ---------------------------------------------------------------------------
+pub async fn list_contact_friend_requests(
+    state: &AppState,
+    caller: &User,
+    contact_id: Uuid,
+    direction: Option<&str>,
+    status: Option<FriendshipStatus>,
+    limit: i64,
+    offset: i64,
+) -> AppResult<crate::models::friend::FriendshipListResponse> {
+    let (contact_user, _vc) = owner_guard(state, caller, contact_id).await?;
+    crate::services::friend::list_requests_for(
+        state,
+        contact_user.id,
+        direction,
+        status,
+        limit,
+        offset,
+    )
+    .await
+}
+
+pub async fn accept_contact_friend_request(
+    state: &AppState,
+    caller: &User,
+    contact_id: Uuid,
+    request_id: Uuid,
+) -> AppResult<crate::models::friend::FriendshipView> {
+    let (contact_user, _vc) = owner_guard(state, caller, contact_id).await?;
+    ensure_not_deleted(&contact_user)?;
+    let view = crate::services::friend::accept_request_for_contact(
+        state, caller.id, contact_id, request_id,
+    )
+    .await?;
+    let now = Utc::now();
+    audit(
+        state,
+        contact_id,
+        caller.id,
+        "friend_request_accepted",
+        serde_json::json!({"request_id": request_id, "requester_id": view.requester.id}),
+        now,
+    )
+    .await;
+    Ok(view)
+}
+
+pub async fn reject_contact_friend_request(
+    state: &AppState,
+    caller: &User,
+    contact_id: Uuid,
+    request_id: Uuid,
+) -> AppResult<crate::models::friend::FriendshipView> {
+    let (contact_user, _vc) = owner_guard(state, caller, contact_id).await?;
+    ensure_not_deleted(&contact_user)?;
+    let view = crate::services::friend::reject_request_for_contact(
+        state, caller.id, contact_id, request_id,
+    )
+    .await?;
+    let now = Utc::now();
+    audit(
+        state,
+        contact_id,
+        caller.id,
+        "friend_request_rejected",
+        serde_json::json!({"request_id": request_id, "requester_id": view.requester.id}),
+        now,
+    )
+    .await;
+    Ok(view)
+}
+
+pub async fn pov_friends(
+    state: &AppState,
+    caller: &User,
+    contact_id: Uuid,
+    q: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> AppResult<crate::models::friend::FriendListResponse> {
+    let (contact_user, _vc) = owner_guard(state, caller, contact_id).await?;
+    crate::services::friend::list_friends_for(state, &contact_user, q, limit, offset).await
+}
+
+pub async fn pov_friend_requests(
+    state: &AppState,
+    caller: &User,
+    contact_id: Uuid,
+    direction: Option<&str>,
+    status: Option<FriendshipStatus>,
+    limit: i64,
+    offset: i64,
+) -> AppResult<crate::models::friend::FriendshipListResponse> {
+    let (contact_user, _vc) = owner_guard(state, caller, contact_id).await?;
+    crate::services::friend::list_requests_for(
+        state,
+        contact_user.id,
+        direction,
+        status,
+        limit,
+        offset,
+    )
+    .await
+}
+
+pub async fn pov_send_friend_request(
+    state: &AppState,
+    caller: &User,
+    contact_id: Uuid,
+    req: crate::models::friend::CreateFriendRequest,
+) -> AppResult<(crate::models::friend::FriendshipView, bool)> {
+    let (contact_user, _vc) = owner_guard(state, caller, contact_id).await?;
+    ensure_not_deleted(&contact_user)?;
+    crate::services::friend::send_request(state, &contact_user, req).await
+}
+
+pub async fn pov_conversations(
+    state: &AppState,
+    caller: &User,
+    contact_id: Uuid,
+    limit: i64,
+    offset: i64,
+) -> AppResult<crate::models::conversation::ConversationListResponse> {
+    let (contact_user, _vc) = owner_guard(state, caller, contact_id).await?;
+    crate::services::conversation::list_conversations(state, &contact_user, limit, offset).await
+}
+
+pub async fn pov_start_conversation(
+    state: &AppState,
+    caller: &User,
+    contact_id: Uuid,
+    req: PovStartConversationRequest,
+) -> AppResult<(crate::models::conversation::ConversationView, bool)> {
+    let (contact_user, _vc) = owner_guard(state, caller, contact_id).await?;
+    ensure_not_deleted(&contact_user)?;
+    let create = crate::models::conversation::CreateConversationRequest {
+        conversation_type: crate::models::conversation::ConversationType::Direct,
+        peer_user_id: req.user_id,
+    };
+    crate::services::conversation::start_direct(state, &contact_user, create).await
 }
 
 // ---------------------------------------------------------------------------

@@ -10,6 +10,7 @@ import com.zakchat.android.data.model.ConversationKind
 import com.zakchat.android.data.model.Group
 import com.zakchat.android.data.model.VirtualContact
 import com.zakchat.android.ui.glue.GroupAvatarFor
+import com.zakchat.android.ui.glue.GroupAvatarMember
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
 import com.zakchat.android.ui.glue.LocalToast
@@ -78,6 +79,8 @@ fun LazyListScope.contactsListItems(
     filteredGroups: List<Group>,
     shownLetters: List<String>,
     groupedPeople: Map<String, List<ContactBookEntry>>,
+    meName: String = "我",
+    meAvatarPath: String? = null,
 ) {
     val peopleById = people.associateBy { it.id }
 
@@ -105,12 +108,17 @@ fun LazyListScope.contactsListItems(
             val nav = LocalNav.current
             val toast = LocalToast.current
             val scope = rememberCoroutineScope()
-            val memberNames = (group.memberIds + group.ownerId).distinct().mapNotNull { id -> peopleById[id]?.name ?: if (id == "me") "我" else null }.ifEmpty { listOf(group.name) }
+            val members = (group.memberIds + group.ownerId).distinct().mapNotNull { id ->
+                when {
+                    id == "me" -> GroupAvatarMember(meName.ifBlank { "我" }, meAvatarPath)
+                    else -> peopleById[id]?.let { GroupAvatarMember(it.name, it.avatarPath) }
+                }
+            }.ifEmpty { listOf(GroupAvatarMember(group.name, null)) }
             MochiListRow(
                 title = group.name,
                 subtitle = "${(group.memberIds + group.ownerId).distinct().size} 人",
                 leading = {
-                    GroupAvatarFor(memberNames = memberNames, size = 42.dp)
+                    GroupAvatarFor(members = members, size = 42.dp)
                 },
                 chevron = true,
                 onClick = {

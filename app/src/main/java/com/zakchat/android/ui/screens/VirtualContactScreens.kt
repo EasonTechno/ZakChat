@@ -4,6 +4,8 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -288,37 +290,23 @@ fun VirtualContactProfileScreen(virtualId: String) {
         return
     }
 
-    val sheet = rememberMochiSheetState()
     var confirmDelete by remember { mutableStateOf(false) }
-    var editName by remember(virtual.id, virtual.name) { mutableStateOf(virtual.name) }
-    var editNote by remember(virtual.id, virtual.note) { mutableStateOf(virtual.note) }
-    var editBio by remember(virtual.id, virtual.bio) { mutableStateOf(virtual.bio) }
-    var saveError by remember { mutableStateOf<String?>(null) }
+    var tapTimes by remember(virtual.id) { mutableStateOf(listOf<Long>()) }
 
-    val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
-        if (uri != null) {
-            scope.launch {
-                val imported = graph.media.importImage(uri, 512)
-                if (imported != null) {
-                    scope.launch {
-                        runCatching {
-                            graph.virtualContacts.update(virtual.copy(avatarPath = imported.path, updatedAt = System.currentTimeMillis()))
-                        }.onSuccess { toast.show("头像已更新") }
-                            .onFailure { toast.show("头像更新失败：${(it as? ApiException)?.userMessage() ?: it.message ?: "未知错误"}") }
-                    }
-                } else {
-                    toast.show("头像读取失败")
-                }
-            }
+    fun onAvatarTap() {
+        val now = System.currentTimeMillis()
+        val recent = (tapTimes.filter { now - it <= 3_000L } + now).takeLast(8)
+        if (recent.size >= 5) {
+            tapTimes = emptyList()
+            nav.push(Routes.virtualUnlock(virtual.id))
+        } else {
+            tapTimes = recent
         }
     }
 
     MochiLazyCompactTitleScaffold(
         title = virtual.name,
         navigationIcon = { MochiBackButton() },
-        actions = {
-            MochiBarButton(text = "编辑", onClick = { sheet.show() })
-        },
     ) {
         item(key = "contact-hero") {
             Column(
@@ -326,7 +314,18 @@ fun VirtualContactProfileScreen(virtualId: String) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                MochiAvatarFor(virtual.name, virtual.avatarPath, 88.dp)
+                Box(
+                    modifier = Modifier
+                        .size(96.dp)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { onAvatarTap() },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    MochiAvatarFor(virtual.name, virtual.avatarPath, 88.dp)
+                }
                 Text(
                     text = virtual.name,
                     style = MochiTheme.textStyles.headlineSmall.emphasized(),
@@ -357,9 +356,6 @@ fun VirtualContactProfileScreen(virtualId: String) {
                     }) {
                         Text("发消息")
                     }
-                    MochiButton(onClick = { sheet.show() }, style = MochiButtonStyle.Tonal) {
-                        Text("编辑资料")
-                    }
                 }
             }
         }
@@ -374,58 +370,6 @@ fun VirtualContactProfileScreen(virtualId: String) {
         item(key = "contact-danger") {
             MochiListSection(footer = "删除好友不会删除本机聊天记录。") {
                 MochiListButton(text = "删除好友", destructive = true, onClick = { confirmDelete = true })
-            }
-        }
-    }
-
-    MochiSheet(state = sheet) {
-        MochiSheetHeader(
-            title = "编辑好友",
-            navigationIcon = {
-                MochiBarIconButton(onClick = { sheet.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
-                }
-            },
-        )
-        MochiSheetContent {
-            MochiListSection {
-                MochiListRow(
-                    title = "更换头像",
-                    subtitle = "从系统相册选择",
-                    leading = { MochiAvatarFor(virtual.name, virtual.avatarPath, 44.dp) },
-                    chevron = true,
-                    onClick = { avatarPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                )
-                MochiListTextFieldRow(value = editName, onValueChange = { editName = it.take(32) }, label = "昵称", placeholder = "好友昵称")
-                MochiListTextFieldRow(value = editNote, onValueChange = { editNote = it.take(60) }, label = "备注", placeholder = "可选")
-                MochiListTextFieldRow(value = editBio, onValueChange = { editBio = it.take(200) }, label = "简介", placeholder = "一句话介绍", singleLine = false, maxLines = 3)
-            }
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                MochiButton(
-                    onClick = {
-                        if (editName.isBlank()) return@MochiButton
-                        scope.launch {
-                            runCatching {
-                                graph.virtualContacts.update(
-                                    virtual.copy(
-                                        name = editName.trim(),
-                                        note = editNote.trim(),
-                                        bio = editBio.trim(),
-                                        updatedAt = System.currentTimeMillis(),
-                                    ),
-                                )
-                            }.onSuccess {
-                                sheet.hide()
-                                toast.show("已保存")
-                            }.onFailure { error ->
-                                saveError = (error as? ApiException)?.userMessage() ?: error.message ?: "保存失败"
-                            }
-                        }
-                    },
-                    enabled = editName.isNotBlank(),
-                ) {
-                    Text("保存")
-                }
             }
         }
     }
@@ -449,15 +393,6 @@ fun VirtualContactProfileScreen(virtualId: String) {
                         }
                 }
             },
-        ),
-    )
-    MochiDialog(
-        visible = saveError != null,
-        onDismissRequest = { saveError = null },
-        title = "保存失败",
-        message = saveError.orEmpty(),
-        actions = persistentListOf(
-            MochiDialogAction("知道了", MochiDialogActionRole.Cancel) { saveError = null },
         ),
     )
 }

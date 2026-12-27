@@ -64,6 +64,7 @@ import com.zakchat.android.ui.glue.LocalBrowser
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
 import com.zakchat.android.ui.glue.GroupAvatarFor
+import com.zakchat.android.ui.glue.GroupAvatarMember
 import com.zakchat.android.ui.glue.GroupMemberInfo
 import com.zakchat.android.ui.glue.GroupMemberRole
 import com.zakchat.android.ui.glue.LocalToast
@@ -76,6 +77,7 @@ import com.zakchat.android.ui.glue.formatBytes
 import com.zakchat.android.ui.glue.formatDuration
 import com.zakchat.android.ui.glue.formatFullTime
 import com.zakchat.android.ui.glue.formatGroupStamp
+import com.zakchat.android.ui.glue.groupAvatarMembersOf
 import com.zakchat.android.ui.glue.groupMembersOf
 import com.zakchat.android.ui.glue.hostOf
 import com.zakchat.android.ui.glue.messagePreviewText
@@ -255,8 +257,9 @@ fun ChatScreen(conversationId: String) {
         conversation.kind == ConversationKind.Group -> if (groupDissolved) "${members.size} 人 · 已解散" else "${members.size} 人 · 群聊"
         else -> peerNote.ifBlank { "好友" }
     }
-    val groupMemberNames = remember(members, group) {
-        members.map { it.name }.ifEmpty { listOfNotNull(group?.name) }
+    val groupAvatarMembers = remember(members, group) {
+        members.map { GroupAvatarMember(it.name, it.avatarPath) }
+            .ifEmpty { listOfNotNull(group?.name?.let { GroupAvatarMember(it) }) }
     }
 
     var draft by rememberSaveable(conversationId) { mutableStateOf(conversation.draft) }
@@ -585,7 +588,7 @@ fun ChatScreen(conversationId: String) {
                                     contentPadding = PaddingValues(horizontal = 2.dp, vertical = 0.dp),
                                 ) {
                                     GroupAvatarFor(
-                                        memberNames = groupMemberNames,
+                                        members = groupAvatarMembers,
                                         size = 36.dp,
                                         borderColor = MochiDefaults.groupedBackground(),
                                     )
@@ -594,9 +597,7 @@ fun ChatScreen(conversationId: String) {
                                 ChatHeaderAvatar(
                                     name = title,
                                     avatarPath = peerAvatar,
-                                    enableFiveTap = virtual != null,
                                     onTap = openPeerProfile,
-                                    onFiveTap = { virtual?.let { nav.push(Routes.virtualUnlock(it.id)) } },
                                 )
                             }
                         }
@@ -612,7 +613,6 @@ fun ChatScreen(conversationId: String) {
                             }
                         }
                     },
-                    backdrop = backdrop,
                 )
                 if (group != null && (group.announcement.isNotBlank() || group.dissolved)) {
                     Row(
@@ -958,14 +958,9 @@ fun ChatScreen(conversationId: String) {
         )
     }.toImmutableList()
 
-    fun groupNamesForGroupId(groupId: String?): List<String> {
+    fun groupAvatarMembersForGroupId(groupId: String?): List<GroupAvatarMember> {
         val g = groups.firstOrNull { it.id == groupId } ?: return emptyList()
-        return (g.memberIds + g.ownerId).distinct().mapNotNull { id ->
-            when {
-                id == ME_ID -> profile.nickname.ifBlank { "我" }
-                else -> virtuals.firstOrNull { it.id == id }?.name ?: contacts.firstOrNull { it.id == id }?.name
-            }
-        }.ifEmpty { listOf(g.name) }
+        return groupAvatarMembersOf(g, contacts, virtuals, profile.nickname, profile.avatarPath)
     }
 
     suspend fun forwardToConversation(target: Conversation, targetTitle: String) {
@@ -996,7 +991,7 @@ fun ChatScreen(conversationId: String) {
                     avatar = {
                         if (target.kind == ConversationKind.Group) {
                             GroupAvatarFor(
-                                memberNames = groupNamesForGroupId(target.groupId),
+                                members = groupAvatarMembersForGroupId(target.groupId),
                                 size = MochiShareSheetDefaults.ContactAvatarSize,
                             )
                         } else {

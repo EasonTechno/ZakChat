@@ -27,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.data.model.ConversationKind
 import com.zakchat.android.ui.glue.GroupAvatarFor
+import com.zakchat.android.ui.glue.GroupAvatarMember
 import com.zakchat.android.data.model.FriendRequestStatus
 import com.zakchat.android.data.remote.ApiException
 import com.zakchat.android.ui.glue.LocalGraph
@@ -270,32 +271,11 @@ fun ContactProfileScreen(contactId: String) {
         return
     }
 
-    val sheet = rememberMochiSheetState()
     var confirmDelete by remember { mutableStateOf(false) }
-    var editName by remember(contact.id, contact.name) { mutableStateOf(contact.name) }
-    var editNote by remember(contact.id, contact.note) { mutableStateOf(contact.note) }
-    var editBio by remember(contact.id, contact.bio) { mutableStateOf(contact.bio) }
-
-    val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
-        if (uri != null) {
-            scope.launch {
-                val imported = graph.media.importImage(uri, 512)
-                if (imported != null) {
-                    graph.contacts.updateContact(contact.id, avatarPath = imported.path)
-                    toast.show("头像已更新")
-                } else {
-                    toast.show("头像读取失败")
-                }
-            }
-        }
-    }
 
     MochiLazyCompactTitleScaffold(
         title = contact.name,
         navigationIcon = { MochiBackButton() },
-        actions = {
-            MochiBarButton(text = "编辑", onClick = { sheet.show() })
-        },
     ) {
         item(key = "contact-hero") {
             Column(
@@ -334,9 +314,6 @@ fun ContactProfileScreen(contactId: String) {
                     }) {
                         Text("发消息")
                     }
-                    MochiButton(onClick = { sheet.show() }, style = MochiButtonStyle.Tonal) {
-                        Text("编辑资料")
-                    }
                 }
             }
         }
@@ -351,46 +328,6 @@ fun ContactProfileScreen(contactId: String) {
         item(key = "contact-danger") {
             MochiListSection(footer = "删除好友不会删除本机聊天记录。") {
                 MochiListButton(text = "删除好友", destructive = true, onClick = { confirmDelete = true })
-            }
-        }
-    }
-
-    MochiSheet(state = sheet) {
-        MochiSheetHeader(
-            title = "编辑好友",
-            navigationIcon = {
-                MochiBarIconButton(onClick = { sheet.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
-                }
-            },
-        )
-        MochiSheetContent {
-            MochiListSection {
-                MochiListRow(
-                    title = "更换头像",
-                    subtitle = "从系统相册选择",
-                    leading = { MochiAvatarFor(contact.name, contact.avatarPath, 44.dp) },
-                    chevron = true,
-                    onClick = { avatarPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                )
-                MochiListTextFieldRow(value = editName, onValueChange = { editName = it.take(32) }, label = "昵称", placeholder = "好友昵称")
-                MochiListTextFieldRow(value = editNote, onValueChange = { editNote = it.take(60) }, label = "备注", placeholder = "可选")
-                MochiListTextFieldRow(value = editBio, onValueChange = { editBio = it.take(200) }, label = "简介", placeholder = "一句话介绍", singleLine = false, maxLines = 3)
-            }
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                MochiButton(
-                    onClick = {
-                        if (editName.isBlank()) return@MochiButton
-                        scope.launch {
-                            graph.contacts.updateContact(contact.id, name = editName, note = editNote, bio = editBio)
-                            sheet.hide()
-                            toast.show("已保存")
-                        }
-                    },
-                    enabled = editName.isNotBlank(),
-                ) {
-                    Text("保存")
-                }
             }
         }
     }
@@ -449,6 +386,8 @@ fun GroupCreateScreen() {
         selected.toList().mapNotNull { id -> members.firstOrNull { it.id == id }?.name }
     }
     val previewNames = listOf(profile.nickname.ifBlank { "我" }) + selectedNames
+    val previewMembers = listOf(GroupAvatarMember(profile.nickname.ifBlank { "我" }, profile.avatarPath)) +
+        selected.toList().mapNotNull { id -> members.firstOrNull { it.id == id }?.let { GroupAvatarMember(it.name, it.avatarPath) } }
 
     val canCreate = name.isNotBlank() && selected.isNotEmpty() && !creating
 
@@ -487,7 +426,7 @@ fun GroupCreateScreen() {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                GroupAvatarFor(memberNames = previewNames, size = 64.dp)
+                GroupAvatarFor(members = previewMembers, size = 64.dp)
                 Text(
                     text = if (selectedNames.isEmpty()) "选择成员后即可创建群聊" else "群头像由 ${previewNames.size} 位成员头像堆叠",
                     style = MochiTheme.textStyles.footnote,

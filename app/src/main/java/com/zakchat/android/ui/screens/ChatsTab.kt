@@ -26,6 +26,7 @@ import com.zakchat.android.ui.glue.launchRequest
 import com.zakchat.android.ui.glue.MochiAvatarFor
 import com.zakchat.android.ui.glue.Routes
 import com.zakchat.android.ui.glue.formatChatTime
+import com.zakchat.android.ui.glue.groupAvatarMembersOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.launch
 import ui.feice.mochi.basic.MochiBadge
@@ -185,13 +186,8 @@ internal fun ConversationRow(conversation: Conversation, graph: AppGraph, nav: M
     val preview = conversation.draft.takeIf { it.isNotBlank() }?.let { "[草稿] $it" }
         ?: conversation.lastMessagePreview
         ?: "开始聊天"
-    val groupMemberNames = remember(group, contacts, virtuals, profile) {
-        if (group == null) emptyList() else (group.memberIds + group.ownerId).distinct().mapNotNull { id ->
-            when {
-                id == ME_ID -> profile.nickname.ifBlank { "我" }
-                else -> virtuals.firstOrNull { it.id == id }?.name ?: contacts.firstOrNull { it.id == id }?.name
-            }
-        }.ifEmpty { listOf(group.name) }
+    val groupAvatarMembers = remember(group, contacts, virtuals, profile) {
+        if (group == null) emptyList() else groupAvatarMembersOf(group, contacts, virtuals, profile.nickname, profile.avatarPath)
     }
 
     val menuItems = remember(conversation.id, conversation.pinned, conversation.muted, conversation.unreadCount) {
@@ -235,7 +231,7 @@ internal fun ConversationRow(conversation: Conversation, graph: AppGraph, nav: M
         },
         leading = {
             if (conversation.kind == ConversationKind.Group) {
-                GroupAvatarFor(memberNames = groupMemberNames, size = 42.dp)
+                GroupAvatarFor(members = groupAvatarMembers, size = 42.dp)
             } else {
                 MochiAvatarFor(title, avatarPath, 42.dp)
             }

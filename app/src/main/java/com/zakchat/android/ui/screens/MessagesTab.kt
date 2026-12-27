@@ -58,6 +58,7 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
     val contacts by graph.contacts.contacts.collectAsState()
     val requests by graph.contacts.requests.collectAsState()
     val virtuals by graph.virtualContacts.virtualContacts.collectAsState()
+    val profile by graph.auth.profile.collectAsState()
     val groups by graph.groups.groups.collectAsState()
 
     var chatQuery by rememberSaveable { mutableStateOf("") }
@@ -187,6 +188,8 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
                     filteredGroups = filteredGroups,
                     shownLetters = shownLetters,
                     groupedPeople = groupedPeople,
+                    meName = profile.nickname,
+                    meAvatarPath = profile.avatarPath,
                 )
             }
             // 给悬浮在底栏上方的 FAB 留出空间，最后一项不会被遮挡

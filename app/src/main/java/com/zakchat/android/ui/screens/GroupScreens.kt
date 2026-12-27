@@ -25,6 +25,7 @@ import com.zakchat.android.data.model.ConversationKind
 import com.zakchat.android.data.model.Group
 import com.zakchat.android.data.model.ME_ID
 import com.zakchat.android.ui.glue.GroupAvatarFor
+import com.zakchat.android.ui.glue.GroupAvatarMember
 import com.zakchat.android.ui.glue.GroupMemberInfo
 import com.zakchat.android.ui.glue.GroupMemberRole
 import com.zakchat.android.ui.glue.LocalGraph
@@ -140,7 +141,7 @@ fun GroupSettingsScreen(groupId: String) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                GroupAvatarFor(memberNames = members.map { it.name }, size = 72.dp)
+                GroupAvatarFor(members = members.map { GroupAvatarMember(it.name, it.avatarPath) }, size = 72.dp)
                 Text(
                     text = group.name.ifBlank { "未命名群聊" },
                     style = MochiTheme.textStyles.headlineSmall.emphasized(),
@@ -211,7 +212,7 @@ fun GroupSettingsScreen(groupId: String) {
                 MochiListRow(
                     title = "群成员",
                     value = "${members.size} 人",
-                    leading = { GroupAvatarFor(memberNames = members.map { it.name }, size = 36.dp) },
+                    leading = { GroupAvatarFor(members = members.map { GroupAvatarMember(it.name, it.avatarPath) }, size = 36.dp) },
                     chevron = true,
                     onClick = { nav.push(Routes.groupMembers(group.id)) },
                 )

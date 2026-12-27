@@ -43,6 +43,7 @@ import com.zakchat.android.data.model.ME_ID
 import com.zakchat.android.data.model.MessageKind
 import com.zakchat.android.data.model.Moment
 import com.zakchat.android.ui.glue.GroupAvatarFor
+import com.zakchat.android.ui.glue.GroupAvatarMember
 import com.zakchat.android.ui.glue.LocalBrowser
 import com.zakchat.android.data.remote.ApiException
 import com.zakchat.android.ui.glue.LocalGraph
@@ -419,14 +420,15 @@ fun MomentsTab() {
         )
     }.toImmutableList()
 
-    fun groupNamesFor(groupId: String?): List<String> {
+    fun groupAvatarMembersFor(groupId: String?): List<GroupAvatarMember> {
         val g = graph.findGroup(groupId) ?: return emptyList()
         return (g.memberIds + g.ownerId).distinct().mapNotNull { id ->
             when {
-                id == ME_ID -> profile.nickname.ifBlank { "我" }
-                else -> virtuals.firstOrNull { it.id == id }?.name ?: contacts.firstOrNull { it.id == id }?.name
+                id == ME_ID -> GroupAvatarMember(profile.nickname.ifBlank { "我" }, profile.avatarPath)
+                else -> virtuals.firstOrNull { it.id == id }?.let { GroupAvatarMember(it.name, it.avatarPath) }
+                    ?: contacts.firstOrNull { it.id == id }?.let { GroupAvatarMember(it.name, it.avatarPath) }
             }
-        }.ifEmpty { listOf(g.name) }
+        }.ifEmpty { listOf(GroupAvatarMember(g.name, null)) }
     }
 
     suspend fun forwardMomentTo(target: Conversation, targetTitle: String) {
@@ -463,7 +465,7 @@ fun MomentsTab() {
                     channelLabel = if (target.kind == ConversationKind.Group) "群聊" else "最近聊天",
                     avatar = {
                         if (target.kind == ConversationKind.Group) {
-                            GroupAvatarFor(groupNamesFor(target.groupId), size = MochiShareSheetDefaults.ContactAvatarSize)
+                            GroupAvatarFor(groupAvatarMembersFor(target.groupId), size = MochiShareSheetDefaults.ContactAvatarSize)
                         } else {
                             MochiAvatarFor(targetTitle, targetAvatar, MochiShareSheetDefaults.ContactAvatarSize)
                         }

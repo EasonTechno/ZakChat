@@ -2,19 +2,27 @@ package com.zakchat.android.ui.glue
 
 import android.graphics.drawable.BitmapDrawable
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import coil.size.Scale
@@ -34,12 +42,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import ui.feice.mochi.basic.MochiAvatar
-import ui.feice.mochi.basic.MochiAvatarGroup
+import ui.feice.mochi.basic.MochiAvatarDefaults
 import ui.feice.mochi.basic.MochiBrowserState
 import ui.feice.mochi.basic.MochiToastState
+import ui.feice.mochi.basic.Text
 import ui.feice.mochi.effect.content.MochiProgressiveImage
 import ui.feice.mochi.navigation.MochiNavigator
 import ui.feice.mochi.shape.MochiRoundedRectangle
+import ui.feice.mochi.theme.MochiDefaults
 import ui.feice.mochi.theme.MochiTheme
 import androidx.compose.ui.platform.LocalContext
 import java.text.SimpleDateFormat
@@ -169,40 +179,93 @@ fun MochiAvatarFor(
     }
 }
 
+data class GroupAvatarMember(val name: String, val avatarPath: String? = null)
+
+fun groupAvatarMembersOf(
+    group: Group,
+    contacts: List<Contact>,
+    virtuals: List<VirtualContact>,
+    meName: String,
+    meAvatar: String?,
+): List<GroupAvatarMember> =
+    groupMembersOf(group, contacts, virtuals, meName, meAvatar).map { GroupAvatarMember(it.name, it.avatarPath) }
+
 /**
- * 群聊头像：多层圆形头像堆叠（MochiAvatarGroup）。
- * 传入成员昵称（含群主/我）；成员较多时自动用「+N」收尾并适配 42dp 等列表头像槽位宽度。
+ * 群聊头像：按 MochiAvatarGroup 的叠放规则显示成员真实头像（圆环、重叠、+N），
+ * 成员没有头像时才回退为首字母圆形占位。
  */
 @Composable
 fun GroupAvatarFor(
-    memberNames: List<String>,
+    members: List<GroupAvatarMember>,
     modifier: Modifier = Modifier,
     size: Dp = 42.dp,
     borderColor: Color? = null,
 ) {
-    val names = memberNames.map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("群聊") }
+    val list = members
+        .map { GroupAvatarMember(it.name.trim(), it.avatarPath?.trim()?.takeIf { p -> p.isNotEmpty() }) }
+        .filter { it.name.isNotEmpty() }
+        .ifEmpty { listOf(GroupAvatarMember("群聊", null)) }
     val max = if (size >= 56.dp) 3 else 2
     val avatarSize = when {
-        names.size <= 1 -> size
+        list.size <= 1 -> size
         max == 2 -> size / 1.72f
         else -> size / 2.42f
     }
-    val initials = names.map { initialsOf(it) }.toImmutableList()
-    if (borderColor != null) {
-        MochiAvatarGroup(
-            initials = initials,
-            modifier = modifier,
-            size = avatarSize,
-            max = max,
-            borderColor = borderColor,
-        )
+    val shown = if (list.size > max) list.take(max - 1) else list
+    val extra = list.size - shown.size
+    val ring = 2.dp
+    val ringColor = borderColor ?: MochiTheme.colorScheme.surface
+    Layout(
+        content = {
+            shown.forEach { member -> GroupAvatarMemberItem(member, avatarSize, ring, ringColor) }
+            if (extra > 0) {
+                Box(
+                    modifier = Modifier
+                        .size(avatarSize)
+                        .background(MochiTheme.colorScheme.surfaceContainerHigh, CircleShape)
+                        .border(ring, ringColor, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        "+$extra",
+                        style = MochiTheme.textStyles.footnote,
+                        color = MochiTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                    )
+                }
+            }
+        },
+        modifier = modifier,
+    ) { measurables, constraints ->
+        val placeables = measurables.map { it.measure(constraints.copy(minWidth = 0, minHeight = 0)) }
+        val px = avatarSize.roundToPx()
+        val step = (px * (1f - MochiAvatarDefaults.Overlap)).roundToInt()
+        val w = if (placeables.isEmpty()) 0 else step * (placeables.size - 1) + px
+        val rtl = layoutDirection == LayoutDirection.Rtl
+        layout(w, px) {
+            for (i in placeables.indices.reversed()) {
+                val x = if (rtl) w - px - i * step else i * step
+                placeables[i].place(x, 0)
+            }
+        }
+    }
+}
+
+@Composable
+private fun GroupAvatarMemberItem(member: GroupAvatarMember, size: Dp, ring: Dp, ringColor: Color) {
+    val bitmap = rememberMediaBitmap(member.avatarPath, 256)
+    val ringModifier = Modifier.border(ring, ringColor, CircleShape)
+    if (bitmap != null) {
+        MochiAvatar(size = size, modifier = ringModifier) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = member.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.matchParentSize(),
+            )
+        }
     } else {
-        MochiAvatarGroup(
-            initials = initials,
-            modifier = modifier,
-            size = avatarSize,
-            max = max,
-        )
+        MochiAvatar(initials = initialsOf(member.name), size = size, modifier = ringModifier)
     }
 }
 

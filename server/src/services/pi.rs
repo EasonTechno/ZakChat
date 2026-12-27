@@ -91,6 +91,11 @@ pub struct PiRunRequest {
     pub timeout_ms: u64,
     /// Extra host allowlist on top of the global `SANDBOX_NET_ALLOW`.
     pub network_allowlist: Vec<String>,
+    /// Creator BYOK credentials for this run; `#[serde(skip)]` guarantees the
+    /// key is never written to the sandbox request JSON on stdin. The adapter
+    /// registers it with the host gateway before launching the CLI.
+    #[serde(skip)]
+    pub byok: Option<crate::services::reply::ByokRunConfig>,
 }
 
 impl PiRunRequest {
@@ -188,6 +193,7 @@ impl PiRunRequest {
             messages,
             timeout_ms,
             network_allowlist,
+            byok: context.byok.clone(),
         }
     }
 }
@@ -581,6 +587,7 @@ mod tests {
             trigger_message: trigger,
             group_reply_mode: GroupReplyMode::MentionOnly,
             network_allowlist: Vec::new(),
+            byok: None,
         }
     }
 

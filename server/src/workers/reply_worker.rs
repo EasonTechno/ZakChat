@@ -532,12 +532,29 @@ impl ReplyWorker {
         recent.reverse();
         let progress_channel = mpsc::channel::<ReplyProgressEvent>(128);
         let (progress_tx, progress_rx) = progress_channel;
+        let owner_id = vuser.owner_id.unwrap_or_default();
+        let byok = if owner_id.is_nil() {
+            None
+        } else {
+            match self.state.ai.resolved_config(owner_id).await {
+                Ok(Some(cfg)) => Some(crate::services::reply::ByokRunConfig {
+                    base_url: cfg.base_url,
+                    model: cfg.model,
+                    api_key: cfg.api_key,
+                }),
+                Ok(None) => None,
+                Err(err) => {
+                    tracing::debug!(code = err.code(), "owner byok config unavailable for run");
+                    None
+                }
+            }
+        };
         let context = ReplyContext {
             run_id,
             progress: Some(progress_tx),
             trigger_id: primary.trigger.id,
             virtual_contact_id: contact_id,
-            owner_id: vuser.owner_id.unwrap_or_default(),
+            owner_id,
             requester_id: primary_sender_id,
             conversation_id: conversation.id,
             group_id: conversation.group_id,
@@ -557,6 +574,7 @@ impl ReplyWorker {
             trigger_message: primary.message.clone(),
             group_reply_mode: vcontact.group_reply_mode,
             network_allowlist: vcontact.network_allowlist.clone(),
+            byok,
         };
 
         let draft_run = VcRun {

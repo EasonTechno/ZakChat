@@ -569,6 +569,7 @@ pub struct AgentCliPiAdapter {
     sandbox_jwt: SandboxJwtService,
     gateway_url: String,
     proxy_url: Option<String>,
+    internal_token: Option<String>,
 }
 
 impl AgentCliPiAdapter {
@@ -584,12 +585,62 @@ impl AgentCliPiAdapter {
             sandbox_jwt,
             gateway_url: gateway_url.into(),
             proxy_url: None,
+            internal_token: None,
         }
     }
 
     pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
         self.proxy_url = proxy_url.filter(|u| !u.trim().is_empty());
         self
+    }
+
+    pub fn with_internal_token(mut self, internal_token: Option<String>) -> Self {
+        self.internal_token = internal_token.filter(|t| !t.trim().is_empty());
+        self
+    }
+
+    /// Registers per-run creator BYOK credentials with the host gateway
+    /// (worker -> gateway internal channel). The key stays in host memory and
+    /// is never written to the sandbox request JSON or event stream.
+    async fn register_run_key(
+        &self,
+        request: &PiRunRequest,
+        byok: &crate::services::reply::ByokRunConfig,
+    ) -> Result<(), PiAdapterError> {
+        let Some(token) = self.internal_token.as_deref() else {
+            return Err(PiAdapterError::Execution(
+                "byok run key requires INTERNAL_TOKEN on the worker".to_string(),
+            ));
+        };
+        let url = format!(
+            "{}/internal/sandbox/v1/run-key",
+            self.gateway_url.trim_end_matches('/')
+        );
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| PiAdapterError::Execution(format!("http client init failed: {e}")))?;
+        let resp = client
+            .post(&url)
+            .header("X-Internal-Token", token)
+            .header("X-Service", "worker")
+            .json(&serde_json::json!({
+                "contact_id": request.contact_id,
+                "run_id": request.run_id,
+                "base_url": byok.base_url,
+                "model": byok.model,
+                "api_key": byok.api_key,
+            }))
+            .send()
+            .await
+            .map_err(|e| PiAdapterError::Execution(format!("register run key failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(PiAdapterError::Execution(format!(
+                "register run key failed: gateway returned HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -600,6 +651,9 @@ impl PiAdapter for AgentCliPiAdapter {
         request: PiRunRequest,
         events: mpsc::Sender<PiRunEvent>,
     ) -> Result<PiRunResult, PiAdapterError> {
+        if let Some(byok) = request.byok.as_ref() {
+            self.register_run_key(&request, byok).await?;
+        }
         let tools: Vec<String> = request.tools.iter().map(|t| t.name.clone()).collect();
         let (sandbox_token, _exp) = self
             .sandbox_jwt
@@ -693,6 +747,7 @@ mod tests {
             messages: vec![],
             timeout_ms: 5_000,
             network_allowlist: vec!["api.example.com".into()],
+            byok: None,
         }
     }
 

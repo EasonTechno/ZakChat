@@ -439,6 +439,21 @@ async fn pi_cli_agent_loop_executes_workspace_tools_end_to_end_with_persona_and_
     let owner = user(&app, "owner_01", "Owner").await;
     let contact_id = create_virtual(&app, &owner, "Mochi").await;
     let base = format!("/api/v1/virtual-contacts/{contact_id}");
+    // Creator BYOK config: the worker registers it with the gateway per run, so
+    // the sandbox only sees a short-lived SANDBOX_TOKEN (never the key).
+    let ai_cfg = app
+        .put(
+            "/api/v1/me/ai-config",
+            Some(&owner.token),
+            json!({
+                "provider": "custom",
+                "base_url": format!("http://{mock_addr}/v1"),
+                "model": "byok-mock",
+                "api_key": "byok-secret-key"
+            }),
+        )
+        .await;
+    assert_eq!(ai_cfg.status, StatusCode::OK, "{}", ai_cfg.body);
     let memory = app
         .post(
             &format!("{base}/memories"),
@@ -478,8 +493,9 @@ async fn pi_cli_agent_loop_executes_workspace_tools_end_to_end_with_persona_and_
     // and the provider key was injected by the gateway only.
     let calls = mock.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 3, "two tool rounds + final reply");
-    assert_eq!(calls[0].0.as_deref(), Some("Bearer sk-test-provider-key"));
-    assert_eq!(calls[0].1["model"], "mock-model");
+    // BYOK key/base_url/model from the creator's config override gateway env defaults.
+    assert_eq!(calls[0].0.as_deref(), Some("Bearer byok-secret-key"));
+    assert_eq!(calls[0].1["model"], "byok-mock");
     let system = calls[0].1["messages"][0]["content"].as_str().unwrap();
     assert!(
         system.contains("你是一个冷静、好奇的虚拟伙伴。"),
@@ -489,6 +505,7 @@ async fn pi_cli_agent_loop_executes_workspace_tools_end_to_end_with_persona_and_
     assert!(system.contains("创建者"), "{system}");
     assert!(system.contains("workspace_"), "{system}");
     assert!(!system.contains("sk-test-provider-key"));
+    assert!(!system.contains("byok-secret-key"));
     assert!(!system.contains("SANDBOX_TOKEN"));
     let sent_tools: Vec<&str> = calls[0].1["tools"]
         .as_array()
@@ -576,6 +593,7 @@ async fn pi_cli_agent_loop_executes_workspace_tools_end_to_end_with_persona_and_
     let serialized = serde_json::to_string(&events.body).unwrap();
     for forbidden in [
         "sk-test-provider-key",
+        "byok-secret-key",
         "hands-e2e-sandbox-secret",
         "DATABASE_URL",
     ] {

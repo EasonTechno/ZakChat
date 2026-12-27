@@ -200,6 +200,27 @@ impl Default for ToolRegistry {
     }
 }
 
+/// Per-run creator BYOK credentials resolved by the worker. They are carried
+/// only in host memory and registered with the host gateway for the run
+/// (`POST /internal/sandbox/v1/run-key`); they are never serialized into the
+/// sandbox request or logs. `Debug` redacts the key.
+#[derive(Clone)]
+pub struct ByokRunConfig {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+}
+
+impl std::fmt::Debug for ByokRunConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ByokRunConfig")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ReplyContext {
     /// Pre-allocated `vc_runs.id`; used as the AI message `client_msg_id`.
@@ -225,6 +246,9 @@ pub struct ReplyContext {
     /// Per-contact `virtual_contacts.network_allowlist` (merged into the
     /// short-lived SANDBOX_TOKEN claims).
     pub network_allowlist: Vec<String>,
+    /// Creator's BYOK config for this run (host-only; registered with the
+    /// gateway out-of-band, never sent into the sandbox).
+    pub byok: Option<ByokRunConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

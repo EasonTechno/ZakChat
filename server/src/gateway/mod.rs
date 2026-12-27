@@ -49,6 +49,8 @@ pub const MAX_FETCH_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_LLM_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_RPM_PER_CONTACT: u32 = 20;
 pub const DEFAULT_DAILY_TOKENS_PER_CONTACT: u64 = 200_000;
+/// Lifetime of a per-run creator BYOK credential registered by the worker.
+pub const RUN_KEY_TTL_SECS: u64 = 900;
 
 /// Gateway configuration (all secrets come from environment variables only;
 /// never persisted into sandbox containers).
@@ -880,6 +882,29 @@ impl ToolDispatcher for HttpToolDispatcher {
     }
 }
 
+/// Per-run creator BYOK credentials registered out-of-band by the worker
+/// (`POST /internal/sandbox/v1/run-key`). Only the host gateway holds them;
+/// the sandbox receives just the short-lived `SANDBOX_TOKEN` (run_id claim).
+#[derive(Clone)]
+pub struct RunKeyEntry {
+    pub contact_id: Uuid,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub expires_at: Instant,
+}
+
+impl std::fmt::Debug for RunKeyEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunKeyEntry")
+            .field("contact_id", &self.contact_id)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
+}
+
 pub struct GatewayState {
     pub config: GatewayConfig,
     pub sandbox_jwt: SandboxJwtService,
@@ -889,6 +914,8 @@ pub struct GatewayState {
     pub fetcher: Arc<dyn HttpFetcher>,
     pub resolver: Arc<dyn HostResolver>,
     pub tools: Arc<dyn ToolDispatcher>,
+    /// `run_id -> creator BYOK credentials` (short TTL, host memory only).
+    pub run_keys: Mutex<HashMap<Uuid, RunKeyEntry>>,
 }
 
 impl GatewayState {
@@ -970,7 +997,31 @@ impl GatewayState {
             fetcher,
             resolver,
             tools,
+            run_keys: Mutex::new(HashMap::new()),
         }))
+    }
+
+    fn purge_run_keys(
+        &self,
+        now: Instant,
+    ) -> std::sync::MutexGuard<'_, HashMap<Uuid, RunKeyEntry>> {
+        let mut guard = self.run_keys.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| entry.expires_at > now);
+        guard
+    }
+
+    pub fn put_run_key(&self, run_id: Uuid, entry: RunKeyEntry) {
+        let mut guard = self.purge_run_keys(Instant::now());
+        guard.insert(run_id, entry);
+    }
+
+    pub fn get_run_key(&self, contact_id: Uuid, run_id: Uuid) -> Option<RunKeyEntry> {
+        let now = Instant::now();
+        let guard = self.purge_run_keys(now);
+        guard
+            .get(&run_id)
+            .filter(|entry| entry.contact_id == contact_id)
+            .cloned()
     }
 }
 
@@ -981,6 +1032,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/internal/sandbox/v1/llm/chat", post(llm_chat))
         .route("/internal/sandbox/v1/http/fetch", post(http_fetch))
         .route("/internal/sandbox/v1/tools/exec", post(tool_exec))
+        .route("/internal/sandbox/v1/run-key", post(register_run_key))
         .route("/internal/llm/complete", post(internal_complete))
         .route("/internal/llm/embed", post(internal_embed))
         .with_state(state)
@@ -1195,6 +1247,8 @@ fn clamp_max_tokens(body: &mut Map<String, Value>, cap: Option<u32>) {
 #[allow(clippy::too_many_arguments)]
 async fn forward_llm(
     state: &GatewayState,
+    upstream: &Arc<dyn LlmUpstream>,
+    api_key: &str,
     endpoint: &str,
     body: Map<String, Value>,
     action: &str,
@@ -1210,10 +1264,8 @@ async fn forward_llm(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let api_key = state.config.llm_api_key.clone().unwrap_or_default();
-    match state
-        .upstream
-        .request(endpoint, Value::Object(body), &api_key)
+    match upstream
+        .request(endpoint, Value::Object(body), api_key)
         .await
     {
         Ok(resp) => {
@@ -1392,7 +1444,12 @@ async fn llm_chat(
         return resp;
     }
     let tool_names = tool_names_from_body(obj).unwrap_or_default();
-    let model = inject_model(obj, &state.config.llm_model);
+    let run_key = state.get_run_key(claims.sub, claims.run_id);
+    let default_model = run_key
+        .as_ref()
+        .map(|key| key.model.as_str())
+        .unwrap_or(state.config.llm_model.as_str());
+    let model = inject_model(obj, default_model);
     if model.is_empty() {
         return gw_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1407,13 +1464,37 @@ async fn llm_chat(
     if let Err(err) = state.quota.check_daily_tokens(claims.sub).await {
         return gw_error(StatusCode::TOO_MANY_REQUESTS, err.code, err.message);
     }
-    let target = state
-        .config
-        .llm_base_url
-        .clone()
-        .unwrap_or_else(|| "llm-not-configured".to_string());
+    let (upstream, api_key, target): (Arc<dyn LlmUpstream>, String, String) = match run_key {
+        Some(entry) => {
+            let upstream: Arc<dyn LlmUpstream> = match ReqwestLlmUpstream::new(
+                Some(entry.base_url.clone()),
+                state.config.llm_timeout_ms,
+            ) {
+                Ok(upstream) => Arc::new(upstream),
+                Err(err) => {
+                    return gw_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        format!("invalid BYOK base URL: {err}"),
+                    );
+                }
+            };
+            (upstream, entry.api_key, entry.base_url)
+        }
+        None => (
+            state.upstream.clone(),
+            state.config.llm_api_key.clone().unwrap_or_default(),
+            state
+                .config
+                .llm_base_url
+                .clone()
+                .unwrap_or_else(|| "llm-not-configured".to_string()),
+        ),
+    };
     match forward_llm(
         &state,
+        &upstream,
+        &api_key,
         "chat/completions",
         obj.clone(),
         "llm_chat",
@@ -1665,6 +1746,86 @@ async fn http_fetch(
 }
 
 #[derive(Debug, Deserialize)]
+struct RunKeyBody {
+    contact_id: Uuid,
+    run_id: Uuid,
+    base_url: String,
+    model: String,
+    api_key: String,
+}
+
+/// Registers per-run creator BYOK credentials from the worker (internal
+/// channel only: `X-Internal-Token` + `X-Service`). The key stays in gateway
+/// memory with a short TTL and is used only for the matching contact+run
+/// `SANDBOX_TOKEN`; it is never logged or returned.
+async fn register_run_key(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(body): Json<RunKeyBody>,
+) -> Response {
+    if let Err(resp) = auth_internal(&state, &headers) {
+        return resp;
+    }
+    if body.contact_id.is_nil() || body.run_id.is_nil() {
+        return gw_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_error",
+            "contact_id and run_id are required",
+        );
+    }
+    let base_url = body.base_url.trim().trim_end_matches('/').to_string();
+    match Url::parse(&base_url) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() => {}
+        _ => {
+            return gw_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation_error",
+                "base_url must be an http(s) URL",
+            );
+        }
+    }
+    let model = body.model.trim().to_string();
+    if model.is_empty() || model.len() > 200 {
+        return gw_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_error",
+            "model is required",
+        );
+    }
+    let api_key = body.api_key.trim().to_string();
+    if api_key.is_empty() || api_key.chars().count() > 512 || api_key.contains(['\r', '\n']) {
+        return gw_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_error",
+            "api_key is invalid",
+        );
+    }
+    let host = Url::parse(&base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    state.put_run_key(
+        body.run_id,
+        RunKeyEntry {
+            contact_id: body.contact_id,
+            base_url,
+            model,
+            api_key,
+            expires_at: Instant::now() + Duration::from_secs(RUN_KEY_TTL_SECS),
+        },
+    );
+    state.audit.record(
+        "run_key_register",
+        Some(body.contact_id),
+        Some(body.run_id),
+        &host,
+        "ok",
+        json!({"model": body.model}),
+    );
+    (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+}
+
+#[derive(Debug, Deserialize)]
 struct ToolExecBody {
     tool: String,
     #[serde(default)]
@@ -1829,6 +1990,8 @@ async fn internal_complete(
     let action = format!("llm_complete_internal:{service}");
     match forward_llm(
         &state,
+        &state.upstream,
+        state.config.llm_api_key.as_deref().unwrap_or(""),
         "chat/completions",
         obj.clone(),
         &action,
@@ -1882,6 +2045,8 @@ async fn internal_embed(
     let action = format!("llm_embed_internal:{service}");
     match forward_llm(
         &state,
+        &state.upstream,
+        state.config.llm_api_key.as_deref().unwrap_or(""),
         "embeddings",
         obj.clone(),
         &action,
@@ -2620,6 +2785,56 @@ mod tests {
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{}", body);
         assert_eq!(body["error"]["code"], "llm_timeout");
         assert!(started.elapsed() < Duration::from_millis(450));
+    }
+
+    #[tokio::test]
+    async fn run_key_registration_requires_internal_token_and_binds_contact_run() {
+        let state = default_state(StubUpstream::returning(200, json!({})));
+        let router = build_router(state.clone());
+        let contact = Uuid::new_v4();
+        let run = Uuid::new_v4();
+        let body = json!({
+            "contact_id": contact,
+            "run_id": run,
+            "base_url": "https://api.example.com/v1",
+            "model": "byok-model",
+            "api_key": "byok-secret-123"
+        });
+        let (status, _) = send(
+            &router,
+            Method::POST,
+            "/internal/sandbox/v1/run-key",
+            vec![],
+            body.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let headers = vec![
+            (
+                HeaderName::from_static("x-internal-token"),
+                "test-internal-token".to_string(),
+            ),
+            (HeaderName::from_static("x-service"), "worker".to_string()),
+        ];
+        let (status, resp) = send(
+            &router,
+            Method::POST,
+            "/internal/sandbox/v1/run-key",
+            headers,
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        let entry = state.get_run_key(contact, run).expect("run key stored");
+        assert_eq!(entry.base_url, "https://api.example.com/v1");
+        assert_eq!(entry.model, "byok-model");
+        assert_eq!(entry.api_key, "byok-secret-123");
+        assert!(state.get_run_key(Uuid::new_v4(), run).is_none());
+        let audit = serde_json::to_string(&state.audit.entries()).unwrap();
+        assert!(
+            !audit.contains("byok-secret-123"),
+            "audit leaked key: {audit}"
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/EasonTechno/ZakChat/releases/download/v0.1.3/ZakChat-0.1.3-release.apk"><b>下载 v0.1.3 APK</b></a>
+  <a href="https://github.com/EasonTechno/ZakChat/releases/download/v0.1.4/ZakChat-0.1.4-release.apk"><b>下载 v0.1.4 APK</b></a>
   &nbsp;·&nbsp;
   <a href="https://82.156.99.214/healthz">服务状态</a>
   &nbsp;·&nbsp;
@@ -13,11 +13,11 @@
 </p>
 
 <p align="center">
-  <img src="assets/screens-1.png" alt="ZakChat 0.1.3 真实截图：主页五卡堆叠、资料页五连击、控制面板" width="100%" />
+  <img src="assets/screens-1.png" alt="ZakChat 0.1.4 真实截图：主页五卡堆叠、控制面板代发、控制面板好友" width="100%" />
 </p>
 
 <p align="center">
-  <img src="assets/screens-2.png" alt="ZakChat 0.1.3 真实截图：消息真实头像、群聊、虚拟联系人" width="100%" />
+  <img src="assets/screens-2.png" alt="ZakChat 0.1.4 真实截图：代发视角聊天、群聊、私聊无重复气泡" width="100%" />
 </p>
 
 <p align="center"><sub><b>产品矩阵</b> · <b>ZakChat</b> · <a href="https://github.com/EasonTechno/ZakMusic">ZakMusic</a> · <a href="https://github.com/EasonTechno/ZakTodo">ZakTodo</a> · <a href="https://github.com/EasonTechno/LinkerFrame">LinkerFrame</a> · <a href="https://github.com/EasonTechno/USACO-AKer">USACO AKer</a> · <a href="https://github.com/EasonTechno/USACO-Cert">USACO Cert</a></sub></p>
@@ -29,7 +29,7 @@
 
 - **Android**：Kotlin 2.3 · Jetpack Compose · mochi-compose 0.7.1 · SQLite 本地优先 · Coil
 - **服务端**：Rust 1.85 · Axum · PostgreSQL 16 · Redis · MinIO/S3 · WebSocket
-- **0.1.3 更新**：修复聊天页液态玻璃闪退；主页五卡堆叠 / 展开；虚拟联系人资料页五连击进入控制面板；他人资料只读；群聊真实头像堆叠；POV 代发修复
+- **0.1.4 更新**：修复真机液态玻璃聊天页白屏与加载慢；主页五卡堆叠位置与跟手飞卡 / 展开动画；控制面板「代发 / 好友」简化；代发视角直接进入会话；私聊 / 群聊无重复气泡自愈
 - **文档**：[`app/README.md`](app/README.md) · [`server/README.md`](server/README.md) · [`infra/README.md`](infra/README.md) · [`docs/`](docs/)
 
 ```bash

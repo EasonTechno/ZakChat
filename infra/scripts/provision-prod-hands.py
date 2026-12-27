@@ -205,7 +205,7 @@ services:
   sandbox-gateway:
     <<: *common
     image: {args.server_image}
-    command: ["/usr/local/bin/zakchat-gateway"]
+    entrypoint: ["/usr/local/bin/zakchat-gateway"]
     user: '10001:10001'
     mem_limit: 160m
     read_only: true

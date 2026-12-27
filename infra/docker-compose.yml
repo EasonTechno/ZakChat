@@ -107,7 +107,7 @@ services:
       context: ../server
       dockerfile: Dockerfile
     container_name: zakchat-sandbox-gateway
-    command: ["/usr/local/bin/zakchat-gateway"]
+    entrypoint: ["/usr/local/bin/zakchat-gateway"]
     depends_on:
       redis:
         condition: service_healthy

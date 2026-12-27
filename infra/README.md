@@ -163,6 +163,7 @@ docker buildx build --platform linux/amd64 --load \
   --build-arg RUST_IMAGE=docker.m.daocloud.io/library/rust:1-bookworm \
   --build-arg RUNTIME_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim \
   --build-arg APT_MIRROR=mirrors.aliyun.com \
+  --build-arg CARGO_MIRROR=https://rsproxy.cn/index \
   -t zakchat-local:0.1.4-hands server
 docker buildx build --platform linux/amd64 --load \
   --build-arg BASE_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim \

@@ -86,7 +86,7 @@ fun LazyListScope.contactsListItems(
             val nav = LocalNav.current
             MochiListRow(
                 title = "新的朋友",
-                subtitle = if (requestsCount == 0) "好友申请自动通过" else "已记录 $requestsCount 条申请 / 自动通过",
+                subtitle = if (requestsCount == 0) "暂无好友申请" else if (pendingCount > 0) "$pendingCount 条待处理申请" else "共 $requestsCount 条申请",
                 leading = { MochiLucideIcon("user-round-plus") },
                 trailing = if (pendingCount > 0) {
                     { MochiBadge(text = pendingCount.coerceAtMost(99).toString()) }
@@ -136,7 +136,7 @@ fun LazyListScope.contactsListItems(
             val nav = LocalNav.current
             MochiEmptyState(
                 title = "还没有好友",
-                message = "添加好友时申请会自动通过。",
+                message = "添加好友后可以发起聊天或创建群聊。",
                 icon = { MochiLucideIcon("users-round", size = 48.dp) },
                 action = {
                     MochiButton(onClick = { nav.push(Routes.CONTACT_REQUESTS) }) {

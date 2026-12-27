@@ -61,6 +61,15 @@ interface AuthRepository {
     suspend fun restore(): Result<Unit>
     suspend fun login(identifier: String, password: String): Result<Unit>
     suspend fun register(email: String, password: String, code: String = ""): Result<Unit>
+    /** 单页注册：注册成功后立即保存昵称/头像/签名（未选头像时保留会话进入完善资料页）。 */
+    suspend fun registerAccount(
+        email: String,
+        password: String,
+        code: String,
+        nickname: String,
+        avatarPath: String?,
+        bio: String,
+    ): Result<Unit>
     suspend fun requestEmailCode(email: String, purpose: String): Result<EmailCodeResult>
     suspend fun sendEmailCode(email: String, purpose: String): Result<EmailCodeResult>
     suspend fun forgotPassword(email: String): Result<Unit>
@@ -91,6 +100,7 @@ interface ChatRepository {
         title: String,
         avatarPath: String? = null,
         impersonatorId: String? = null,
+        povServerId: String? = null,
     ): Conversation
 
     suspend fun sendMessage(
@@ -126,7 +136,7 @@ interface ChatRepository {
     fun reload()
 }
 
-/** 好友与好友申请（真实好友关系 + 虚拟联系人自动通过）。 */
+/** 好友与好友申请（真实好友关系 + 虚拟联系人创建者审批）。 */
 interface ContactRepository {
     val contacts: StateFlow<List<Contact>>
     val requests: StateFlow<List<FriendRequest>>
@@ -165,12 +175,19 @@ interface GroupRepository {
     fun reload()
 }
 
-/** 虚拟联系人视角（代发 / 好友管理）：好友列表、好友申请与按虚拟联系人身份执行的好友接口。 */
+/** 虚拟联系人视角（代发 / 好友管理）：服务端 POV 好友、会话、主动申请与创建者审批。 */
 interface VirtualSocialRepository {
     val requests: StateFlow<List<VirtualFriendRequest>>
+    /** 服务端 POV 好友列表缓存（按 virtualId 索引）。 */
+    val povFriends: StateFlow<Map<String, List<VirtualFriend>>>
     fun friendsOf(virtualId: String): List<VirtualFriend>
     suspend fun refreshFriends(virtualId: String): Result<List<VirtualFriend>>
+    /** POV 会话列表（以虚拟联系人身份看到的会话）。 */
+    suspend fun fetchConversations(virtualId: String): Result<List<Conversation>>
+    /** POV 发起私聊：返回/创建虚拟联系人与指定用户的直接会话。 */
+    suspend fun startConversation(virtualId: String, userId: String): Result<Conversation>
     fun requestsFor(virtualId: String): List<VirtualFriendRequest>
+    /** 刷新建档者的待审批好友申请（虚拟联系人收到的 incoming）与虚拟联系人主动发出的 outgoing。 */
     suspend fun refreshRequests(virtualId: String): Result<Unit>
     suspend fun sendRequest(virtualId: String, name: String, note: String = ""): Result<VirtualFriendRequest>
     suspend fun respondRequest(requestId: String, accept: Boolean): Result<Unit>
@@ -272,4 +289,5 @@ interface SettingsRepository {
     fun setLiquidGlass(enabled: Boolean)
     fun setMomentsCover(path: String?)
     fun setGuideSeen(seen: Boolean)
+    fun setIosTheme(enabled: Boolean)
 }

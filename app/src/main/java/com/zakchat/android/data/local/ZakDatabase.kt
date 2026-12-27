@@ -22,7 +22,7 @@ class ZakDatabase(context: Context) : SQLiteOpenHelper(context, NAME, null, VERS
     }
 
     companion object {
-        const val NAME = "zakchat.db"
+        val NAME = "zakchat${com.zakchat.android.data.ServerPolicy.storageSuffix}.db"
         const val VERSION = 1
         const val KV = "kv"
         const val CONVERSATIONS = "conversations"

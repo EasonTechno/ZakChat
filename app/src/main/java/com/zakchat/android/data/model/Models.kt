@@ -7,7 +7,7 @@ const val SYSTEM_ID = "system"
 
 data class UserProfile(
     val id: String = "",
-    val rainId: String = "",
+    val zakId: String = "",
     val nickname: String = "",
     val bio: String = "",
     val avatarPath: String? = null,
@@ -44,6 +44,8 @@ data class AppSettings(
     val liquidGlass: Boolean = true,
     val momentsCoverPath: String? = null,
     val guideSeen: Boolean = false,
+    /** mochi iOS 配色（iOS 26.5 系统语义色 / 控件配色 / iOS 材质）；默认开启。 */
+    val iosTheme: Boolean = true,
 )
 
 data class Attachment(
@@ -76,6 +78,8 @@ data class Conversation(
     val avatarPath: String? = null,
     /** 非空表示这是「以该虚拟联系人视角」的代发会话（消息以虚拟联系人身份落库）。 */
     val impersonatorId: String? = null,
+    /** 代发会话对应的服务端会话 ID（POV 接口返回）；用于拉取消息与服务端代发。 */
+    val povServerId: String? = null,
     val pinned: Boolean = false,
     val muted: Boolean = false,
     val unreadCount: Int = 0,
@@ -133,7 +137,7 @@ data class Contact(
     val avatarPath: String? = null,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
-    val rainId: String = "",
+    val zakId: String = "",
     val isVirtual: Boolean = false,
 )
 
@@ -221,6 +225,8 @@ data class VirtualContact(
     val persona: String = "",
     val autoReply: Boolean = true,
     val allowTools: Boolean = false,
+    /** 默认策略：自动通过好友申请（默认关闭，需创建者审批）。 */
+    val autoAcceptFriends: Boolean = false,
     val replyStyle: ReplyStyle = ReplyStyle.Balanced,
     val impersonationEnabled: Boolean = false,
     val isCreator: Boolean = true,
@@ -228,7 +234,7 @@ data class VirtualContact(
     val passcodeHash: String = "",
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
-    val rainId: String = "",
+    val zakId: String = "",
     val ownerId: String? = null,
     val distilledPersona: String = "",
     val tagline: String = "",
@@ -282,6 +288,7 @@ data class VirtualLogEntry(
 data class PolicyValues(
     val autoReply: Boolean = true,
     val allowTools: Boolean = false,
+    val autoAcceptFriends: Boolean = false,
 )
 
 data class FriendPolicy(
@@ -422,7 +429,7 @@ data class RemoteAttachment(
 
 data class RemoteUserSummary(
     val id: String,
-    val rainId: String = "",
+    val zakId: String = "",
     val displayName: String = "",
     val avatarUrl: String? = null,
     val bio: String = "",

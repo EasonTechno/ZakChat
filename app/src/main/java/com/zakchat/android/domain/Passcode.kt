@@ -4,7 +4,7 @@ import com.zakchat.android.data.model.VirtualContact
 import java.security.MessageDigest
 import java.util.UUID
 
-/** 本地访问口令：4 位数字，存 sha256(salt::code)，不存明文（与 RainChat 本地 PIN 语义一致）。 */
+/** 本地访问口令：4 位数字，存 sha256(salt::code)，不存明文。 */
 object Passcode {
     private val pattern = Regex("\\d{4}")
 

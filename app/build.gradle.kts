@@ -14,9 +14,8 @@ android {
         applicationId = "com.zakchat.android"
         minSdk = 23
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
-        buildConfigField("String", "ZAKCHAT_DEFAULT_API_BASE_URL", "\"http://10.0.2.2:8080\"")
+        versionCode = 3
+        versionName = "0.1.2"
     }
 
     val signingFile = file(providers.environmentVariable("ZAKCHAT_KEYSTORE_PROPERTIES")
@@ -40,7 +39,13 @@ android {
     } else null
 
     buildTypes {
+        debug {
+            buildConfigField("String", "ZAKCHAT_DEFAULT_API_BASE_URL", "\"http://10.0.2.2:8080\"")
+            manifestPlaceholders["allowCleartext"] = true
+        }
         release {
+            buildConfigField("String", "ZAKCHAT_DEFAULT_API_BASE_URL", "\"https://82.156.99.214\"")
+            manifestPlaceholders["allowCleartext"] = false
             signingConfig = releaseSigning
             isMinifyEnabled = false
         }
@@ -79,6 +84,7 @@ dependencies {
     implementation("io.github.feice11:mochi-compose:0.7.1")
     implementation("io.github.feice11:mochi-icons:0.7.1")
     implementation("io.github.feice11:mochi-markdown:0.7.1")
+    implementation("io.github.feice11:mochi-ios:0.7.1")
 
     implementation(platform("androidx.compose:compose-bom:2026.02.00"))
     implementation("androidx.activity:activity-compose:1.10.1")
@@ -86,4 +92,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-collections-immutable:0.5.2")
     // G2 决策：Coil 仅作非 UI 图片加载基础设施（下载 / 解码 / 内存与磁盘缓存为 Bitmap），展示仍走 mochi 内容槽
     implementation("io.coil-kt:coil:2.7.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    testImplementation("junit:junit:4.13.2")
 }

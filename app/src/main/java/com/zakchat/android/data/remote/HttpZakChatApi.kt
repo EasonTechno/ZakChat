@@ -1,5 +1,7 @@
 package com.zakchat.android.data.remote
 
+import com.zakchat.android.BuildConfig
+import com.zakchat.android.data.ServerPolicy
 import com.zakchat.android.data.model.AuthSession
 import com.zakchat.android.data.model.BootstrapSnapshot
 import com.zakchat.android.data.model.Conversation
@@ -46,6 +48,19 @@ import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.net.SocketTimeoutException
 
+/** 统一 URL 拼装：保证查询参数以 `?` / `&` 连接（曾因遗漏分隔符导致所有带参请求 404）。 */
+internal fun buildApiUrl(
+    base: String,
+    path: String,
+    query: List<Pair<String, String>>,
+    enc: (String) -> String,
+): String {
+    val url = base.trim().trimEnd('/') + path
+    if (query.isEmpty()) return url
+    val sep = if (url.contains("?")) "&" else "?"
+    return url + sep + query.joinToString("&") { (k, v) -> "${enc(k)}=${enc(v)}" }
+}
+
 /**
  * 真实 REST 客户端：HttpURLConnection + org.json（无额外网络依赖）。
  * - Authorization: Bearer <access_token>
@@ -61,7 +76,7 @@ class HttpZakChatApi(
     private val onSessionExpired: () -> Unit,
 ) : ZakChatApi {
 
-    override val baseUrl: String get() = baseUrlProvider()
+    override val baseUrl: String get() = ServerPolicy.base(baseUrlProvider)
 
     private fun normalizedBase(): String {
         val base = baseUrl.trim().trimEnd('/')
@@ -73,10 +88,8 @@ class HttpZakChatApi(
 
     private fun buildUrl(path: String, query: List<Pair<String, String>>): String {
         val base = normalizedBase()
-        val url = if (path.startsWith("http://") || path.startsWith("https://")) path else base + path
-        if (query.isEmpty()) return url
-        val sep = if (url.contains("?")) "&" else "?"
-        return url + query.joinToString("&") { (k, v) -> "${enc(k)}=${enc(v)}" }
+        require(path.startsWith("/api/v1/") || path == "/healthz")
+        return buildApiUrl(base, path, query) { enc(it) }
     }
 
     private suspend fun <T> call(block: () -> T): Result<T> =
@@ -127,6 +140,7 @@ class HttpZakChatApi(
                 throw ApiException("network_error", "无法连接服务端：${e.message ?: "网络错误"}", httpStatus = 0)
             }
             try {
+                conn.instanceFollowRedirects = BuildConfig.DEBUG
                 conn.requestMethod = method
                 conn.connectTimeout = 8000
                 conn.readTimeout = 30000
@@ -185,6 +199,7 @@ class HttpZakChatApi(
                 throw ApiException("network_error", "无法连接服务端：${e.message ?: "网络错误"}", httpStatus = 0)
             }
             try {
+                conn.instanceFollowRedirects = BuildConfig.DEBUG
                 conn.requestMethod = method
                 conn.connectTimeout = 8000
                 conn.readTimeout = 20000
@@ -364,8 +379,17 @@ class HttpZakChatApi(
         parseUserList(execute("GET", "/api/v1/users/search", listOf("q" to q, "limit" to "50")))
     }
 
-    override suspend fun fetchUserByRainId(rainId: String): RemoteUser = withContext(Dispatchers.IO) {
-        parseRemoteUser(execute("GET", "/api/v1/users/by-rain-id/${enc(rainId)}"))
+    override suspend fun fetchUserByZakId(zakId: String): RemoteUser = withContext(Dispatchers.IO) {
+        try {
+            parseRemoteUser(execute("GET", "/api/v1/users/by-zak-id/${enc(zakId)}"))
+        } catch (e: ApiException) {
+            // 兼容旧服务端路径；新契约使用 /users/by-zak-id/{zak_id}
+            if (e.httpStatus == 404 || e.httpStatus == 405 || e.code == "not_found") {
+                parseRemoteUser(execute("GET", "/api/v1/users/by-rain-id/${enc(zakId)}"))
+            } else {
+                throw e
+            }
+        }
     }
 
     override suspend fun fetchUser(userId: String): RemoteUser = withContext(Dispatchers.IO) {
@@ -374,12 +398,25 @@ class HttpZakChatApi(
 
     // ---------------------------------------------------------------- friends
 
-    override suspend fun createFriendRequest(userId: String?, rainId: String?, message: String?): Friendship = withContext(Dispatchers.IO) {
+    override suspend fun createFriendRequest(userId: String?, zakId: String?, message: String?): Friendship = withContext(Dispatchers.IO) {
         val body = JSONObject()
         if (userId != null) body.put("user_id", userId)
-        if (rainId != null) body.put("rain_id", rainId)
+        if (zakId != null) body.put("zak_id", zakId)
         if (!message.isNullOrBlank()) body.put("message", message)
-        parseFriendship(execute("POST", "/api/v1/friends/requests", body = body))
+        try {
+            parseFriendship(execute("POST", "/api/v1/friends/requests", body = body))
+        } catch (e: ApiException) {
+            // 过渡期兼容旧服务端只认 rain_id 字段
+            if (zakId != null && userId == null && (e.code == "validation_error" || e.httpStatus == 400 || e.httpStatus == 422)) {
+                val legacy = JSONObject().apply {
+                    put("rain_id", zakId)
+                    if (!message.isNullOrBlank()) put("message", message)
+                }
+                parseFriendship(execute("POST", "/api/v1/friends/requests", body = legacy))
+            } else {
+                throw e
+            }
+        }
     }
 
     override suspend fun fetchFriendRequests(direction: String, status: String): List<Friendship> = withContext(Dispatchers.IO) {
@@ -555,7 +592,8 @@ class HttpZakChatApi(
     }
 
     override suspend fun fetchMomentsFeed(): List<Moment> = withContext(Dispatchers.IO) {
-        fetchAllPages("/api/v1/moments/feed").map { parseMoment(it) }
+        // 服务端 feed 单页上限为 50（limit 必须在 1-50 之间）
+        fetchAllPages("/api/v1/moments/feed", limit = 50).map { parseMoment(it) }
     }
 
     override suspend fun fetchMoment(momentId: String): Moment = withContext(Dispatchers.IO) {
@@ -573,7 +611,7 @@ class HttpZakChatApi(
 
     override suspend fun fetchMomentComments(momentId: String): List<MomentComment> = withContext(Dispatchers.IO) {
         val raw = fetchAllPages("/api/v1/moments/${enc(momentId)}/comments")
-        val authors = raw.associate { it.optString("id") to (it.optJSONObject("author")?.optString("display_name")?.ifBlank { it.optJSONObject("author")?.optString("rain_id") }.orEmpty()) }
+        val authors = raw.associate { it.optString("id") to (it.optJSONObject("author")?.optString("display_name")?.ifBlank { it.optJSONObject("author")?.zakIdValue() }.orEmpty()) }
         raw.map { parseMomentComment(it, authors) }
     }
 
@@ -611,11 +649,12 @@ class HttpZakChatApi(
     override suspend fun uploadBytes(url: String, method: String, headers: List<UploadHeader>, bytes: ByteArray, contentType: String) {
         withContext(Dispatchers.IO) {
             val conn = try {
-                (URL(url).openConnection() as HttpURLConnection)
+                ServerPolicy.uploadUrl(url).openConnection() as HttpURLConnection
             } catch (e: IOException) {
                 throw ApiException("network_error", "无法连接对象存储：${e.message ?: "网络错误"}", httpStatus = 0)
             }
             try {
+                conn.instanceFollowRedirects = BuildConfig.DEBUG
                 conn.requestMethod = method.ifBlank { "PUT" }
                 conn.connectTimeout = 10000
                 conn.readTimeout = 60000
@@ -702,10 +741,11 @@ class HttpZakChatApi(
         parsePolicies(execute("GET", "/api/v1/virtual-contacts/${enc(contactId)}/policies"))
     }
 
-    override suspend fun putDefaultPolicy(contactId: String, autoReply: Boolean, allowTools: Boolean): VirtualPolicies = withContext(Dispatchers.IO) {
+    override suspend fun putDefaultPolicy(contactId: String, autoReply: Boolean, allowTools: Boolean, autoAcceptFriends: Boolean): VirtualPolicies = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
             put("auto_reply", autoReply)
             put("allow_tools", allowTools)
+            put("auto_accept_friends", autoAcceptFriends)
         }
         parsePolicies(execute("PUT", "/api/v1/virtual-contacts/${enc(contactId)}/policies/default", body = body))
     }
@@ -833,42 +873,51 @@ class HttpZakChatApi(
         parseSandboxExec(execute("POST", "/api/v1/virtual-contacts/${enc(contactId)}/sandbox/exec", body = body))
     }
 
-    // ---------------------------------------------------------------- 虚拟联系人视角好友（r4 POV）
+    // ---------------------------------------------------------------- 虚拟联系人 POV（仅创建者）
 
     private fun JSONObject.textOrNull(key: String): String? =
         if (!has(key) || isNull(key)) null else optString(key, "").takeIf { it.isNotBlank() }
 
-    override suspend fun fetchVirtualFriends(virtualId: String): List<VirtualFriend> = withContext(Dispatchers.IO) {
-        val json = execute("GET", "/api/v1/virtual-contacts/${enc(virtualId)}/friends")
+    override suspend fun fetchPovFriends(virtualId: String): List<VirtualFriend> = withContext(Dispatchers.IO) {
+        val json = execute("GET", "/api/v1/virtual-contacts/${enc(virtualId)}/pov/friends")
         items(json).map { item ->
             val user = item.optJSONObject("user") ?: item
             VirtualFriend(
                 id = user.optString("id").ifBlank { item.optString("user_id") },
                 name = user.optString("display_name").ifBlank { user.optString("name") },
                 avatarPath = user.textOrNull("avatar_url"),
-                subtitle = user.optString("rain_id"),
+                subtitle = user.zakIdValue(),
                 isVirtual = user.optBoolean("is_virtual", false),
             )
         }.filter { it.id.isNotBlank() }
     }
 
-    private fun parseVirtualRequest(json: JSONObject, virtualId: String): VirtualFriendRequest? {
+    override suspend fun fetchPovConversations(virtualId: String): List<Conversation> = withContext(Dispatchers.IO) {
+        fetchAllPages("/api/v1/virtual-contacts/${enc(virtualId)}/pov/conversations").map { parseConversation(it, virtualId) }
+    }
+
+    override suspend fun createPovConversation(virtualId: String, userId: String): Conversation = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply { put("user_id", userId) }
+        parseConversation(execute("POST", "/api/v1/virtual-contacts/${enc(virtualId)}/pov/conversations", body = body), virtualId)
+    }
+
+    private fun parseVirtualRequest(
+        json: JSONObject,
+        virtualId: String,
+        fallbackDirection: VirtualRequestDirection = VirtualRequestDirection.Incoming,
+    ): VirtualFriendRequest? {
         val id = json.optString("id").takeIf { it.isNotBlank() } ?: return null
-        val other = when {
-            json.optJSONObject("requester") != null && json.optJSONObject("addressee") != null -> {
-                val requester = json.optJSONObject("requester")!!
-                val addressee = json.optJSONObject("addressee")!!
-                // 若 addressee 是虚拟联系人自己，则是收到的申请；否则是发出的申请
-                val isVirtualAddressee = addressee.optBoolean("is_virtual", false) ||
-                    addressee.optString("id") == virtualId
-                if (isVirtualAddressee) {
-                    Triple(requester.optString("display_name"), VirtualRequestDirection.Incoming, addressee)
-                } else {
-                    Triple(addressee.optString("display_name"), VirtualRequestDirection.Outgoing, requester)
-                }
-            }
-            else -> Triple(json.optString("name"), VirtualRequestDirection.Incoming, json)
+        val requester = json.optJSONObject("requester")
+        val addressee = json.optJSONObject("addressee")
+        val direction = when {
+            requester?.optString("id") == virtualId -> VirtualRequestDirection.Outgoing
+            addressee?.optString("id") == virtualId -> VirtualRequestDirection.Incoming
+            requester != null && requester.optBoolean("is_virtual", false) -> VirtualRequestDirection.Outgoing
+            addressee != null && addressee.optBoolean("is_virtual", false) -> VirtualRequestDirection.Incoming
+            else -> fallbackDirection
         }
+        val other = if (direction == VirtualRequestDirection.Outgoing) addressee else requester
+        val fallbackName = other?.optString("display_name").orEmpty().ifBlank { other?.zakIdValue().orEmpty() }
         val status = when (json.optString("status").lowercase()) {
             "accepted" -> FriendRequestStatus.Accepted
             "rejected" -> FriendRequestStatus.Rejected
@@ -877,34 +926,63 @@ class HttpZakChatApi(
         return VirtualFriendRequest(
             id = id,
             virtualId = virtualId,
-            name = other.first.ifBlank { "好友" },
+            name = fallbackName.ifBlank { json.optString("name") }.ifBlank { "好友" },
             note = json.textOrNull("message") ?: "",
-            direction = other.second,
+            direction = direction,
             status = status,
-            createdAt = System.currentTimeMillis(),
+            createdAt = parseIsoTime(json.textOrNull("created_at")).takeIf { it > 0 } ?: System.currentTimeMillis(),
         )
     }
 
-    override suspend fun fetchVirtualFriendRequests(virtualId: String): List<VirtualFriendRequest> = withContext(Dispatchers.IO) {
-        val json = execute("GET", "/api/v1/virtual-contacts/${enc(virtualId)}/friend-requests")
-        items(json).mapNotNull { parseVirtualRequest(it, virtualId) }
-    }
-
-    override suspend fun createVirtualFriendRequest(virtualId: String, target: String, note: String) {
+    override suspend fun fetchPovFriendRequests(virtualId: String, direction: String, status: String): List<VirtualFriendRequest> =
         withContext(Dispatchers.IO) {
+            val fallback = if (direction == "outgoing") VirtualRequestDirection.Outgoing else VirtualRequestDirection.Incoming
+            fetchAllPages(
+                "/api/v1/virtual-contacts/${enc(virtualId)}/pov/friends/requests",
+                listOf("direction" to direction, "status" to status),
+            ).mapNotNull { parseVirtualRequest(it, virtualId, fallback) }
+        }
+
+    override suspend fun createPovFriendRequest(virtualId: String, target: String, note: String): Friendship =
+        withContext(Dispatchers.IO) {
+            val trimmed = target.trim()
+            val isUuid = trimmed.matches(Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"))
             val body = JSONObject().apply {
-                val trimmed = target.trim()
-                if (trimmed.matches(Regex("^[0-9a-fA-F-]{36}$"))) put("user_id", trimmed) else put("rain_id", trimmed.lowercase())
+                if (isUuid) put("user_id", trimmed) else put("zak_id", trimmed.lowercase())
                 if (note.isNotBlank()) put("message", note.trim().take(100))
             }
-            execute("POST", "/api/v1/virtual-contacts/${enc(virtualId)}/friend-requests", body = body)
+            try {
+                parseFriendship(execute("POST", "/api/v1/virtual-contacts/${enc(virtualId)}/pov/friends/requests", body = body))
+            } catch (e: ApiException) {
+                if (!isUuid && (e.code == "validation_error" || e.httpStatus == 400 || e.httpStatus == 422)) {
+                    val legacy = JSONObject().apply {
+                        put("rain_id", trimmed.lowercase())
+                        if (note.isNotBlank()) put("message", note.trim().take(100))
+                    }
+                    parseFriendship(execute("POST", "/api/v1/virtual-contacts/${enc(virtualId)}/pov/friends/requests", body = legacy))
+                } else {
+                    throw e
+                }
+            }
         }
-    }
 
-    override suspend fun respondVirtualFriendRequest(virtualId: String, requestId: String, accept: Boolean) {
+    override suspend fun fetchVirtualContactFriendRequests(virtualId: String, direction: String, status: String): List<VirtualFriendRequest> =
+        withContext(Dispatchers.IO) {
+            val fallback = if (direction == "outgoing") VirtualRequestDirection.Outgoing else VirtualRequestDirection.Incoming
+            fetchAllPages(
+                "/api/v1/virtual-contacts/${enc(virtualId)}/friend-requests",
+                listOf("direction" to direction, "status" to status),
+            ).mapNotNull { parseVirtualRequest(it, virtualId, fallback) }
+        }
+
+    override suspend fun respondVirtualContactFriendRequest(virtualId: String, requestId: String, accept: Boolean) {
         withContext(Dispatchers.IO) {
             val action = if (accept) "accept" else "reject"
-            execute("POST", "/api/v1/virtual-contacts/${enc(virtualId)}/friend-requests/${enc(requestId)}/$action", body = JSONObject())
+            execute(
+                "POST",
+                "/api/v1/virtual-contacts/${enc(virtualId)}/friend-requests/${enc(requestId)}/$action",
+                body = JSONObject(),
+            )
         }
     }
 }

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -75,6 +76,13 @@ fun FriendRequestsScreen() {
     var note by rememberSaveable { mutableStateOf("") }
     var submitting by remember { mutableStateOf(false) }
     var errorDialog by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(true) }
+
+    LaunchedEffect(Unit) {
+        graph.contacts.refresh()
+        graph.contacts.refreshRequests()
+        loading = false
+    }
 
     MochiLazyCompactTitleScaffold(
         title = "新的朋友",
@@ -82,12 +90,18 @@ fun FriendRequestsScreen() {
         actions = {
             MochiBarButton(text = "添加好友", onClick = { sheet.show() })
         },
+        onRefresh = {
+            scope.launch {
+                graph.contacts.refresh()
+                graph.contacts.refreshRequests()
+            }
+        },
     ) {
         if (requests.isEmpty()) {
             item(key = "requests-empty") {
                 MochiEmptyState(
-                    title = "暂无好友申请",
-                    message = "输入好友的 Rain ID 或用户名发送申请；对方为虚拟联系人时自动通过。",
+                    title = if (loading) "正在加载…" else "暂无好友申请",
+                    message = "输入好友的 ZakID 或昵称发送申请",
                     icon = { MochiLucideIcon("user-round-plus", size = 48.dp) },
                     action = {
                         MochiButton(onClick = { sheet.show() }) {
@@ -97,14 +111,13 @@ fun FriendRequestsScreen() {
                 )
             }
         } else {
-            mochiListSection(key = "requests", header = "好友申请", footer = "好友申请需对方通过；虚拟联系人自动通过。") {
+            mochiListSection(key = "requests", header = "好友申请") {
                 rows(requests, key = { it.id }) { request ->
                     Column(Modifier.fillMaxWidth()) {
                         MochiListRow(
                             title = request.name,
                             subtitle = request.note.ifBlank {
                                 when {
-                                    request.autoApproved -> "申请自动通过"
                                     request.outgoing -> "等待对方通过"
                                     else -> "请求添加你为好友"
                                 }
@@ -113,7 +126,7 @@ fun FriendRequestsScreen() {
                             status = {
                                 MochiListStatusChip(
                                     text = when {
-                                        request.autoApproved -> "自动通过"
+                                        request.status == FriendRequestStatus.Accepted -> "已通过"
                                         request.outgoing && request.status == FriendRequestStatus.Pending -> "已发送"
                                         else -> request.status.label
                                     },
@@ -130,6 +143,7 @@ fun FriendRequestsScreen() {
                                 MochiButton(onClick = {
                                     scope.launch {
                                         runCatching { graph.contacts.acceptRequest(request.id) }
+                                            .onSuccess { toast.show("已添加「${request.name}」为好友") }
                                             .onFailure { e -> errorDialog = (e as? ApiException)?.userMessage() ?: e.message ?: "操作失败" }
                                     }
                                 }) {
@@ -139,6 +153,7 @@ fun FriendRequestsScreen() {
                                     onClick = {
                                         scope.launch {
                                             runCatching { graph.contacts.rejectRequest(request.id) }
+                                                .onSuccess { toast.show("已拒绝「${request.name}」的申请") }
                                                 .onFailure { e -> errorDialog = (e as? ApiException)?.userMessage() ?: e.message ?: "操作失败" }
                                         }
                                     },
@@ -167,12 +182,12 @@ fun FriendRequestsScreen() {
             },
         )
         MochiSheetContent {
-            MochiListSection(footer = "输入好友的 Rain ID / 用户名或用户 ID；对方为虚拟联系人时自动通过。") {
+            MochiListSection(footer = "ZakID / 昵称 / 用户 ID") {
                 MochiListTextFieldRow(
                     value = name,
                     onValueChange = { name = it.take(64) },
                     label = "好友 ID",
-                    placeholder = "Rain ID / 用户名 / 用户 ID",
+                    placeholder = "ZakID / 昵称 / 用户 ID",
                 )
                 MochiListTextFieldRow(
                     value = note,
@@ -203,7 +218,7 @@ fun FriendRequestsScreen() {
                                     sheet.hide()
                                     toast.show(
                                         when {
-                                            newContact != null -> "好友申请已自动通过"
+                                            newContact != null || request.status == FriendRequestStatus.Accepted -> "已添加为好友"
                                             request.status == FriendRequestStatus.Pending -> "好友申请已发送，等待对方通过"
                                             else -> "对方已在好友列表中"
                                         },

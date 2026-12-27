@@ -147,7 +147,8 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
                 val r3 = graph.groups.refresh()
                 val r4 = graph.virtualContacts.refresh()
                 if (r1.isFailure && r2.isFailure && r3.isFailure && r4.isFailure) {
-                    toast.show("同步失败：${r1.exceptionOrNull()?.message ?: "未连接服务端"}")
+                    val error = r1.exceptionOrNull()
+                    toast.show("同步失败：${(error as? com.zakchat.android.data.remote.ApiException)?.userMessage() ?: error?.message ?: "未连接服务端"}")
                 }
             },
         ) {

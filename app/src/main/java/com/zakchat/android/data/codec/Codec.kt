@@ -101,7 +101,7 @@ fun JSONObject.toAttachment(): Attachment = Attachment(
 
 fun UserProfile.toJson(): JSONObject = JSONObject().apply {
     put("id", id)
-    put("rainId", rainId)
+    put("zakId", zakId)
     put("nickname", nickname)
     put("bio", bio)
     put("avatarPath", avatarPath ?: JSONObject.NULL)
@@ -122,7 +122,7 @@ fun JSONObject.toUserProfile(): UserProfile {
     }
     return UserProfile(
         id = str("id"),
-        rainId = str("rainId"),
+        zakId = str("zakId").ifBlank { str("rainId") },
         nickname = nickname,
         bio = str("bio"),
         avatarPath = avatar,
@@ -164,6 +164,7 @@ fun AppSettings.toJson(): JSONObject = JSONObject().apply {
     put("liquidGlass", liquidGlass)
     put("momentsCoverPath", momentsCoverPath ?: JSONObject.NULL)
     put("guideSeen", guideSeen)
+    put("iosTheme", iosTheme)
 }
 
 fun JSONObject.toAppSettings(): AppSettings = AppSettings(
@@ -177,6 +178,7 @@ fun JSONObject.toAppSettings(): AppSettings = AppSettings(
     liquidGlass = bool("liquidGlass", true),
     momentsCoverPath = strOrNull("momentsCoverPath"),
     guideSeen = bool("guideSeen", false),
+    iosTheme = bool("iosTheme", true),
 )
 
 // ---------------------------------------------------------------- Conversation
@@ -189,6 +191,7 @@ fun Conversation.toJson(): JSONObject = JSONObject().apply {
     put("title", title)
     put("avatarPath", avatarPath ?: JSONObject.NULL)
     put("impersonatorId", impersonatorId ?: JSONObject.NULL)
+    put("povServerId", povServerId ?: JSONObject.NULL)
     put("pinned", pinned)
     put("muted", muted)
     put("unreadCount", unreadCount)
@@ -211,6 +214,7 @@ fun JSONObject.toConversation(): Conversation = Conversation(
     title = str("title"),
     avatarPath = strOrNull("avatarPath"),
     impersonatorId = strOrNull("impersonatorId"),
+    povServerId = strOrNull("povServerId"),
     pinned = bool("pinned"),
     muted = bool("muted"),
     unreadCount = int("unreadCount"),
@@ -285,7 +289,7 @@ fun Contact.toJson(): JSONObject = JSONObject().apply {
     put("avatarPath", avatarPath ?: JSONObject.NULL)
     put("createdAt", createdAt)
     put("updatedAt", updatedAt)
-    put("rainId", rainId)
+    put("zakId", zakId)
     put("isVirtual", isVirtual)
 }
 
@@ -297,7 +301,7 @@ fun JSONObject.toContact(): Contact = Contact(
     avatarPath = strOrNull("avatarPath"),
     createdAt = lng("createdAt"),
     updatedAt = lng("updatedAt"),
-    rainId = str("rainId"),
+    zakId = str("zakId").ifBlank { str("rainId") },
     isVirtual = bool("isVirtual"),
 )
 
@@ -440,6 +444,7 @@ fun VirtualContact.toJson(): JSONObject = JSONObject().apply {
     put("persona", persona)
     put("autoReply", autoReply)
     put("allowTools", allowTools)
+    put("autoAcceptFriends", autoAcceptFriends)
     put("replyStyle", replyStyle.name)
     put("impersonationEnabled", impersonationEnabled)
     put("isCreator", isCreator)
@@ -447,7 +452,7 @@ fun VirtualContact.toJson(): JSONObject = JSONObject().apply {
     put("passcodeHash", passcodeHash)
     put("createdAt", createdAt)
     put("updatedAt", updatedAt)
-    put("rainId", rainId)
+    put("zakId", zakId)
     put("ownerId", ownerId ?: JSONObject.NULL)
     put("distilledPersona", distilledPersona)
     put("tagline", tagline)
@@ -466,6 +471,7 @@ fun JSONObject.toVirtualContact(): VirtualContact = VirtualContact(
     persona = str("persona"),
     autoReply = bool("autoReply", true),
     allowTools = bool("allowTools"),
+    autoAcceptFriends = bool("autoAcceptFriends"),
     replyStyle = enumOr("replyStyle", ReplyStyle.Balanced),
     impersonationEnabled = bool("impersonationEnabled"),
     isCreator = bool("isCreator", true),
@@ -473,7 +479,7 @@ fun JSONObject.toVirtualContact(): VirtualContact = VirtualContact(
     passcodeHash = str("passcodeHash"),
     createdAt = lng("createdAt"),
     updatedAt = lng("updatedAt"),
-    rainId = str("rainId"),
+    zakId = str("zakId").ifBlank { str("rainId") },
     ownerId = strOrNull("ownerId"),
     distilledPersona = str("distilledPersona"),
     tagline = str("tagline"),

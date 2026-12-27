@@ -174,7 +174,7 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                     color = MochiTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    text = "Rain ID / ${profile.rainId.ifBlank { profile.id.take(8) }}" +
+                    text = "ZakID / ${profile.zakId.ifBlank { profile.id.take(8) }}" +
                         if (profile.email.isNotBlank()) " · ${profile.email}" else "",
                     style = MochiTheme.textStyles.footnote,
                     color = MochiTheme.colorScheme.onSurfaceVariant,
@@ -194,8 +194,8 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                     }
                     MochiButton(
                         onClick = {
-                            clipboard.setText(AnnotatedString(profile.rainId.ifBlank { profile.id }))
-                            toast.show("已复制 Rain ID")
+                            clipboard.setText(AnnotatedString(profile.zakId.ifBlank { profile.id }))
+                            toast.show("已复制 ZakID")
                         },
                         style = MochiButtonStyle.Tonal,
                     ) {
@@ -341,7 +341,7 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                 )
                 MochiListRow(
                     title = "关于 ZakChat",
-                    value = "0.1.0",
+                    value = com.zakchat.android.BuildConfig.VERSION_NAME,
                     leading = { MochiLucideIcon("info") },
                     chevron = true,
                     onClick = { nav.push(Routes.SETTINGS_ABOUT) },

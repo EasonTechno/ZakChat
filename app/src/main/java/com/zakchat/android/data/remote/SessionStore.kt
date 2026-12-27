@@ -117,7 +117,7 @@ class SessionStore(context: Context) {
     }
 
     companion object {
-        private const val PREFS_NAME = "zakchat_session"
+        private val PREFS_NAME = "zakchat_session" + com.zakchat.android.data.ServerPolicy.storageSuffix
         private const val KEY_ACCESS_TOKEN = "access_token"
         private const val KEY_REFRESH_TOKEN = "refresh_token"
         private const val KEY_ACCESS_EXPIRES_AT = "access_expires_at"
@@ -128,7 +128,7 @@ class SessionStore(context: Context) {
 
         fun profileFromRemote(user: RemoteUser): UserProfile = UserProfile(
             id = user.summary.id,
-            rainId = user.summary.rainId,
+            zakId = user.summary.zakId,
             nickname = user.summary.displayName,
             bio = user.summary.bio,
             avatarPath = user.summary.avatarUrl,

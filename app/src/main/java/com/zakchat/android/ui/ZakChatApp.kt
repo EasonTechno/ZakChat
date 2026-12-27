@@ -2,6 +2,7 @@ package com.zakchat.android.ui
 
 import android.os.Build
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -66,6 +67,7 @@ import ui.feice.mochi.effect.overscroll.ProvideMochiOverscroll
 import ui.feice.mochi.effect.privacy.MochiPrivacyScreen
 import ui.feice.mochi.icons.MochiIconStyle
 import ui.feice.mochi.icons.MochiLucideIcon
+import ui.feice.mochi.ios.MochiIosTheme
 import ui.feice.mochi.navigation.MochiBackButton
 import ui.feice.mochi.navigation.MochiLazyCompactTitleScaffold
 import ui.feice.mochi.navigation.MochiNavHost
@@ -123,7 +125,12 @@ fun ZakChatApp(graph: AppGraph) {
 
     // 对齐 mochi 官方 demo 外观：标题（largeTitle / navTitle / headline / display）使用系统衬线字体（中文为宋体），正文与列表不变
     val serifTextStyles = remember { defaultTextStyles().withSerifDisplay() }
-    MochiTheme(controller = controller, textStyles = serifTextStyles, materials = materials) {
+    val darkMode = when (settings.appearance) {
+        Appearance.System -> isSystemInDarkTheme()
+        Appearance.Light -> false
+        Appearance.Dark -> true
+    }
+    val appContent: @Composable () -> Unit = {
         val authState by graph.auth.state.collectAsState()
         val nav = rememberMochiNavigator(Routes.MAIN)
         val toast = rememberMochiToastState()
@@ -160,6 +167,21 @@ fun ZakChatApp(graph: AppGraph) {
                     }
                 }
             }
+        }
+    }
+    if (settings.iosTheme) {
+        // mochi-ios：iOS 26.5 系统语义色 + iOS 控件配色 + iosMaterials；保留当前深浅模式、液态玻璃与衬线标题
+        MochiIosTheme(
+            isDark = darkMode,
+            textStyles = serifTextStyles,
+            glass = liquidGlass,
+            blur = liquidGlass,
+        ) {
+            appContent()
+        }
+    } else {
+        MochiTheme(controller = controller, textStyles = serifTextStyles, materials = materials) {
+            appContent()
         }
     }
 }

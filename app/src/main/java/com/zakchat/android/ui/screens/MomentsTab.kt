@@ -162,7 +162,7 @@ fun MomentsTab() {
             },
             onRefresh = {
                 graph.moments.refresh().onFailure { error ->
-                    toast.show("同步失败：${error.message ?: "未连接服务端"}")
+                    toast.show("同步失败：${(error as? com.zakchat.android.data.remote.ApiException)?.userMessage() ?: error.message ?: "未连接服务端"}")
                 }
             },
         ) {

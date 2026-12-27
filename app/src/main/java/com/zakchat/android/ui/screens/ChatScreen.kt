@@ -252,7 +252,6 @@ fun ChatScreen(conversationId: String) {
         ConversationKind.Direct -> contact?.avatarPath ?: conversation.avatarPath
     }
     val subtitle = when {
-        impersonator != null -> "以 ${impersonator.name} 身份 · 代发"
         conversation.kind == ConversationKind.Group -> if (groupDissolved) "${members.size} 人 · 已解散" else "${members.size} 人 · 群聊"
         else -> peerNote.ifBlank { "好友" }
     }
@@ -361,24 +360,28 @@ fun ChatScreen(conversationId: String) {
             else -> MessageKind.Text
         }
         if (impersonator != null) {
-            // 以虚拟联系人视角代发：senderId = 虚拟联系人、impersonation = true，不触发 AI 回复
-            scope.launchRequest(toast) {
-                val sent = graph.engine.sendAsVirtualPov(
-                    virtualId = impersonator.id,
-                    conversationId = conversationId,
-                    text = text,
-                    attachments = pending,
-                    replyToId = reply?.id,
-                )
-                if (sent != null) {
+            // 以虚拟联系人身份经服务端 impersonation 接口发送：sender_id = 该身份、source = impersonation
+            scope.launch {
+                runCatching {
+                    if (pending.isNotEmpty()) throw ApiException("validation_error", "目前仅支持文字消息")
+                    val serverConvId = conversation.povServerId
+                        ?: throw ApiException("not_found", "会话尚未同步，请返回重试")
+                    val sent = graph.virtualContacts.impersonate(impersonator.id, serverConvId, text).getOrThrow()
+                    graph.chat.upsertRemoteMessage(
+                        sent.copy(
+                            id = "pov-${conversationId}-${sent.id}",
+                            conversationId = conversationId,
+                            outgoing = true,
+                        ),
+                    )
+                }.onSuccess {
                     draft = ""
                     replyToId = null
                     mentionNames.clear()
                     graph.chatDrafts.clear(conversationId)
                     graph.chat.setDraft(conversationId, "")
-                    toast.show("已保存到 ${impersonator.name} 的本地会话，未发送至服务端")
-                } else {
-                    toast.show("发送失败：虚拟联系人不存在")
+                }.onFailure { error ->
+                    toast.show("发送失败：${(error as? ApiException)?.userMessage() ?: error.message ?: "未知错误"}")
                 }
             }
             return
@@ -429,7 +432,9 @@ fun ChatScreen(conversationId: String) {
     }
 
     LaunchedEffect(conversationId) {
-        if (conversation.impersonatorId == null) graph.chat.pullMessages(conversationId, 50)
+        if (conversation.impersonatorId == null || conversation.povServerId != null) {
+            graph.chat.pullMessages(conversationId, 50)
+        }
     }
     LaunchedEffect(draft) { graph.chat.setDraft(conversationId, draft) }
     LaunchedEffect(conversationId, conversation.unreadCount, messages.size) {
@@ -465,16 +470,9 @@ fun ChatScreen(conversationId: String) {
                     canSend = !groupDissolved && (draft.isNotBlank() || attachments.isNotEmpty()),
                     trayExpanded = trayExpanded && !groupDissolved,
                     onTrayExpandedChange = if (groupDissolved) null else { { trayExpanded = it } },
-                    replyBanner = if (impersonator != null || replyTo != null) {
+                    replyBanner = if (replyTo != null) {
                         {
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                impersonator?.let { imp ->
-                                    MochiComposerReplyBanner(
-                                        sender = "正在以 ${imp.name} 身份发言",
-                                        previewText = "代发模式 · 消息以虚拟联系人身份落库，不触发 AI 回复",
-                                        onDismiss = { nav.pop() },
-                                    )
-                                }
                                 replyTo?.let { reply ->
                                     MochiComposerReplyBanner(
                                         sender = senderNameOf(reply, title),
@@ -1336,8 +1334,6 @@ private fun MessageBubbleBlock(
         !message.outgoing -> null
         message.status == MessageStatus.Sending -> "发送中…"
         message.status == MessageStatus.Failed -> "发送失败" + (message.errorMessage?.take(24)?.let { " · $it" } ?: "")
-        isLastOutgoing && message.impersonation && message.isLocalPending -> "本地代发 · ${message.senderName}"
-        isLastOutgoing && message.impersonation -> "代发 · ${message.senderName}"
         isLastOutgoing -> "已发送"
         else -> null
     }

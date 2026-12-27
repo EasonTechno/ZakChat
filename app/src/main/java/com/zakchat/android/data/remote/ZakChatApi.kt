@@ -71,9 +71,8 @@ class ApiException(
             "mail_disabled" -> "服务端未启用邮箱验证码服务（mail_disabled）"
             "mail_not_configured" -> "服务端邮件服务未配置（mail_not_configured）"
             "mail_send_failed" -> "验证码邮件发送失败，请稍后重试"
-            "rain_id_taken" -> "Rain ID 已被占用"
+            "zak_id_taken", "rain_id_taken" -> "ZakID 已被占用"
             "not_virtual_owner" -> "只有创建者可以管理该联系人"
-            "elite_required" -> "当前账号不支持创建联系人（需要 Elite 权限）"
             "not_found" -> "未找到对应的用户或内容"
             "already_friends" -> "对方已经在好友列表中"
             "friend_request_exists" -> "好友申请已发送，等待对方通过"
@@ -157,11 +156,11 @@ interface ZakChatApi {
     suspend fun updateMe(displayName: String?, bio: String?, avatarAttachmentId: String?): UserProfile
     suspend fun updateMeAvatarUrl(avatarUrl: String?): UserProfile
     suspend fun searchUsers(q: String): List<RemoteUser>
-    suspend fun fetchUserByRainId(rainId: String): RemoteUser
+    suspend fun fetchUserByZakId(zakId: String): RemoteUser
     suspend fun fetchUser(userId: String): RemoteUser
 
     // ---------------------------------------------------------------- 好友
-    suspend fun createFriendRequest(userId: String?, rainId: String?, message: String?): Friendship
+    suspend fun createFriendRequest(userId: String?, zakId: String?, message: String?): Friendship
     suspend fun fetchFriendRequests(direction: String, status: String): List<Friendship>
     suspend fun acceptFriendRequest(requestId: String): Friendship
     suspend fun rejectFriendRequest(requestId: String): Friendship
@@ -238,7 +237,7 @@ interface ZakChatApi {
     ): VirtualContact
     suspend fun deleteVirtualContact(contactId: String)
     suspend fun fetchPolicies(contactId: String): VirtualPolicies
-    suspend fun putDefaultPolicy(contactId: String, autoReply: Boolean, allowTools: Boolean): VirtualPolicies
+    suspend fun putDefaultPolicy(contactId: String, autoReply: Boolean, allowTools: Boolean, autoAcceptFriends: Boolean = false): VirtualPolicies
     suspend fun putFriendPolicy(contactId: String, friendUserId: String, autoReply: Boolean?, allowTools: Boolean?): VirtualPolicies
     suspend fun deleteFriendPolicy(contactId: String, friendUserId: String): VirtualPolicies
     suspend fun impersonate(
@@ -267,9 +266,14 @@ interface ZakChatApi {
     suspend fun fetchSandboxLogs(contactId: String, afterId: Long? = null): List<SandboxLog>
     suspend fun execSandbox(contactId: String, command: String, timeoutMs: Int? = null): SandboxExecResult
 
-    // ---------------------------------------------------------------- 虚拟联系人视角好友（r4 POV）
-    suspend fun fetchVirtualFriends(virtualId: String): List<VirtualFriend>
-    suspend fun fetchVirtualFriendRequests(virtualId: String): List<VirtualFriendRequest>
-    suspend fun createVirtualFriendRequest(virtualId: String, target: String, note: String)
-    suspend fun respondVirtualFriendRequest(virtualId: String, requestId: String, accept: Boolean)
+    // ---------------------------------------------------------------- 虚拟联系人 POV（仅创建者）
+    suspend fun fetchPovFriends(virtualId: String): List<VirtualFriend>
+    suspend fun fetchPovConversations(virtualId: String): List<Conversation>
+    suspend fun createPovConversation(virtualId: String, userId: String): Conversation
+    suspend fun fetchPovFriendRequests(virtualId: String, direction: String, status: String): List<VirtualFriendRequest>
+    suspend fun createPovFriendRequest(virtualId: String, target: String, note: String): Friendship
+
+    // ---------------------------------------------------------------- 虚拟联系人好友申请审批（仅创建者）
+    suspend fun fetchVirtualContactFriendRequests(virtualId: String, direction: String, status: String): List<VirtualFriendRequest>
+    suspend fun respondVirtualContactFriendRequest(virtualId: String, requestId: String, accept: Boolean)
 }

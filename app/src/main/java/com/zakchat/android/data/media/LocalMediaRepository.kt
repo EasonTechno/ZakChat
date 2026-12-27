@@ -22,7 +22,7 @@ import java.io.FileOutputStream
 import java.util.UUID
 
 class LocalMediaRepository(private val context: Context) : MediaRepository {
-    private val mediaDir: File = File(context.filesDir, "media").apply { mkdirs() }
+    private val mediaDir = File(context.filesDir, "media/" + com.zakchat.android.data.ServerPolicy.storageSuffix).apply { mkdirs() }
     private val cameraDir: File = File(context.cacheDir, "camera").apply { mkdirs() }
 
     private val cache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {

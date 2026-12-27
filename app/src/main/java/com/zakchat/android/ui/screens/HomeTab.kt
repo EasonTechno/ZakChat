@@ -110,7 +110,7 @@ private data class AdviceItem(
 )
 
 /**
- * 主页：RainChat 风格「三层景深」建议面板（非滚动卡片列表）。
+ * 主页：「三层景深」建议面板（非滚动卡片列表）。
  * 固定五张卡：智能日程 / 待处理消息 / 今日总结 / 智能建议 / 智能控制；
  * 当前焦点是一张前景大卡，其余四张是悬浮在四周的胶囊，轻点胶囊即与前景互换。
  * 全部内容由本机真实数据派生、无演示数据；每张卡都有空状态；全套 mochi 组件 + 连续圆角 + 按压高光 + 融球按钮组。
@@ -340,7 +340,8 @@ fun HomeTab(
                 val r3 = graph.moments.refresh()
                 val r4 = graph.virtualContacts.refresh()
                 if (r1.isFailure && r2.isFailure && r3.isFailure && r4.isFailure) {
-                    toast.show("同步失败：${r1.exceptionOrNull()?.message ?: "未连接服务端"}")
+                    val error = r1.exceptionOrNull()
+                    toast.show("同步失败：${(error as? com.zakchat.android.data.remote.ApiException)?.userMessage() ?: error?.message ?: "未连接服务端"}")
                 }
             },
         ) {

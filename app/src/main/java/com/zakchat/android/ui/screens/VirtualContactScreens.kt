@@ -624,6 +624,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
     val memoriesAll by graph.virtualContacts.memories.collectAsState()
     val logsAll by graph.virtualContacts.logs.collectAsState()
     val socialRequests by graph.virtualSocial.requests.collectAsState()
+    val povFriendsMap by graph.virtualSocial.povFriends.collectAsState()
     val virtual = virtuals.firstOrNull { it.id == virtualId }
     if (virtual == null) {
         MochiLazyCompactTitleScaffold(title = "控制面板", navigationIcon = { MochiBackButton() }) {
@@ -646,7 +647,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
     var friendRequestName by rememberSaveable(virtual.id) { mutableStateOf("") }
     var friendRequestNote by rememberSaveable(virtual.id) { mutableStateOf("") }
     var sendingFriendRequest by remember { mutableStateOf(false) }
-    val virtualFriends = remember(contacts, virtuals, virtual.id) { graph.virtualSocial.friendsOf(virtual.id) }
+    val virtualFriends = povFriendsMap[virtual.id] ?: emptyList()
     val virtualRequests = socialRequests.filter { it.virtualId == virtual.id }
 
     LaunchedEffect(virtual.id, tab) {
@@ -823,6 +824,18 @@ fun VirtualControlPanelScreen(virtualId: String) {
                                 )
                             },
                         )
+                        MochiListRow(
+                            title = "自动通过好友申请",
+                            subtitle = "默认关闭",
+                            trailing = {
+                                MochiSwitch(
+                                    checked = virtual.autoAcceptFriends,
+                                    onCheckedChange = { checked ->
+                                        togglePolicy(virtual.copy(autoAcceptFriends = checked), "自动通过好友申请 → ${if (checked) "开启" else "关闭"}")
+                                    },
+                                )
+                            },
+                        )
                     }
                 }
                 item(key = "policy-overrides") {
@@ -925,8 +938,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
             1 -> {
                 item(key = "impersonation-pov") {
                     MochiListSection(
-                        header = "代发模式（虚拟联系人视角）",
-                        footer = "使用「${virtual.name}」的好友列表与聊天列表，界面与正常聊天完全一样；发出的消息仅保存在本机，不会送达对方。下方快捷代发使用服务端会话。",
+                        header = "代发模式",
                     ) {
                         MochiListRow(
                             title = "以 ${virtual.name} 的视角使用 ZakChat",
@@ -940,7 +952,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                     }
                 }
                 item(key = "impersonation-switch") {
-                    MochiListSection(header = "快捷代发", footer = "开启后可在下方直接以该联系人身份向其自身会话发送消息，发送后气泡标记「代它说话」，并写入记忆与日志。") {
+                    MochiListSection(header = "快捷代发") {
                         MochiListRow(
                             title = "代它说话",
                             subtitle = "允许以该联系人身份发送消息",
@@ -996,7 +1008,6 @@ fun VirtualControlPanelScreen(virtualId: String) {
                 item(key = "virtual-friends-list") {
                     MochiListSection(
                         header = "好友列表（${virtualFriends.size}）",
-                        footer = "请求服务端虚拟联系人视角好友列表（/virtual-contacts/{id}/friends）；离线时回落为本机联系人。",
                     ) {
                         if (virtualFriends.isEmpty()) {
                             MochiListRow(
@@ -1008,24 +1019,25 @@ fun VirtualControlPanelScreen(virtualId: String) {
                             virtualFriends.forEach { friend ->
                                 MochiListRow(
                                     title = friend.name,
-                                    subtitle = friend.subtitle.ifBlank { if (friend.isVirtual) "虚拟联系人" else "好友" },
+                                    subtitle = friend.subtitle.ifBlank { "好友" },
                                     leading = { MochiAvatarFor(friend.name, friend.avatarPath, 36.dp) },
-                                    trailing = if (friend.isVirtual) {
-                                        { MochiListStatusChip(text = "虚拟联系人") }
-                                    } else {
-                                        null
-                                    },
                                     chevron = true,
                                     onClick = {
                                         scope.launch {
-                                            val conversation = graph.chat.ensureConversation(
-                                                kind = if (friend.isVirtual) ConversationKind.Virtual else ConversationKind.Direct,
-                                                peerId = friend.id,
-                                                title = friend.name,
-                                                avatarPath = friend.avatarPath,
-                                                impersonatorId = virtual.id,
-                                            )
-                                            nav.push(Routes.chat(conversation.id))
+                                            graph.virtualSocial.startConversation(virtual.id, friend.id)
+                                                .onSuccess { serverConv ->
+                                                    val conversation = graph.chat.ensureConversation(
+                                                        kind = serverConv.kind,
+                                                        peerId = serverConv.peerId ?: friend.id,
+                                                        groupId = serverConv.groupId,
+                                                        title = serverConv.title.ifBlank { friend.name },
+                                                        avatarPath = serverConv.avatarPath ?: friend.avatarPath,
+                                                        impersonatorId = virtual.id,
+                                                        povServerId = serverConv.id,
+                                                    )
+                                                    nav.push(Routes.chat(conversation.id))
+                                                }
+                                                .onFailure { toast.show(authErrorMessage(it)) }
                                         }
                                     },
                                 )
@@ -1036,11 +1048,6 @@ fun VirtualControlPanelScreen(virtualId: String) {
                 item(key = "virtual-friend-requests") {
                     MochiListSection(
                         header = "好友申请",
-                        footer = if (incomingPending.isEmpty()) {
-                            "暂无待处理的好友申请；服务端按虚拟联系人身份同步后会自动出现在这里。"
-                        } else {
-                            "以「${virtual.name}」身份通过或拒绝收到的申请（服务端好友接口）。"
-                        },
                     ) {
                         if (incomingPending.isEmpty()) {
                             MochiListRow(
@@ -1061,7 +1068,8 @@ fun VirtualControlPanelScreen(virtualId: String) {
                                                     scope.launch {
                                                         val result = graph.virtualSocial.respondRequest(request.id, true)
                                                         result.onSuccess {
-                                                            graph.contacts.ensureContact(request.name, request.note)
+                                                            graph.virtualSocial.refreshFriends(virtual.id)
+                                                            graph.virtualSocial.refreshRequests(virtual.id)
                                                             toast.show("已通过「${request.name}」的好友申请")
                                                         }.onFailure { toast.show(authErrorMessage(it)) }
                                                     }
@@ -1075,8 +1083,10 @@ fun VirtualControlPanelScreen(virtualId: String) {
                                                 onClick = {
                                                     scope.launch {
                                                         val result = graph.virtualSocial.respondRequest(request.id, false)
-                                                        result.onSuccess { toast.show("已拒绝「${request.name}」的申请") }
-                                                            .onFailure { toast.show(authErrorMessage(it)) }
+                                                        result.onSuccess {
+                                                            graph.virtualSocial.refreshRequests(virtual.id)
+                                                            toast.show("已拒绝「${request.name}」的申请")
+                                                        }.onFailure { toast.show(authErrorMessage(it)) }
                                                     }
                                                 },
                                                 style = MochiButtonStyle.Tonal,
@@ -1093,7 +1103,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                         outgoingRequests.forEach { request ->
                             MochiListRow(
                                 title = request.name,
-                                subtitle = request.note.ifBlank { "我发出的好友申请" },
+                                subtitle = request.note.ifBlank { "我们发出的好友申请" },
                                 leading = { MochiLucideIcon("send") },
                                 status = {
                                     MochiListStatusChip(
@@ -1125,13 +1135,12 @@ fun VirtualControlPanelScreen(virtualId: String) {
                 item(key = "virtual-friend-add") {
                     MochiListSection(
                         header = "主动申请加好友",
-                        footer = "以「${virtual.name}」的身份调用服务端好友接口（/virtual-contacts/{id}/friend-requests）发送申请；离线或服务端未同步该契约时保存为待通过记录。",
                     ) {
                         MochiListTextFieldRow(
                             value = friendRequestName,
                             onValueChange = { friendRequestName = it.take(64) },
                             label = "好友 ID",
-                            placeholder = "rain_id / 用户 ID / 昵称",
+                            placeholder = "ZakID / 用户 ID / 昵称",
                             enabled = !sendingFriendRequest,
                         )
                         MochiListTextFieldRow(
@@ -1151,8 +1160,13 @@ fun VirtualControlPanelScreen(virtualId: String) {
                                 scope.launch {
                                     val result = graph.virtualSocial.sendRequest(virtual.id, target, friendRequestNote)
                                     sendingFriendRequest = false
-                                    result.onSuccess {
-                                        toast.show("已记录 ${virtual.name} 的好友申请，等待服务端确认")
+                                    result.onSuccess { request ->
+                                        graph.virtualSocial.refreshRequests(virtual.id)
+                                        graph.virtualSocial.refreshFriends(virtual.id)
+                                        toast.show(
+                                            if (request.status == FriendRequestStatus.Accepted) "已添加「${request.name}」为好友"
+                                            else "已以 ${virtual.name} 身份发送好友申请",
+                                        )
                                         friendRequestName = ""
                                         friendRequestNote = ""
                                     }.onFailure { toast.show(authErrorMessage(it)) }

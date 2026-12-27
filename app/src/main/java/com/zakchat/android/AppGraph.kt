@@ -208,7 +208,9 @@ class AppGraph(val application: Application) {
     )
 
     // G2：Coil 仅作为非 UI 图片加载基础设施（默认内存缓存 + 磁盘缓存），图片展示仍由 mochi 内容槽承载
-    val imageLoader: ImageLoader = ImageLoader.Builder(application).build()
+    val imageLoader: ImageLoader = ImageLoader.Builder(application)
+        .okHttpClient(com.zakchat.android.data.ServerPolicy.mediaClient())
+        .build()
     val engine = VirtualContactEngine(this)
     val chatDrafts = ChatDraftStore()
     val momentDrafts = MomentDraftStore()

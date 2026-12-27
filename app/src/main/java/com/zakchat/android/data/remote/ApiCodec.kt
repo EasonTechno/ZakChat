@@ -113,11 +113,18 @@ fun parseIm(obj: JSONObject?): ImCredentials {
     )
 }
 
+/** 字段优先级：zak_id（新契约）→ zakId → rain_id（旧服务端兼容）。 */
+internal fun pickZakId(vararg candidates: String?): String =
+    candidates.firstOrNull { !it.isNullOrBlank() }?.trim().orEmpty()
+
+fun JSONObject.zakIdValue(): String =
+    pickZakId(s("zak_id"), s("zakId"), s("rain_id"))
+
 fun parseRemoteUserSummary(obj: JSONObject?): RemoteUserSummary {
     if (obj == null) return RemoteUserSummary(id = "")
     return RemoteUserSummary(
         id = obj.s("id"),
-        rainId = obj.s("rain_id"),
+        zakId = obj.zakIdValue(),
         displayName = obj.s("display_name"),
         avatarUrl = obj.so("avatar_url"),
         bio = obj.s("bio"),
@@ -139,7 +146,7 @@ fun parseMe(obj: JSONObject): UserProfile {
     val summary = parseRemoteUserSummary(obj)
     return UserProfile(
         id = summary.id,
-        rainId = summary.rainId,
+        zakId = summary.zakId,
         nickname = summary.displayName,
         bio = summary.bio,
         avatarPath = summary.avatarUrl,
@@ -183,7 +190,7 @@ fun friendshipToRequest(f: Friendship, myId: String): FriendRequest {
     val other = f.other(myId)
     return FriendRequest(
         id = f.id,
-        name = other.displayName.ifBlank { other.rainId },
+        name = other.displayName.ifBlank { other.zakId },
         note = f.message.orEmpty(),
         status = when (f.status) {
             "accepted" -> FriendRequestStatus.Accepted
@@ -200,13 +207,13 @@ fun friendshipToRequest(f: Friendship, myId: String): FriendRequest {
 
 fun friendItemToContact(item: FriendItem): Contact = Contact(
     id = item.user.id,
-    name = item.user.displayName.ifBlank { item.user.rainId },
+    name = item.user.displayName.ifBlank { item.user.zakId },
     note = "",
     bio = item.user.bio,
     avatarPath = item.user.avatarUrl,
     createdAt = item.friendSince,
     updatedAt = item.friendSince,
-    rainId = item.user.rainId,
+    zakId = item.user.zakId,
     isVirtual = item.isVirtual,
 )
 
@@ -367,7 +374,7 @@ fun parseGroupMember(obj: JSONObject): GroupMemberInfo {
     val user = parseRemoteUserSummary(obj.optJSONObject("user"))
     return GroupMemberInfo(
         id = user.id,
-        name = user.displayName.ifBlank { user.rainId },
+        name = user.displayName.ifBlank { user.zakId },
         avatarUrl = user.avatarUrl,
         isVirtual = user.isVirtual,
         role = obj.s("role", "member"),
@@ -415,7 +422,7 @@ fun parseMomentComment(obj: JSONObject, authorByCommentId: Map<String, String> =
     val replyToId = obj.so("reply_to_comment_id")
     return MomentComment(
         id = obj.s("id"),
-        authorName = author.displayName.ifBlank { author.rainId },
+        authorName = author.displayName.ifBlank { author.zakId },
         text = obj.s("content"),
         createdAt = parseIsoTime(obj.so("created_at")),
         replyToName = replyToId?.let { authorByCommentId[it] },
@@ -461,6 +468,7 @@ fun parseVirtualContact(obj: JSONObject, local: VirtualContact? = null): Virtual
         persona = remotePersona ?: local?.persona.orEmpty(),
         autoReply = if (policy != null ) policy.b("auto_reply", true) else (local?.autoReply ?: true),
         allowTools = if (policy != null) policy.b("allow_tools", false) else (local?.allowTools ?: false),
+        autoAcceptFriends = if (policy != null) policy.b("auto_accept_friends", false) else (local?.autoAcceptFriends ?: false),
         replyStyle = local?.replyStyle ?: ReplyStyle.Balanced,
         impersonationEnabled = local?.impersonationEnabled ?: false,
         isCreator = obj.b("is_owner", local?.isCreator ?: false),
@@ -468,7 +476,7 @@ fun parseVirtualContact(obj: JSONObject, local: VirtualContact? = null): Virtual
         passcodeHash = local?.passcodeHash.orEmpty(),
         createdAt = parseIsoTime(obj.so("created_at")).takeIf { it > 0 } ?: (local?.createdAt ?: 0L),
         updatedAt = parseIsoTime(obj.so("updated_at")).takeIf { it > 0 } ?: (local?.updatedAt ?: 0L),
-        rainId = user?.s("rain_id").orEmpty(),
+        zakId = user?.zakIdValue().orEmpty(),
         ownerId = obj.so("owner_id"),
         distilledPersona = obj.so("distilled_persona") ?: local?.distilledPersona.orEmpty(),
         tagline = obj.s("tagline"),
@@ -485,7 +493,7 @@ fun parsePolicies(obj: JSONObject): VirtualPolicies {
         val friend = parseRemoteUserSummary(o.optJSONObject("friend"))
         FriendPolicy(
             friendId = friend.id,
-            friendName = friend.displayName.ifBlank { friend.rainId },
+            friendName = friend.displayName.ifBlank { friend.zakId },
             friendAvatarUrl = friend.avatarUrl,
             autoReply = if (o.has("auto_reply") && !o.isNull("auto_reply")) o.optBoolean("auto_reply") else null,
             allowTools = if (o.has("allow_tools") && !o.isNull("allow_tools")) o.optBoolean("allow_tools") else null,
@@ -499,6 +507,7 @@ fun parsePolicies(obj: JSONObject): VirtualPolicies {
         default = PolicyValues(
             autoReply = default?.b("auto_reply", true) ?: true,
             allowTools = default?.b("allow_tools", false) ?: false,
+            autoAcceptFriends = default?.b("auto_accept_friends", false) ?: false,
         ),
         overrides = overrides,
     )

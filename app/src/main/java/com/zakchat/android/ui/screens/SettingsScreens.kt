@@ -1,5 +1,6 @@
 package com.zakchat.android.ui.screens
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -24,8 +26,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.unit.dp
+import com.zakchat.android.BuildConfig
 import com.zakchat.android.data.model.Appearance
 import com.zakchat.android.data.remote.ApiException
 import com.zakchat.android.data.repository.SyncStatus
@@ -53,7 +63,6 @@ import ui.feice.mochi.list.MochiListButton
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.list.MochiListStatusChip
-import ui.feice.mochi.markdown.MochiMarkdown
 import ui.feice.mochi.navigation.MochiBackButton
 import ui.feice.mochi.navigation.MochiLazyCompactTitleScaffold
 import ui.feice.mochi.picker.MochiColorWell
@@ -132,6 +141,21 @@ fun AppearanceScreen() {
                 }
             }
         }
+        item(key = "appearance-ios") {
+            MochiListSection(header = "配色") {
+                MochiListRow(
+                    title = "iOS 配色",
+                    subtitle = if (settings.iosTheme) "已开启" else "已关闭",
+                    leading = { MochiLucideIcon("palette") },
+                    trailing = {
+                        MochiSwitch(
+                            checked = settings.iosTheme,
+                            onCheckedChange = { graph.settings.setIosTheme(it) },
+                        )
+                    },
+                )
+            }
+        }
         item(key = "appearance-material") {
             MochiListSection(header = "材质", footer = "默认开启 AGSL 液态玻璃（MochiGlassDefaults.Regular + MochiScrollEdge.Default，API 33+ 硬件 GPU）；模拟器 / 软件 GPU 运行时自动回退为实色，真机保持液态玻璃。") {
                 MochiListRow(
@@ -170,7 +194,8 @@ fun AppearanceScreen() {
                 MochiListRow(title = "外观", value = settings.appearance.label)
                 MochiListRow(
                     title = "配色来源",
-                    value = if (settings.appearance == Appearance.System) "系统壁纸（Material You）" else "系统壁纸 / 种子色",
+                    value = if (settings.iosTheme) "iOS 配色（mochi-ios）"
+                    else if (settings.appearance == Appearance.System) "系统壁纸（Material You）" else "系统壁纸 / 种子色",
                 )
                 MochiListRow(title = "种子色", value = String.format("#%06X", settings.seedColorArgb.toInt() and 0xFFFFFF))
             }
@@ -337,7 +362,7 @@ fun StorageScreen() {
         }
         item(key = "storage-location") {
             MochiListSection(header = "数据位置", footer = "数据库与媒体保存在应用私有目录；卸载应用即清除本机数据。") {
-                MochiListRow(title = "数据库", value = "SQLite / zakchat.db", leading = { MochiLucideIcon("database") })
+                MochiListRow(title = "数据库", value = "SQLite", leading = { MochiLucideIcon("database") })
                 MochiListRow(title = "媒体目录", value = "files/media", leading = { MochiLucideIcon("folder") })
                 MochiListRow(title = "设置", value = "SharedPreferences", leading = { MochiLucideIcon("settings-2") })
             }
@@ -352,28 +377,31 @@ fun StorageScreen() {
     }
 }
 
-private const val ABOUT_MARKDOWN = """## ZakChat
-
-独立于 RainChat 的即时通讯客户端。Android 端使用 **Kotlin + Jetpack Compose** 与 **mochi-compose** 构建。
-
-### 设计原则
-
-- UI 组件 100% 来自 mochi-compose 及同项目模块
-- 云端（Rust + PostgreSQL）为真相源 + 本地 SQLite 缓存分层，断网可离线使用
-- 本地优先，所有联系人统一展示与交互
-
-### 真实服务端联调（P3）
-
-邮箱注册/登录（`/api/v1/auth/register|login`，主流邮箱域名白名单）、refresh 轮换、`/sync/bootstrap` 与 `sync_events` 增量游标、
-WebSocket 开发通道 `/api/v1/realtime/ws`（保留 MobileIMSDK sidecar 适配接口）、媒体预签名直传 MinIO/S3（图片先压缩）、
-虚拟联系人策略 / 记忆 / 代发 / 人格蒸馏 / 运行日志 / 沙箱控制面。
-
-| 模块 | 说明 |
-| --- | --- |
-| 聊天 | 单聊、群聊、多图、文件、撤回、转发、离线待发队列与失败重试 |
-| 联系人 | 真实好友申请、接受/拒绝、虚拟联系人自动通过 |
-| 朋友圈 | 文字、最多 9 图、点赞与评论、图片预签名上传 |
-"""
+/** 与 launcher adaptive / legacy / round 图标同一几何路径的 Freebuff 风格 Z 标记（关于页使用）。 */
+@Composable
+private fun FreebuffZMark(size: androidx.compose.ui.unit.Dp) {
+    Canvas(modifier = Modifier.size(size)) {
+        val side = this.size.minDimension
+        val s = side / 108f
+        drawRoundRect(
+            color = Color(0xFF1D4ED8),
+            topLeft = Offset.Zero,
+            size = Size(side, side),
+            cornerRadius = CornerRadius(side * 0.22f),
+        )
+        val path = Path().apply {
+            moveTo(33.5f * s, 35.5f * s)
+            lineTo(74.5f * s, 35.5f * s)
+            lineTo(33.5f * s, 72.5f * s)
+            lineTo(74.5f * s, 72.5f * s)
+        }
+        drawPath(
+            path = path,
+            color = Color.White,
+            style = Stroke(width = 11.2f * s, cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+    }
+}
 
 @Composable
 fun AboutScreen() {
@@ -391,7 +419,7 @@ fun AboutScreen() {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                MochiAvatar(initials = "ZC", size = 72.dp)
+                FreebuffZMark(size = 72.dp)
                 Text(
                     text = "ZakChat",
                     style = MochiTheme.textStyles.largeTitle.emphasized(),
@@ -429,13 +457,6 @@ fun AboutScreen() {
                 )
             }
         }
-        item(key = "about-markdown") {
-            MochiListSection(header = "产品说明") {
-                Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                    MochiMarkdown(text = ABOUT_MARKDOWN)
-                }
-            }
-        }
         item(key = "about-dev") {
             MochiListSection(header = "开发者") {
                 MochiListRow(
@@ -467,7 +488,7 @@ fun ServerConfigScreen() {
         title = "服务端",
         navigationIcon = { MochiBackButton() },
     ) {
-        item(key = "server-url") {
+        if (BuildConfig.DEBUG) item(key = "server-url") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = "API 地址",
@@ -478,12 +499,12 @@ fun ServerConfigScreen() {
                 MochiTextField(
                     value = url,
                     onValueChange = { url = it.trim() },
-                    placeholder = "http://10.0.2.2:8080",
+                    placeholder = BuildConfig.ZAKCHAT_DEFAULT_API_BASE_URL,
                     leading = { MochiLucideIcon("server", size = 20.dp) },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Text(
-                    text = "默认指向模拟器宿主机（http://10.0.2.2:8080）；真实 Rust 服务端接口前缀 /api/v1（snake_case JSON，见 docs/openapi.yaml）。",
+                    text = "请输入包含协议的服务端地址，不需要添加 /api/v1。",
                     style = MochiTheme.textStyles.footnote,
                     color = MochiTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 4.dp),
@@ -496,7 +517,7 @@ fun ServerConfigScreen() {
                 horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                MochiButton(
+                if (BuildConfig.DEBUG) MochiButton(
                     onClick = {
                         graph.settings.setApiBaseUrl(url)
                         status = "已保存 / ${hostOf(url).ifBlank { "未配置" }}"
@@ -505,7 +526,7 @@ fun ServerConfigScreen() {
                     enabled = url.isNotBlank(),
                     style = MochiButtonStyle.Tonal,
                 ) {
-                    Text("保存地址")
+                    Text("保存")
                 }
                 MochiLoadingButton(
                     onClick = {
@@ -513,7 +534,7 @@ fun ServerConfigScreen() {
                         testing = true
                         status = "正在测试连接…"
                         scope.launch {
-                            graph.settings.setApiBaseUrl(url)
+                            if (BuildConfig.DEBUG) graph.settings.setApiBaseUrl(url)
                             val result = graph.api.health()
                             testing = false
                             if (result.isSuccess) {
@@ -541,7 +562,7 @@ fun ServerConfigScreen() {
                     leading = { MochiLucideIcon("server") },
                 )
                 MochiListRow(
-                    title = "已保存地址",
+                    title = "服务端地址",
                     value = hostOf(settings.apiBaseUrl).ifBlank { "未配置" },
                     leading = { MochiLucideIcon("link") },
                 )
@@ -558,8 +579,9 @@ fun ServerConfigScreen() {
                 MochiListRow(
                     title = "实时通道",
                     value = when (realtimeState) {
-                        "ws-connected" -> "WS 开发通道已连接"
-                        "ws-connecting" -> "WS 连接中…"
+                        "ws-connected" -> "实时通道已连接"
+                        "ws-connecting" -> "实时通道连接中…"
+                        "ws-disconnected" -> "实时通道等待重连"
                         "im-sidecar-unavailable" -> "MobileIMSDK sidecar 未启动（WS 通道工作）"
                         "im-credentials-failed" -> "IM 凭证获取失败"
                         else -> realtimeState
@@ -568,7 +590,7 @@ fun ServerConfigScreen() {
                 )
                 MochiListRow(
                     title = "当前账号",
-                    value = profile.email.ifBlank { profile.rainId.ifBlank { profile.id.take(8) } },
+                    value = profile.email.ifBlank { profile.zakId.ifBlank { profile.id.take(8) } },
                     leading = { MochiLucideIcon("circle-user-round") },
                 )
                 MochiListRow(
@@ -597,7 +619,7 @@ fun ServerConfigScreen() {
                 MochiListRow(title = "认证", value = "POST /api/v1/auth/register · login · refresh", leading = { MochiLucideIcon("key-round") })
                 MochiListRow(title = "同步", value = "GET /api/v1/sync/bootstrap · events?cursor=", leading = { MochiLucideIcon("refresh-cw") })
                 MochiListRow(title = "会话与消息", value = "/api/v1/conversations · messages", leading = { MochiLucideIcon("message-circle") })
-                MochiListRow(title = "实时", value = "WS /api/v1/realtime/ws（+ IM sidecar 适配接口）", leading = { MochiLucideIcon("radio") })
+                MochiListRow(title = "实时", value = if (BuildConfig.DEBUG) "WS /api/v1/realtime/ws" else "WSS /api/v1/realtime/ws", leading = { MochiLucideIcon("radio") })
                 MochiListRow(title = "虚拟联系人", value = "/api/v1/virtual-contacts/…（策略/记忆/蒸馏/沙箱）", leading = { MochiLucideIcon("sparkles") })
             }
         }

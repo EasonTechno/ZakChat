@@ -63,6 +63,7 @@ class SyncManager(
     private var started = false
     @Volatile
     private var lastSyncedAt: Long? = null
+    private var tickCount = 0
 
     @Synchronized
     fun start() {
@@ -133,6 +134,8 @@ class SyncManager(
                 }
             }
             runCatching { chat.processOutbox() }
+            tickCount += 1
+            if (tickCount % 5 == 0) runCatching { contacts.refreshRequests() }
             lastSyncedAt = System.currentTimeMillis()
             _status.value = SyncStatus.Online(lastSyncedAt!!, _realtimeState.value)
         } catch (e: ApiException) {

@@ -145,26 +145,6 @@ class LocalMediaRepository(private val context: Context) : MediaRepository {
         }.getOrNull()
     }
 
-    override suspend fun saveEditedBitmap(bitmap: Bitmap, namePrefix: String): Attachment = withContext(Dispatchers.IO) {
-        val timestamp = System.currentTimeMillis()
-        val id = UUID.randomUUID().toString()
-        val png = bitmap.hasAlpha()
-        val file = File(mediaDir, "${namePrefix}_${timestamp}_${id.take(6)}.${if (png) "png" else "jpg"}")
-        FileOutputStream(file).use { out ->
-            bitmap.compress(if (png) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, 92, out)
-        }
-        _revision.value += 1
-        Attachment(
-            id = id,
-            path = file.absolutePath,
-            name = file.name,
-            mime = if (png) "image/png" else "image/jpeg",
-            width = bitmap.width,
-            height = bitmap.height,
-            sizeBytes = file.length(),
-        )
-    }
-
     override fun createCameraOutputUri(): Uri {
         val file = File(cameraDir, "camera_${System.currentTimeMillis()}.jpg")
         return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)

@@ -241,7 +241,7 @@ interface VirtualContactRepository {
     suspend fun refreshPolicies(virtualId: String): Result<VirtualPolicies>
     suspend fun refreshMemories(virtualId: String): Result<Unit>
     suspend fun impersonate(virtualId: String, conversationId: String, text: String): Result<Message>
-    suspend fun startDistillation(virtualId: String, mode: String = "preview"): Result<Distillation>
+    suspend fun startDistillation(virtualId: String, mode: String = "preview", force: Boolean = false): Result<Distillation>
     suspend fun fetchDistillations(virtualId: String): Result<List<Distillation>>
     suspend fun getDistillation(virtualId: String, distillationId: String): Result<Distillation>
     suspend fun applyDistillation(virtualId: String, distillationId: String): Result<VirtualContact>
@@ -264,7 +264,6 @@ interface MediaRepository {
     fun decodeBitmap(pathOrUri: String, maxSize: Int = 1600): Bitmap?
     suspend fun importImage(uri: Uri, maxDimension: Int = 2048): Attachment?
     suspend fun importFile(uri: Uri, displayName: String? = null): Attachment?
-    suspend fun saveEditedBitmap(bitmap: Bitmap, namePrefix: String = "edited"): Attachment
     fun createCameraOutputUri(): Uri
     fun createAudioTempFile(): File
     suspend fun saveAudio(tempFile: File, durationMs: Long): Attachment?

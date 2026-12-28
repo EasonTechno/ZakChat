@@ -59,8 +59,10 @@ data class Attachment(
     val sizeBytes: Long = 0L,
     /** 远端媒体附件 id（上传完成后回填；重试发送时复用，避免重复上传）。 */
     val remoteId: String? = null,
-    /** 远端短时签名访问地址。 */
+    /** 远端访问地址（优先稳定地址，否则短时签名地址）。 */
     val remoteUrl: String? = null,
+    /** 服务端提供的稳定访问地址（若存在则优先于短时签名 url）。 */
+    val stableUrl: String? = null,
 ) {
     val isImage: Boolean get() = mime.startsWith("image/")
     val isAudio: Boolean get() = mime.startsWith("audio/")
@@ -125,6 +127,12 @@ data class Message(
     val retryable: Boolean = true,
     /** user / impersonation / ai / system。 */
     val source: String = "user",
+    /** 服务端已撤回/删除（tombstone）。 */
+    val deleted: Boolean = false,
+    /** 墓碑类型：recall=限时撤回；delete=发送者/群主或管理员删除。 */
+    val deleteKind: String? = null,
+    /** 执行撤回/删除的用户 id。 */
+    val deletedBy: String? = null,
 ) {
     val isLocalPending: Boolean get() = id.startsWith("local-")
 }
@@ -242,6 +250,8 @@ data class VirtualContact(
     val groupReplyMode: String = "mention_only",
     val distilling: Boolean = false,
     val isDeleted: Boolean = false,
+    /** 服务端返回的结构化七维人格（仅创建者；旧纯文本/未蒸馏为 null）。 */
+    val distilledPersonaData: PersonaView? = null,
 )
 
 enum class MemorySource(val label: String, val displayName: String) {
@@ -310,6 +320,41 @@ data class VirtualPolicies(
 
 enum class DistillationStatus { Pending, Running, Succeeded, Failed }
 
+/** immortal-skill 七维人格（每维 0..1，越高该特质越强）。 */
+data class PersonaDims(
+    val closeness: Float = 0f,
+    val initiative: Float = 0f,
+    val stability: Float = 0f,
+    val expressiveness: Float = 0f,
+    val humor: Float = 0f,
+    val boundaries: Float = 0f,
+    val routine: Float = 0f,
+) {
+    val entries: List<Pair<String, Float>>
+        get() = listOf(
+            "closeness" to closeness,
+            "initiative" to initiative,
+            "stability" to stability,
+            "expressiveness" to expressiveness,
+            "humor" to humor,
+            "boundaries" to boundaries,
+            "routine" to routine,
+        )
+}
+
+data class PersonaView(
+    val name: String = "",
+    val tone: String = "",
+    val rhythm: String = "",
+    val catchphrases: List<String> = emptyList(),
+    val summary: String = "",
+    val topics: List<String> = emptyList(),
+    val quirks: List<String> = emptyList(),
+    val dims: PersonaDims = PersonaDims(),
+    val dimLabels: Map<String, String> = emptyMap(),
+    val sourceVersion: String = "",
+)
+
 data class Distillation(
     val id: String,
     val contactId: String,
@@ -321,6 +366,11 @@ data class Distillation(
     val appliedAt: Long? = null,
     val createdAt: Long = 0L,
     val finishedAt: Long? = null,
+    val triggerSource: String = "manual",
+    val persona: PersonaView? = null,
+    val provider: String? = null,
+    val model: String? = null,
+    val attemptCount: Int = 0,
 ) {
     val statusLabel: String
         get() = when (status) {
@@ -548,4 +598,53 @@ data class VirtualFriendRequest(
     val direction: VirtualRequestDirection = VirtualRequestDirection.Incoming,
     val status: FriendRequestStatus = FriendRequestStatus.Pending,
     val createdAt: Long = 0L,
+)
+
+// ---------------------------------------------------------------- BYOK AI
+
+data class AiConfig(
+    val configured: Boolean = false,
+    val provider: String? = null,
+    val baseUrl: String? = null,
+    val model: String? = null,
+    val hasKey: Boolean = false,
+    val apiKeyLast4: String? = null,
+    val updatedAt: Long? = null,
+)
+
+data class AiConfigTestResult(
+    val ok: Boolean = false,
+    val provider: String? = null,
+    val model: String? = null,
+    val latencyMs: Long? = null,
+    val code: String? = null,
+    val message: String? = null,
+)
+
+data class AiSuggestionItem(
+    val title: String = "",
+    val detail: String = "",
+    val action: String? = null,
+)
+
+data class AiSuggestionsResult(
+    val status: String = "ai_not_configured",
+    val degraded: Boolean = true,
+    val items: List<AiSuggestionItem> = emptyList(),
+    val generatedAt: Long = 0L,
+    val cached: Boolean = false,
+    val errorCode: String? = null,
+    val message: String? = null,
+)
+
+// ---------------------------------------------------------------- 应用内更新
+
+data class AppReleaseInfo(
+    val versionName: String = "",
+    val versionCode: Int = 0,
+    val apkUrl: String = "",
+    val sha256: String = "",
+    val size: Long = 0L,
+    val notes: String = "",
+    val publishedAt: Long = 0L,
 )

@@ -289,6 +289,13 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
         item(key = "me-settings") {
             MochiListSection(header = "设置") {
                 MochiListRow(
+                    title = "AI 设置",
+                    subtitle = "Provider、模型与 API Key",
+                    leading = { MochiLucideIcon("sparkles") },
+                    chevron = true,
+                    onClick = { nav.push(Routes.SETTINGS_AI) },
+                )
+                MochiListRow(
                     title = "外观",
                     subtitle = "深浅色、系统壁纸配色与种子色",
                     value = settings.appearance.label,

@@ -33,8 +33,15 @@ import ui.feice.mochi.list.rows
 
 internal fun indexLetter(name: String): String {
     val first = name.trim().firstOrNull() ?: return "#"
-    return if (first.isLetter()) first.uppercaseChar().toString() else "#"
+    val initial = com.zakchat.android.ui.glue.latinInitialOfChar(first)
+    return if (initial in 'A'..'Z') initial.toString() else "#"
 }
+
+/** 联系人索引排序：A–Z 在前，非字母 `#` 在最后 */
+internal val indexLetterOrder: Comparator<String> = compareBy<String>(
+    { if (it == "#") 1 else 0 },
+    { it },
+)
 
 /** 联系人列表中与普通好友同构的一行；虚拟联系人与普通联系人使用完全相同的字段与渲染。 */
 data class ContactBookEntry(

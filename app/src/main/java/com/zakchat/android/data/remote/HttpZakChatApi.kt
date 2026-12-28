@@ -2,6 +2,10 @@ package com.zakchat.android.data.remote
 
 import com.zakchat.android.BuildConfig
 import com.zakchat.android.data.ServerPolicy
+import com.zakchat.android.data.model.AiConfig
+import com.zakchat.android.data.model.AiConfigTestResult
+import com.zakchat.android.data.model.AiSuggestionsResult
+import com.zakchat.android.data.model.AppReleaseInfo
 import com.zakchat.android.data.model.AuthSession
 import com.zakchat.android.data.model.BootstrapSnapshot
 import com.zakchat.android.data.model.Conversation
@@ -518,6 +522,26 @@ class HttpZakChatApi(
         parseMessage(execute("DELETE", "/api/v1/conversations/${enc(conversationId)}/messages/${enc(messageId)}"), myId())
     }
 
+    override suspend fun deleteMessage(conversationId: String, messageId: String): Message? = withContext(Dispatchers.IO) {
+        val base = "/api/v1/conversations/${enc(conversationId)}/messages/${enc(messageId)}"
+        val attempts = listOf(
+            Triple("POST", "$base/delete", JSONObject()),
+            Triple("DELETE", "$base/delete", null),
+        )
+        var lastError: ApiException? = null
+        for ((method, path, body) in attempts) {
+            try {
+                val json = execute(method, path, body = body)
+                return@withContext if (json.length() == 0) null else parseMessage(json, myId())
+            } catch (e: ApiException) {
+                lastError = e
+                if (e.httpStatus != 404 && e.httpStatus != 405) throw e
+            }
+        }
+        throw lastError?.takeIf { it.httpStatus != 404 && it.httpStatus != 405 }
+            ?: ApiException("delete_not_supported", "服务端暂不支持删除消息")
+    }
+
     // ---------------------------------------------------------------- sync
 
     override suspend fun bootstrap(): BootstrapSnapshot = withContext(Dispatchers.IO) {
@@ -658,6 +682,10 @@ class HttpZakChatApi(
         parseRemoteAttachment(execute("POST", "/api/v1/media/uploads/${enc(attachmentId)}/complete", body = body))
     }
 
+    override suspend fun fetchAttachment(attachmentId: String): RemoteAttachment = withContext(Dispatchers.IO) {
+        parseRemoteAttachment(execute("GET", "/api/v1/media/${enc(attachmentId)}"))
+    }
+
     override suspend fun uploadBytes(url: String, method: String, headers: List<UploadHeader>, bytes: ByteArray, contentType: String) {
         withContext(Dispatchers.IO) {
             val conn = try {
@@ -694,6 +722,48 @@ class HttpZakChatApi(
             } finally {
                 conn.disconnect()
             }
+        }
+    }
+
+    // ---------------------------------------------------------------- BYOK AI
+
+    override suspend fun fetchAiConfig(): AiConfig = withContext(Dispatchers.IO) {
+        parseAiConfig(execute("GET", "/api/v1/me/ai-config"))
+    }
+
+    override suspend fun putAiConfig(provider: String, baseUrl: String?, model: String, apiKey: String?): AiConfig = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("provider", provider)
+            put("model", model)
+            if (!baseUrl.isNullOrBlank()) put("base_url", baseUrl.trim()) else put("base_url", JSONObject.NULL)
+            if (!apiKey.isNullOrBlank()) put("api_key", apiKey.trim())
+        }
+        parseAiConfig(execute("PUT", "/api/v1/me/ai-config", body = body))
+    }
+
+    override suspend fun deleteAiConfig() {
+        withContext(Dispatchers.IO) { executeEmpty("DELETE", "/api/v1/me/ai-config") }
+    }
+
+    override suspend fun testAiConfig(): AiConfigTestResult = withContext(Dispatchers.IO) {
+        parseAiConfigTest(execute("POST", "/api/v1/me/ai-config/test", body = JSONObject(), readTimeoutMs = 65000))
+    }
+
+    override suspend fun createAiSuggestions(refresh: Boolean, context: String?): AiSuggestionsResult = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("refresh", refresh)
+            if (!context.isNullOrBlank()) put("context", context.trim().take(200))
+        }
+        parseAiSuggestions(execute("POST", "/api/v1/ai/suggestions", body = body, readTimeoutMs = 65000))
+    }
+
+    // ---------------------------------------------------------------- 应用内更新
+
+    override suspend fun fetchLatestApp(): AppReleaseInfo? = withContext(Dispatchers.IO) {
+        try {
+            parseAppRelease(execute("GET", "/api/v1/app/latest", auth = false))
+        } catch (e: ApiException) {
+            if (e.httpStatus == 404) null else throw e
         }
     }
 
@@ -818,12 +888,16 @@ class HttpZakChatApi(
         json.optInt("deleted_count")
     }
 
-    override suspend fun createDistillation(contactId: String, mode: String): Distillation = withContext(Dispatchers.IO) {
+    override suspend fun createDistillation(contactId: String, mode: String, force: Boolean): Distillation = withContext(Dispatchers.IO) {
         parseDistillation(
             execute(
                 "POST",
                 "/api/v1/virtual-contacts/${enc(contactId)}/persona/distillations",
-                body = JSONObject().apply { put("mode", mode) },
+                body = JSONObject().apply {
+                    put("mode", mode)
+                    if (force) put("force", true)
+                },
+                readTimeoutMs = 45000,
             ),
         )
     }

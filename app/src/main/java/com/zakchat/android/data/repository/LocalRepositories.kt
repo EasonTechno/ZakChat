@@ -18,6 +18,7 @@ import com.zakchat.android.data.codec.toVirtualMemory
 import com.zakchat.android.data.local.LocalStore
 import com.zakchat.android.data.local.ZakDatabase
 import com.zakchat.android.data.model.AppSettings
+import com.zakchat.android.data.model.ChatRecordCodec
 import com.zakchat.android.data.model.Appearance
 import com.zakchat.android.data.model.Attachment
 import com.zakchat.android.data.model.Contact
@@ -78,12 +79,13 @@ import java.util.UUID
 private fun newId(): String = UUID.randomUUID().toString()
 private fun now(): Long = System.currentTimeMillis()
 
-private fun messagePreview(message: Message): String = when (message.kind) {
-    MessageKind.Text -> message.text.replace('\n', ' ').take(60)
-    MessageKind.Image -> if (message.attachments.size > 1) "[图片 ×${message.attachments.size}]" else "[图片]"
-    MessageKind.File -> "[文件] ${message.attachments.firstOrNull()?.name.orEmpty()}".trim()
-    MessageKind.Voice -> "[语音]"
-    MessageKind.System -> message.text.take(60)
+private fun messagePreview(message: Message): String = when {
+    message.deleted -> if (message.deleteKind == "delete") "[消息已删除]" else "[消息已撤回]"
+    message.kind == MessageKind.Text -> ChatRecordCodec.previewTitle(message.text) ?: message.text.replace('\n', ' ').take(60)
+    message.kind == MessageKind.Image -> if (message.attachments.size > 1) "[图片 ×${message.attachments.size}]" else "[图片]"
+    message.kind == MessageKind.File -> "[文件] ${message.attachments.firstOrNull()?.name.orEmpty()}".trim()
+    message.kind == MessageKind.Voice -> "[语音]"
+    else -> message.text.take(60)
 }
 
 private val conversationOrder: Comparator<Conversation> =
@@ -817,7 +819,6 @@ class LocalChatRepository(
 
     override suspend fun recallMessage(messageId: String) {
         val message = _messages.value.firstOrNull { it.id == messageId } ?: return
-        if (!message.outgoing) return
         if (message.isLocalPending) {
             locked {
                 store.delete(ZakDatabase.MESSAGES, messageId)
@@ -826,22 +827,94 @@ class LocalChatRepository(
             }
             return
         }
-        runCatching {
+        if (message.deleted) return
+        val optimistic = message.copy(
+            kind = MessageKind.System,
+            text = if (message.outgoing) "你撤回了一条消息" else "对方撤回了一条消息",
+            attachments = emptyList(),
+            deleted = true,
+            deleteKind = "recall",
+            deletedBy = myId().ifBlank { null },
+        )
+        locked {
+            lockedPersistMessage(optimistic)
+            updateConversationPreviewLocked(message.conversationId, _messages.value.lastOrNull { it.conversationId == message.conversationId })
+        }
+        try {
             val remote = api.recallMessage(message.conversationId, message.id)
             locked {
-                persist(remote)
-                _messages.value = _messages.value.map { if (it.id == remote.id) remote else it }.sortedWith(messageOrder)
+                val merged = remote.copy(
+                    text = if (remote.deleted && remote.deleteKind != "delete") optimistic.text else remote.text,
+                    deleted = remote.deleted,
+                    deleteKind = remote.deleteKind ?: if (remote.deleted) "recall" else null,
+                    attachments = if (remote.deleted) emptyList() else remote.attachments,
+                )
+                lockedPersistMessage(merged)
                 updateConversationPreviewLocked(message.conversationId, _messages.value.lastOrNull { it.conversationId == message.conversationId })
             }
+        } catch (e: Throwable) {
+            locked {
+                lockedPersistMessage(message)
+                updateConversationPreviewLocked(message.conversationId, _messages.value.lastOrNull { it.conversationId == message.conversationId })
+            }
+            throw e
         }
     }
 
     override suspend fun deleteMessage(messageId: String) {
         val message = _messages.value.firstOrNull { it.id == messageId } ?: return
+        if (message.isLocalPending) {
+            locked {
+                store.delete(ZakDatabase.MESSAGES, messageId)
+                replaceMessages(_messages.value.filterNot { it.id == messageId })
+                updateConversationPreviewLocked(message.conversationId, _messages.value.lastOrNull { it.conversationId == message.conversationId })
+            }
+            return
+        }
+        val optimistic = message.copy(
+            kind = MessageKind.System,
+            text = "消息已删除",
+            attachments = emptyList(),
+            deleted = true,
+            deleteKind = "delete",
+            deletedBy = myId().ifBlank { null },
+        )
         locked {
-            store.delete(ZakDatabase.MESSAGES, messageId)
-            replaceMessages(_messages.value.filterNot { it.id == messageId })
+            lockedPersistMessage(optimistic)
             updateConversationPreviewLocked(message.conversationId, _messages.value.lastOrNull { it.conversationId == message.conversationId })
+        }
+        try {
+            val remote = try {
+                api.deleteMessage(message.conversationId, message.id)
+            } catch (e: ApiException) {
+                // 旧服务端尚未提供独立删除接口时，自己的消息回退到服务端撤回，保证双方与多端同步
+                if (message.outgoing && (e.httpStatus == 404 || e.httpStatus == 405 || e.code == "not_found")) {
+                    api.recallMessage(message.conversationId, message.id)
+                } else {
+                    throw e
+                }
+            }
+            locked {
+                val merged = if (remote != null) {
+                    remote.copy(
+                        text = "消息已删除",
+                        kind = MessageKind.System,
+                        deleted = true,
+                        deleteKind = remote.deleteKind ?: "delete",
+                        attachments = emptyList(),
+                    )
+                } else {
+                    optimistic
+                }
+                lockedPersistMessage(merged)
+                updateConversationPreviewLocked(message.conversationId, _messages.value.lastOrNull { it.conversationId == message.conversationId })
+            }
+        } catch (e: Throwable) {
+            locked {
+                lockedPersistMessage(message)
+                updateConversationPreviewLocked(message.conversationId, _messages.value.lastOrNull { it.conversationId == message.conversationId })
+            }
+            throw e
         }
     }
 
@@ -1914,8 +1987,8 @@ class LocalVirtualContactRepository(
         message
     }
 
-    override suspend fun startDistillation(virtualId: String, mode: String): Result<Distillation> = runCatching {
-        val created = api.createDistillation(virtualId, mode)
+    override suspend fun startDistillation(virtualId: String, mode: String, force: Boolean): Result<Distillation> = runCatching {
+        val created = api.createDistillation(virtualId, mode, force)
         updateDistillationList(virtualId, listOf(created))
         created
     }

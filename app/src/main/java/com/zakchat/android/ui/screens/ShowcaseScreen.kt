@@ -760,7 +760,7 @@ fun ShowcaseScreen() {
                 id = "demo-contact",
                 name = "示例联系人",
                 channelLabel = "最近聊天",
-                avatar = { MochiAvatar(initials = "示") },
+                avatar = { MochiAvatar(initials = "S") },
                 onClick = { toast.show("已分享给示例联系人") },
             ),
         ),

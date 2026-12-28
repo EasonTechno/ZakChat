@@ -26,6 +26,8 @@ import com.zakchat.android.ui.glue.LocalNav
 import com.zakchat.android.ui.glue.LocalToast
 import com.zakchat.android.ui.glue.Routes
 import com.zakchat.android.ui.screens.AboutScreen
+import com.zakchat.android.ui.screens.AiSettingsScreen
+import com.zakchat.android.ui.screens.AppUpdateHost
 import com.zakchat.android.ui.screens.AppearanceScreen
 import com.zakchat.android.ui.screens.AuthScreen
 import com.zakchat.android.ui.screens.ChatScreen
@@ -35,7 +37,6 @@ import com.zakchat.android.ui.screens.GroupCreateScreen
 import com.zakchat.android.ui.screens.GroupMembersScreen
 import com.zakchat.android.ui.screens.GroupSettingsScreen
 import com.zakchat.android.ui.screens.HomeTab
-import com.zakchat.android.ui.screens.ImageEditorScreen
 import com.zakchat.android.ui.screens.ImpersonationScreen
 import com.zakchat.android.ui.screens.MeTab
 import com.zakchat.android.ui.screens.MessagesTab
@@ -104,6 +105,7 @@ fun ZakChatApp(graph: AppGraph) {
     }
     LaunchedEffect(Unit) {
         graph.boot()
+        graph.appUpdate.checkSilent()
     }
     // 液态玻璃材质：按官方 demo 用法默认启用 mochiGlassMaterials()（MochiGlassDefaults.Regular + MochiScrollEdge.Default）。
     // 仅当运行在模拟器 / 软件 GPU（SwiftShader 下 AGSL 会在 HWUI RenderThread 触发 SIGSEGV）时运行时自动回退为实色材质；
@@ -162,6 +164,7 @@ fun ZakChatApp(graph: AppGraph) {
                                     MochiToastHost(toast)
                                 }
                                 MochiBrowserSheet(state = browser)
+                                AppUpdateHost(graph)
                             }
                         }
                     }
@@ -227,12 +230,12 @@ private fun ZakChatRoute(route: String) {
         route == Routes.MOMENT_COMPOSE -> MomentComposeScreen()
         route == Routes.PROFILE_EDIT -> ProfileEditScreen()
         route == Routes.SETTINGS_APPEARANCE -> AppearanceScreen()
+        route == Routes.SETTINGS_AI -> AiSettingsScreen()
         route == Routes.SETTINGS_NOTIFICATIONS -> NotificationsScreen()
         route == Routes.SETTINGS_STORAGE -> StorageScreen()
         route == Routes.SETTINGS_ABOUT -> AboutScreen()
         route == Routes.SETTINGS_SERVER -> ServerConfigScreen()
         route == Routes.SHOWCASE -> ShowcaseScreen()
-        route == Routes.EDITOR -> ImageEditorScreen()
         else -> MochiLazyCompactTitleScaffold(title = "页面不存在", navigationIcon = { MochiBackButton() }) {
             item {
                 MochiEmptyState(
@@ -275,7 +278,8 @@ fun MainTabsScreen() {
         )
     }
 
-    MochiTabScaffold(items = tabs, state = tabState) { page ->
+    // 底栏常驻：主页展开列表可滚动后若底栏随滚动收起，收起回堆叠态（禁滚）时无法再通过滚动唤回底栏
+    MochiTabScaffold(items = tabs, state = tabState, collapseOnScroll = false) { page ->
         when (page) {
             0 -> HomeTab(
                 onOpenChats = {

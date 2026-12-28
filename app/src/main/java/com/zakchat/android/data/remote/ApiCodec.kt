@@ -1,5 +1,10 @@
 package com.zakchat.android.data.remote
 
+import com.zakchat.android.data.model.AiConfig
+import com.zakchat.android.data.model.AiConfigTestResult
+import com.zakchat.android.data.model.AiSuggestionItem
+import com.zakchat.android.data.model.AiSuggestionsResult
+import com.zakchat.android.data.model.AppReleaseInfo
 import com.zakchat.android.data.model.AuthSession
 import com.zakchat.android.data.model.BootstrapSnapshot
 import com.zakchat.android.data.model.Contact
@@ -22,6 +27,8 @@ import com.zakchat.android.data.model.MessageStatus
 import com.zakchat.android.data.model.Moment
 import com.zakchat.android.data.model.MomentComment
 import com.zakchat.android.data.model.MomentLikeResult
+import com.zakchat.android.data.model.PersonaDims
+import com.zakchat.android.data.model.PersonaView
 import com.zakchat.android.data.model.PolicyValues
 import com.zakchat.android.data.model.RemoteAttachment
 import com.zakchat.android.data.model.RemoteUser
@@ -232,7 +239,7 @@ fun parseConversation(obj: JSONObject, myId: String): Conversation {
     val last = obj.optObj("last_message")
     val preview = last?.let { lm ->
         when {
-            lm.b("deleted") -> "[消息已撤回]"
+            lm.b("deleted") -> if (lm.s("delete_kind") == "delete") "[消息已删除]" else "[消息已撤回]"
             lm.so("content_preview")?.isNotBlank() == true -> lm.s("content_preview")
             else -> when (lm.s("content_type")) {
                 "image" -> "[图片]"
@@ -275,7 +282,7 @@ fun parseAttachment(obj: JSONObject, localPaths: Map<String, String> = emptyMap(
     width = if (obj.has("width") && !obj.isNull("width")) obj.optInt("width") else null,
     height = if (obj.has("height") && !obj.isNull("height")) obj.optInt("height") else null,
     status = obj.s("status"),
-    url = obj.so("url"),
+    url = obj.so("stable_url") ?: obj.so("url"),
 )
 
 fun parseMessage(
@@ -295,13 +302,16 @@ fun parseMessage(
         else -> MessageKind.Text
     }
     val outgoing = myId.isNotEmpty() && senderId == myId
+    val deleteKind = obj.so("delete_kind")
+    val deletedBy = obj.so("deleted_by")
     val text = when {
-        deleted -> if (outgoing) "你撤回了一条消息" else "对方撤回了一条消息"
+        deleted -> if (deleteKind == "delete") "消息已删除" else if (outgoing) "你撤回了一条消息" else "对方撤回了一条消息"
         else -> obj.s("content")
     }
     val attachments = if (deleted) emptyList() else obj.objs("attachments").map { a ->
         val id = a.s("id")
-        val url = a.so("url")
+        val stable = a.so("stable_url")
+        val url = stable ?: a.so("url")
         val localPath = localPaths[id]
         val mime = a.s("mime_type", "application/octet-stream")
         com.zakchat.android.data.model.Attachment(
@@ -314,6 +324,7 @@ fun parseMessage(
             sizeBytes = a.l("size_bytes"),
             remoteId = id,
             remoteUrl = url,
+            stableUrl = stable,
         )
     }
     return Message(
@@ -338,6 +349,9 @@ fun parseMessage(
         errorMessage = null,
         retryable = true,
         source = source,
+        deleted = deleted,
+        deleteKind = deleteKind,
+        deletedBy = deletedBy,
     )
 }
 
@@ -387,7 +401,8 @@ fun parseMoment(obj: JSONObject, comments: List<MomentComment> = emptyList()): M
     val author = parseRemoteUserSummary(obj.optJSONObject("author"))
     val images = obj.objs("media").sortedBy { it.i("position") }.map { m ->
         val attachmentId = m.s("attachment_id")
-        val url = m.so("url")
+        val stable = m.so("stable_url")
+        val url = stable ?: m.so("url")
         com.zakchat.android.data.model.Attachment(
             id = attachmentId,
             path = url.orEmpty(),
@@ -397,6 +412,7 @@ fun parseMoment(obj: JSONObject, comments: List<MomentComment> = emptyList()): M
             height = if (m.has("height") && !m.isNull("height")) m.optInt("height") else 0,
             remoteId = attachmentId,
             remoteUrl = url,
+            stableUrl = stable,
         )
     }
     return Moment(
@@ -484,6 +500,45 @@ fun parseVirtualContact(obj: JSONObject, local: VirtualContact? = null): Virtual
         groupReplyMode = obj.s("group_reply_mode", "mention_only"),
         distilling = obj.b("distilling"),
         isDeleted = user != null && user.so("deleted_at") != null,
+        distilledPersonaData = obj.optObj("distilled_persona_data")?.let { parsePersonaView(it) } ?: local?.distilledPersonaData,
+    )
+}
+
+fun parsePersonaDims(obj: JSONObject?): PersonaDims {
+    if (obj == null) return PersonaDims()
+    fun f(key: String): Float = obj.optDouble(key, 0.0).toFloat().coerceIn(0f, 1f)
+    return PersonaDims(
+        closeness = f("closeness"),
+        initiative = f("initiative"),
+        stability = f("stability"),
+        expressiveness = f("expressiveness"),
+        humor = f("humor"),
+        boundaries = f("boundaries"),
+        routine = f("routine"),
+    )
+}
+
+fun parsePersonaView(obj: JSONObject?): PersonaView? {
+    if (obj == null) return null
+    val labels = HashMap<String, String>()
+    obj.optJSONObject("dim_labels")?.let { map ->
+        val keys = map.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            labels[key] = map.optString(key, key)
+        }
+    }
+    return PersonaView(
+        name = obj.s("name"),
+        tone = obj.s("tone"),
+        rhythm = obj.s("rhythm"),
+        catchphrases = obj.strs("catchphrases"),
+        summary = obj.s("summary"),
+        topics = obj.strs("topics"),
+        quirks = obj.strs("quirks"),
+        dims = parsePersonaDims(obj.optObj("dims")),
+        dimLabels = labels,
+        sourceVersion = obj.s("source_version"),
     )
 }
 
@@ -538,6 +593,11 @@ fun parseDistillation(obj: JSONObject): Distillation = Distillation(
     appliedAt = obj.so("applied_at")?.let { parseIsoTime(it).takeIf { t -> t > 0 } },
     createdAt = parseIsoTime(obj.so("created_at")),
     finishedAt = obj.so("finished_at")?.let { parseIsoTime(it).takeIf { t -> t > 0 } },
+    triggerSource = obj.s("trigger_source", "manual"),
+    persona = parsePersonaView(obj.optObj("persona")),
+    provider = obj.so("provider"),
+    model = obj.so("model"),
+    attemptCount = obj.i("attempt_count"),
 )
 
 fun parseVcRun(obj: JSONObject): VcRun = VcRun(
@@ -639,3 +699,50 @@ fun parseBootstrap(obj: JSONObject): BootstrapSnapshot {
 }
 
 fun parseUserList(obj: JSONObject): List<RemoteUser> = obj.objs("items").map { parseRemoteUser(it) }
+
+// ---------------------------------------------------------------- BYOK AI / App release
+
+fun parseAiConfig(obj: JSONObject): AiConfig = AiConfig(
+    configured = obj.b("configured"),
+    provider = obj.so("provider"),
+    baseUrl = obj.so("base_url"),
+    model = obj.so("model"),
+    hasKey = obj.b("has_key"),
+    apiKeyLast4 = obj.so("api_key_last4"),
+    updatedAt = obj.so("updated_at")?.let { parseIsoTime(it).takeIf { t -> t > 0 } },
+)
+
+fun parseAiConfigTest(obj: JSONObject): AiConfigTestResult = AiConfigTestResult(
+    ok = obj.b("ok"),
+    provider = obj.so("provider"),
+    model = obj.so("model"),
+    latencyMs = if (obj.has("latency_ms") && !obj.isNull("latency_ms")) obj.optLong("latency_ms") else null,
+    code = obj.so("code"),
+    message = obj.so("message"),
+)
+
+fun parseAiSuggestions(obj: JSONObject): AiSuggestionsResult = AiSuggestionsResult(
+    status = obj.s("status", "ai_not_configured"),
+    degraded = obj.b("degraded", true),
+    items = obj.objs("items").map {
+        AiSuggestionItem(
+            title = it.s("title"),
+            detail = it.s("detail"),
+            action = it.so("action"),
+        )
+    },
+    generatedAt = parseIsoTime(obj.so("generated_at")),
+    cached = obj.b("cached"),
+    errorCode = obj.so("error_code"),
+    message = obj.so("message"),
+)
+
+fun parseAppRelease(obj: JSONObject): AppReleaseInfo = AppReleaseInfo(
+    versionName = obj.s("version_name").ifBlank { obj.s("versionName") },
+    versionCode = obj.i("version_code").let { if (it > 0) it else obj.i("versionCode") },
+    apkUrl = obj.s("apk_url").ifBlank { obj.s("apkUrl") },
+    sha256 = obj.s("sha256"),
+    size = obj.l("size"),
+    notes = obj.s("notes"),
+    publishedAt = parseIsoTime(obj.so("published_at")),
+)

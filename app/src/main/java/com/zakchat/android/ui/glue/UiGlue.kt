@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -23,11 +24,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
+import java.nio.charset.Charset
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import coil.size.Scale
 import com.zakchat.android.AppGraph
 import com.zakchat.android.data.model.Attachment
+import com.zakchat.android.data.model.ChatRecordCodec
 import com.zakchat.android.data.model.Contact
 import com.zakchat.android.data.model.Group
 import com.zakchat.android.data.model.ME_ID
@@ -82,12 +85,12 @@ val LocalBrowser = staticCompositionLocalOf<MochiBrowserState> { error("MochiBro
 
 object Routes {
     const val MAIN = "main"
-    const val EDITOR = "editor"
     const val CONTACT_REQUESTS = "contacts/requests"
     const val GROUP_NEW = "groups/new"
     const val MOMENT_COMPOSE = "moments/compose"
     const val PROFILE_EDIT = "profile/edit"
     const val SETTINGS_APPEARANCE = "settings/appearance"
+    const val SETTINGS_AI = "settings/ai"
     const val SETTINGS_NOTIFICATIONS = "settings/notifications"
     const val SETTINGS_STORAGE = "settings/storage"
     const val SETTINGS_ABOUT = "settings/about"
@@ -111,28 +114,52 @@ object Routes {
  * 画面仍由 mochi 组件内容槽（MochiProgressiveImage / MochiLightbox 等）承载。
  */
 /** G2：Coil 仅作图片基础设施（解码 / 内存与磁盘缓存为 Bitmap），供 mochi 内容槽使用。 */
-suspend fun loadMediaBitmap(context: android.content.Context, graph: AppGraph, target: String, maxSize: Int): ImageBitmap? =
-    withContext(Dispatchers.IO) {
-        runCatching {
-            val request = ImageRequest.Builder(context.applicationContext)
-                .data(target)
-                .size(maxSize, maxSize)
-                .scale(Scale.FIT)
-                .allowHardware(false)
-                .memoryCacheKey("zakchat:$target@$maxSize")
-                .build()
-            val result = graph.imageLoader.execute(request)
-            ((result as? SuccessResult)?.drawable as? BitmapDrawable)?.bitmap?.asImageBitmap()
-        }.getOrNull()
+suspend fun loadMediaBitmap(
+    context: android.content.Context,
+    graph: AppGraph,
+    target: String,
+    maxSize: Int,
+    attachmentId: String? = null,
+): ImageBitmap? = withContext(Dispatchers.IO) {
+    val remote = target.startsWith("http://") || target.startsWith("https://")
+    val cacheKey = attachmentId?.takeIf { it.isNotBlank() } ?: target
+    val diskKey = if (remote || attachmentId != null) "zakchat-media:$cacheKey" else null
+    suspend fun tryLoad(url: String): ImageBitmap? = runCatching {
+        val request = ImageRequest.Builder(context.applicationContext)
+            .data(url)
+            .size(maxSize, maxSize)
+            .scale(Scale.FIT)
+            .allowHardware(false)
+            .memoryCacheKey("zakchat:$cacheKey@$maxSize")
+            .apply { if (diskKey != null) diskCacheKey(diskKey) }
+            .build()
+        val result = graph.imageLoader.execute(request)
+        ((result as? SuccessResult)?.drawable as? BitmapDrawable)?.bitmap?.asImageBitmap()
+    }.getOrNull()
+
+    val preferred = if (remote && attachmentId != null) graph.mediaUrls.cached(attachmentId) ?: target else target
+    tryLoad(preferred)?.let { return@withContext it }
+    if (remote && attachmentId != null) {
+        // URL 过期（403/404）或加载失败：向服务端换取新的短时地址并重试
+        val fresh = graph.mediaUrls.refresh(attachmentId)
+        if (!fresh.isNullOrBlank()) {
+            tryLoad(fresh)?.let { return@withContext it }
+        }
+        if (preferred != target) {
+            tryLoad(target)?.let { return@withContext it }
+        }
     }
+    null
+}
 
 @Composable
-fun rememberMediaBitmap(path: String?, maxSize: Int = 768): ImageBitmap? {
+fun rememberMediaBitmap(path: String?, maxSize: Int = 768, attachmentId: String? = null): ImageBitmap? {
     val graph = LocalGraph.current
     val context = LocalContext.current
-    val bitmap by produceState<ImageBitmap?>(initialValue = null, path, maxSize) {
+    val reloadTick by graph.mediaReloadTick.collectAsState()
+    val bitmap by produceState<ImageBitmap?>(initialValue = null, path, maxSize, attachmentId, reloadTick) {
         val target = path?.takeIf { it.isNotBlank() } ?: return@produceState
-        value = loadMediaBitmap(context, graph, target, maxSize)
+        value = loadMediaBitmap(context, graph, target, maxSize, attachmentId)
     }
     return bitmap
 }
@@ -144,8 +171,9 @@ fun MediaImage(
     contentDescription: String? = null,
     contentScale: ContentScale = ContentScale.Crop,
     maxSize: Int = 768,
+    attachmentId: String? = null,
 ) {
-    val bitmap = rememberMediaBitmap(path, maxSize)
+    val bitmap = rememberMediaBitmap(path, maxSize, attachmentId)
     MochiProgressiveImage(
         image = bitmap,
         modifier = modifier,
@@ -323,16 +351,72 @@ fun groupMembersOf(
     }.sortedWith(compareBy({ it.role.ordinal }, { it.name.lowercase() }))
 }
 
+/** GB2312 一级字库按拼音排序的 23 个首字母边界（A–Z，无 I/U/V） */
+private val Gb2312InitialBounds = intArrayOf(
+    0xB0A1, 0xB0C5, 0xB2C1, 0xB4EE, 0xB6EA, 0xB7A2, 0xB8C1, 0xB9FE,
+    0xBBF7, 0xBFA6, 0xC0AC, 0xC2E8, 0xC4C3, 0xC5B6, 0xC5BE, 0xC6DA,
+    0xC8BB, 0xC8F6, 0xCBFA, 0xCDDA, 0xCEF4, 0xD1B9, 0xD4D1,
+)
+private const val Gb2312InitialLetters = "ABCDEFGHJKLMNOPQRSTWXYZ"
+private const val Gb2312Level1Start = 0xB0A1
+private const val Gb2312Level1End = 0xD7F9
+
+/** 常见多音字姓氏按姓氏读音取首字母 */
+private val PinyinNameOverrides: Map<Char, Char> = mapOf(
+    '曾' to 'Z', '单' to 'S', '解' to 'X', '区' to 'O', '仇' to 'Q', '查' to 'Z',
+    '任' to 'R', '朴' to 'P', '尉' to 'Y', '乐' to 'Y', '盖' to 'G', '缪' to 'M',
+    '覃' to 'Q', '翟' to 'Z', '都' to 'D', '万' to 'W', '薄' to 'B', '卜' to 'B',
+    '召' to 'S', '折' to 'S', '繁' to 'P', '员' to 'Y', '长' to 'C', '重' to 'C',
+    '石' to 'S', '沈' to 'S', '藏' to 'Z', '种' to 'C',
+)
+
+/** Android 10+ 用 ICU Han-Latin 转换补全 GB2312 二级字库（如「鑫」「淼」等少见名字用字） */
+private val hanTransliterator: android.icu.text.Transliterator? by lazy {
+    if (android.os.Build.VERSION.SDK_INT < 29) {
+        null
+    } else {
+        runCatching { android.icu.text.Transliterator.getInstance("Han-Latin") }.getOrNull()
+    }
+}
+
+private fun hanInitialViaIcu(c: Char): Char? {
+    if (android.os.Build.VERSION.SDK_INT < 29) return null
+    val transliterator = hanTransliterator ?: return null
+    val converted = runCatching { transliterator.transliterate(c.toString()) }.getOrNull() ?: return null
+    return converted.firstOrNull { it in 'a'..'z' || it in 'A'..'Z' }?.uppercaseChar()
+}
+
+private fun gb2312InitialOfChar(c: Char): Char {
+    val bytes = runCatching { c.toString().toByteArray(Charset.forName("GB2312")) }.getOrNull()
+    if (bytes == null || bytes.size != 2) return '#'
+    val code = ((bytes[0].toInt() and 0xFF) shl 8) or (bytes[1].toInt() and 0xFF)
+    if (code < Gb2312Level1Start || code > Gb2312Level1End) return '#'
+    var index = 0
+    for (i in Gb2312InitialBounds.indices) {
+        if (code >= Gb2312InitialBounds[i]) index = i else break
+    }
+    return Gb2312InitialLetters[index]
+}
+
+/** 首字符的拉丁首字母：英文取大写，中文取拼音首字母，其余（数字/符号/emoji）归 `#`。 */
+fun latinInitialOfChar(c: Char): Char {
+    if (c in 'A'..'Z') return c
+    if (c in 'a'..'z') return c.uppercaseChar()
+    if (c.code < 0x80) return '#'
+    PinyinNameOverrides[c]?.let { return it }
+    hanInitialViaIcu(c)?.let { return it }
+    return gb2312InitialOfChar(c)
+}
+
 fun initialsOf(name: String): String {
     val trimmed = name.trim()
     if (trimmed.isEmpty()) return "?"
     val parts = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
-    return if (parts.size >= 2) {
-        (parts[0].take(1) + parts[1].take(1)).uppercase(Locale.getDefault())
-    } else {
-        // 单字昵称：统一取首字符（中文取首字、英文取首字母大写），圆形头像里更干净
-        trimmed.take(1).uppercase(Locale.getDefault())
-    }
+    val picks = if (parts.size >= 2) listOf(parts[0], parts[1]) else listOf(parts[0])
+    val initials = picks.mapNotNull { part ->
+        part.firstOrNull()?.let { latinInitialOfChar(it) }
+    }.joinToString("")
+    return initials.ifBlank { "#" }
 }
 
 // ------------------------------------------------------------------ 时间 / 字节
@@ -435,7 +519,7 @@ fun formatBytes(bytes: Long): String {
 // ------------------------------------------------------------------ 消息展示
 
 fun messagePreviewText(message: Message): String = when (message.kind) {
-    MessageKind.Text -> message.text.replace('\n', ' ').take(60)
+    MessageKind.Text -> if (message.deleted) (if (message.deleteKind == "delete") "[消息已删除]" else "[消息已撤回]") else (ChatRecordCodec.previewTitle(message.text) ?: message.text.replace('\n', ' ').take(60))
     MessageKind.Image -> if (message.attachments.size > 1) "[图片 ×${message.attachments.size}]" else "[图片]"
     MessageKind.File -> "[文件] ${message.attachments.firstOrNull()?.name.orEmpty()}".trim()
     MessageKind.Voice -> "[语音]"

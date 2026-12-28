@@ -44,6 +44,8 @@ import com.zakchat.android.data.model.Distillation
 import com.zakchat.android.data.model.DistillationStatus
 import com.zakchat.android.data.model.ME_ID
 import com.zakchat.android.data.model.MemorySource
+import com.zakchat.android.data.model.PersonaDims
+import com.zakchat.android.data.model.PersonaView
 import com.zakchat.android.data.model.Message
 import com.zakchat.android.data.model.ReplyStyle
 import com.zakchat.android.data.model.SandboxExecResult
@@ -89,6 +91,8 @@ import ui.feice.mochi.basic.MochiMessagePosition
 import ui.feice.mochi.basic.MochiMessageRow
 import ui.feice.mochi.basic.MochiMorphBox
 import ui.feice.mochi.basic.MochiMorphBoxDefaults
+import ui.feice.mochi.basic.MochiActivityIndicator
+import ui.feice.mochi.basic.MochiProgressBar
 import ui.feice.mochi.basic.MochiSegmentedControl
 import ui.feice.mochi.basic.MochiSheet
 import ui.feice.mochi.basic.MochiSheetContent
@@ -586,7 +590,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
     val virtualRequests = socialRequests.filter { it.virtualId == virtual.id }
 
     LaunchedEffect(virtual.id, tab) {
-        if (tab == 1 || tab == 2) {
+        if (tab == 2 || tab == 3) {
             graph.virtualSocial.refreshFriends(virtual.id)
             graph.virtualSocial.refreshRequests(virtual.id)
         }
@@ -600,6 +604,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
     var distillBusy by remember(virtual.id) { mutableStateOf(false) }
     var distillError by remember(virtual.id) { mutableStateOf<String?>(null) }
     var lastDistill by remember(virtual.id) { mutableStateOf<Distillation?>(null) }
+    var selectedDistillId by remember(virtual.id) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(virtual.id) {
         graph.virtualContacts.refreshOne(virtual.id)
@@ -614,12 +619,16 @@ fun VirtualControlPanelScreen(virtualId: String) {
     }
     LaunchedEffect(tab, virtual.id) {
         when (tab) {
-            3 -> {
+            1 -> {
+                graph.virtualContacts.refreshOne(virtual.id)
+                graph.virtualContacts.fetchDistillations(virtual.id).onSuccess { list -> lastDistill = list.firstOrNull() }
+            }
+            4 -> {
                 graph.virtualContacts.refreshMemories(virtual.id)
                 graph.virtualContacts.fetchDistillations(virtual.id).onSuccess { list -> lastDistill = list.firstOrNull() }
             }
-            4 -> graph.virtualContacts.refreshLogs(virtual.id)
-            5 -> {
+            5 -> graph.virtualContacts.refreshLogs(virtual.id)
+            6 -> {
                 graph.virtualContacts.fetchSandbox(virtual.id)
                     .onSuccess { sandboxStatus = it; sandboxError = null }
                     .onFailure { sandboxError = (it as? ApiException)?.userMessage() ?: it.message }
@@ -646,9 +655,10 @@ fun VirtualControlPanelScreen(virtualId: String) {
         distillError = null
         scope.launch {
             runCatching {
-                var task = graph.virtualContacts.startDistillation(virtual.id, "preview").getOrThrow()
+                var task = graph.virtualContacts.startDistillation(virtual.id, "preview", force = true).getOrThrow()
                 lastDistill = task
-                repeat(20) {
+                selectedDistillId = task.id
+                repeat(60) {
                     if (task.status == DistillationStatus.Pending || task.status == DistillationStatus.Running) {
                         delay(500)
                         task = graph.virtualContacts.getDistillation(virtual.id, task.id).getOrThrow()
@@ -668,8 +678,8 @@ fun VirtualControlPanelScreen(virtualId: String) {
         }
     }
 
-    fun applyDistill() {
-        val task = lastDistill ?: return
+    fun applyDistill(target: Distillation? = lastDistill) {
+        val task = target ?: return
         if (task.status != DistillationStatus.Succeeded || distillBusy) return
         distillBusy = true
         scope.launch {
@@ -677,6 +687,8 @@ fun VirtualControlPanelScreen(virtualId: String) {
                 .onSuccess {
                     distillBusy = false
                     distillError = null
+                    runCatching { graph.virtualContacts.refreshOne(virtual.id) }
+                    runCatching { graph.virtualContacts.fetchDistillations(virtual.id) }
                     toast.show("已应用蒸馏人格")
                 }
                 .onFailure { error ->
@@ -721,7 +733,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
     ) {
         item(key = "panel-tabs") {
             MochiTabRow(
-                tabs = persistentListOf("策略", "代发", "好友", "记忆", "日志", "沙箱"),
+                tabs = persistentListOf("策略", "人格", "代发", "好友", "记忆", "日志", "沙箱"),
                 selectedIndex = tab,
                 onSelect = { tab = it },
                 modifier = Modifier.fillMaxWidth(),
@@ -854,15 +866,88 @@ fun VirtualControlPanelScreen(virtualId: String) {
                                     style = MochiTheme.textStyles.body,
                                     color = MochiTheme.colorScheme.onSurface,
                                 )
-                                if (virtual.distilledPersona.isNotBlank()) {
-                                    Spacer(Modifier.height(10.dp))
-                                    Text(
-                                        text = "蒸馏人格",
-                                        style = MochiTheme.textStyles.footnote.emphasized(),
-                                        color = MochiTheme.colorScheme.onSurfaceVariant,
+                            }
+                        }
+                    }
+                }
+            }
+
+            1 -> {
+                val history = distillationsMap[virtual.id].orEmpty().sortedByDescending { it.createdAt }
+                val latest = history.firstOrNull() ?: lastDistill
+                val selectedTask = history.firstOrNull { it.id == selectedDistillId } ?: latest
+                val personaView = virtual.distilledPersonaData ?: selectedTask?.persona
+                val personaTitle = if (virtual.distilledPersonaData != null) "当前蒸馏人格" else "最近蒸馏结果"
+                fun personaDimLabel(key: String): String = when (key) {
+                    "closeness" -> "亲近度"
+                    "initiative" -> "主动度"
+                    "stability" -> "情绪稳定"
+                    "expressiveness" -> "表达能力"
+                    "humor" -> "幽默感"
+                    "boundaries" -> "边界感"
+                    "routine" -> "生活规律"
+                    else -> key
+                }
+                item(key = "persona-overview") {
+                    MochiListSection(
+                        header = personaTitle,
+                        footer = if (personaView == null) "至少 3 条「代它说话」文字消息后可开始蒸馏；结果只读取创建者代发内容。" else null,
+                    ) {
+                        if (personaView == null) {
+                            MochiEmptyState(
+                                title = "还没有人格蒸馏",
+                                message = "积累「代它说话」文字消息后即可生成七维人格。",
+                                icon = { MochiLucideIcon("sparkles", size = 44.dp) },
+                                action = {
+                                    MochiLoadingButton(
+                                        onClick = { startDistill() },
+                                        text = "开始蒸馏",
+                                        loading = distillBusy,
+                                        enabled = !distillBusy,
                                     )
+                                },
+                            )
+                        } else {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = buildString {
+                                        if (personaView.name.isNotBlank()) append(personaView.name)
+                                        if (personaView.tone.isNotBlank()) {
+                                            if (isNotEmpty()) append(" · ")
+                                            append(personaView.tone)
+                                        }
+                                    }.ifBlank { "七维人格" },
+                                    style = MochiTheme.textStyles.subhead.emphasized(),
+                                    color = MochiTheme.colorScheme.onSurface,
+                                )
+                                personaView.dims.entries.forEach { (key, value) ->
+                                    val label = personaView.dimLabels[key]?.takeIf { it.isNotBlank() } ?: personaDimLabel(key)
+                                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                style = MochiTheme.textStyles.footnote,
+                                                color = MochiTheme.colorScheme.onSurface,
+                                            )
+                                            Text(
+                                                text = String.format(java.util.Locale.US, "%.2f", value),
+                                                style = MochiTheme.textStyles.footnote.emphasized(),
+                                                color = MochiTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        MochiProgressBar(progress = value.coerceIn(0f, 1f), modifier = Modifier.fillMaxWidth())
+                                    }
+                                }
+                                if (personaView.summary.isNotBlank()) {
                                     MochiExpandableText(
-                                        text = virtual.distilledPersona,
+                                        text = personaView.summary,
                                         initiallyExpanded = false,
                                         collapsedLines = 3,
                                         expandLabel = "展开",
@@ -871,13 +956,118 @@ fun VirtualControlPanelScreen(virtualId: String) {
                                         color = MochiTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
+                                if (personaView.quirks.isNotEmpty()) {
+                                    Text("口头禅 / 怪癖", style = MochiTheme.textStyles.footnote.emphasized(), color = MochiTheme.colorScheme.onSurfaceVariant)
+                                    MochiChipGroup(wrap = true, contentPadding = PaddingValues(0.dp)) {
+                                        personaView.quirks.forEach { q -> MochiChip(label = q, selected = false, onClick = {}) }
+                                    }
+                                }
+                                if (personaView.catchphrases.isNotEmpty()) {
+                                    Text("口头禅", style = MochiTheme.textStyles.footnote.emphasized(), color = MochiTheme.colorScheme.onSurfaceVariant)
+                                    MochiChipGroup(wrap = true, contentPadding = PaddingValues(0.dp)) {
+                                        personaView.catchphrases.forEach { q -> MochiChip(label = q, selected = false, onClick = {}) }
+                                    }
+                                }
+                                if (personaView.topics.isNotEmpty()) {
+                                    Text("话题", style = MochiTheme.textStyles.footnote.emphasized(), color = MochiTheme.colorScheme.onSurfaceVariant)
+                                    MochiChipGroup(wrap = true, contentPadding = PaddingValues(0.dp)) {
+                                        personaView.topics.forEach { q -> MochiChip(label = q, selected = false, onClick = {}) }
+                                    }
+                                }
+                                val stamp = selectedTask?.finishedAt ?: selectedTask?.createdAt ?: virtual.updatedAt
+                                if (stamp > 0L) {
+                                    Text(
+                                        text = "更新时间 ${formatFullTime(stamp)}",
+                                        style = MochiTheme.textStyles.footnote,
+                                        color = MochiTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
+                        }
+                    }
+                }
+                if (history.isNotEmpty()) {
+                    item(key = "persona-history") {
+                        MochiListSection(header = "蒸馏历史（${history.size}）") {
+                            history.forEach { task ->
+                                val isSelected = task.id == (selectedTask?.id)
+                                val modeLabel = if (task.mode == "apply") "直接应用" else "预览"
+                                MochiListRow(
+                                    title = task.persona?.name?.takeIf { it.isNotBlank() } ?: "蒸馏结果",
+                                    subtitle = "${formatRelativeTime(task.createdAt)} · 样本 ${task.messageCount} 条 · $modeLabel" +
+                                        if (task.triggerSource == "auto") " · 自动" else "",
+                                    leading = { MochiLucideIcon(if (task.triggerSource == "auto") "sparkles" else "history") },
+                                    trailing = if (isSelected) {
+                                        { MochiListStatusChip(text = "已选", containerColor = MochiTheme.colorScheme.primaryContainer, contentColor = MochiTheme.colorScheme.onPrimaryContainer) }
+                                    } else null,
+                                    status = {
+                                        MochiListStatusChip(
+                                            text = task.statusLabel,
+                                            containerColor = when (task.status) {
+                                                DistillationStatus.Succeeded -> MochiTheme.colorScheme.primaryContainer
+                                                DistillationStatus.Failed -> MochiTheme.colorScheme.errorContainer
+                                                else -> MochiTheme.colorScheme.secondaryContainer
+                                            },
+                                            contentColor = when (task.status) {
+                                                DistillationStatus.Succeeded -> MochiTheme.colorScheme.onPrimaryContainer
+                                                DistillationStatus.Failed -> MochiTheme.colorScheme.onErrorContainer
+                                                else -> MochiTheme.colorScheme.onSecondaryContainer
+                                            },
+                                        )
+                                    },
+                                    onClick = { selectedDistillId = task.id },
+                                )
+                            }
+                        }
+                    }
+                    item(key = "persona-history-detail") {
+                        val task = selectedTask
+                        if (task != null && task.status == DistillationStatus.Failed) {
+                            MochiListSection(header = "选中结果") {
+                                MochiListRow(
+                                    title = "蒸馏失败",
+                                    subtitle = task.errorCode?.let { "错误：$it" } ?: "模型未返回有效结果",
+                                    leading = { MochiLucideIcon("circle-alert") },
+                                )
+                            }
+                        }
+                    }
+                }
+                if (distillError != null) {
+                    item(key = "persona-error") {
+                        MochiListSection(header = "任务状态") {
+                            MochiListRow(
+                                title = "蒸馏失败",
+                                subtitle = distillError.orEmpty(),
+                                leading = { MochiLucideIcon("circle-alert") },
+                            )
+                        }
+                    }
+                }
+                item(key = "persona-actions") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        MochiLoadingButton(
+                            onClick = { startDistill() },
+                            text = "立即蒸馏",
+                            loading = distillBusy,
+                            enabled = !distillBusy,
+                        )
+                        MochiButton(
+                            onClick = { applyDistill(selectedTask) },
+                            enabled = selectedTask?.status == DistillationStatus.Succeeded && !distillBusy,
+                            style = MochiButtonStyle.Tonal,
+                        ) {
+                            Text("应用到人格")
                         }
                     }
                 }
             }
 
-            1 -> {
+            2 -> {
                 item(key = "virtual-actas-friends") {
                     MochiListSection(header = "好友列表（${virtualFriends.size}）") {
                         if (virtualFriends.isEmpty()) {
@@ -900,7 +1090,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                 }
             }
 
-            2 -> {
+            3 -> {
                 val incomingPending = virtualRequests.filter {
                     it.direction == VirtualRequestDirection.Incoming && it.status == FriendRequestStatus.Pending
                 }
@@ -1066,7 +1256,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                 }
             }
 
-            3 -> {
+            4 -> {
                 val sourceFilter = when (memoryFilter) {
                     1 -> MemorySource.Manual
                     2 -> MemorySource.Impersonation
@@ -1076,65 +1266,6 @@ fun VirtualControlPanelScreen(virtualId: String) {
                 val shownMemories = memoriesAll.filter { it.virtualId == virtual.id && (sourceFilter == null || it.source == sourceFilter) }
                     .sortedByDescending { it.createdAt }
                 val totalMemories = memoriesAll.count { it.virtualId == virtual.id }
-                item(key = "distill-section") {
-                    MochiListSection(
-                        header = "人格蒸馏",
-                        footer = "服务端只读取创建者「代它说话」的文字消息（至少 3 条）；异步任务完成后可应用到人格。",
-                    ) {
-                        MochiListRow(
-                            title = "最近任务",
-                            subtitle = lastDistill?.let { "消息样本 ${it.messageCount} 条 / ${it.statusLabel}" } ?: "尚未发起",
-                            leading = { MochiLucideIcon("sparkles") },
-                            status = lastDistill?.let { task ->
-                                {
-                                    MochiListStatusChip(
-                                        text = task.statusLabel,
-                                        containerColor = if (task.status == DistillationStatus.Succeeded) MochiTheme.colorScheme.primaryContainer else MochiTheme.colorScheme.secondaryContainer,
-                                        contentColor = if (task.status == DistillationStatus.Succeeded) MochiTheme.colorScheme.onPrimaryContainer else MochiTheme.colorScheme.onSecondaryContainer,
-                                    )
-                                }
-                            },
-                        )
-                        if (lastDistill?.resultPersona?.isNotBlank() == true) {
-                            MochiExpandableText(
-                                text = lastDistill?.resultPersona.orEmpty(),
-                                initiallyExpanded = false,
-                                collapsedLines = 3,
-                                expandLabel = "展开",
-                                collapseLabel = "收起",
-                                style = MochiTheme.textStyles.footnote,
-                                color = MochiTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        if (distillError != null) {
-                            MochiListRow(
-                                title = "任务状态",
-                                subtitle = distillError.orEmpty(),
-                                leading = { MochiLucideIcon("circle-alert") },
-                            )
-                        }
-                    }
-                }
-                item(key = "distill-actions") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                    ) {
-                        MochiLoadingButton(
-                            onClick = { startDistill() },
-                            text = "生成人格预览",
-                            loading = distillBusy,
-                            enabled = !distillBusy,
-                        )
-                        MochiButton(
-                            onClick = { applyDistill() },
-                            enabled = lastDistill?.status == DistillationStatus.Succeeded && !distillBusy,
-                            style = MochiButtonStyle.Tonal,
-                        ) {
-                            Text("应用到人格")
-                        }
-                    }
-                }
                 item(key = "memory-add") {
                     MochiListSection(header = "记忆", footer = "记忆来源分为手动、代它说话与自动；长按条目可删除。") {
                         MochiListInputRow(
@@ -1215,7 +1346,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                 }
             }
 
-            4 -> {
+            5 -> {
                 val allLogs = logsAll.filter { it.virtualId == virtual.id }.sortedBy { it.createdAt }
                 val selectedKind = logFilterName?.let { name -> VirtualLogKind.entries.firstOrNull { it.name == name } }
                 val kinds = allLogs.map { it.kind }.distinct()

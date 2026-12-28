@@ -100,9 +100,9 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
         if (keyword.isEmpty()) visibleGroups
         else visibleGroups.filter { it.name.contains(keyword, true) || it.announcement.contains(keyword, true) }
     }
-    val allLetters = remember(people) { people.map { indexLetter(it.name) }.distinct().sorted() }
+    val allLetters = remember(people) { people.map { indexLetter(it.name) }.distinct().sortedWith(indexLetterOrder) }
     val groupedPeople = remember(filteredPeople) {
-        filteredPeople.groupBy { indexLetter(it.name) }.toSortedMap()
+        filteredPeople.groupBy { indexLetter(it.name) }.toSortedMap(indexLetterOrder)
     }
     val shownLetters = groupedPeople.keys.toList()
     val pendingCount = requests.count { it.status == FriendRequestStatus.Pending }

@@ -1,5 +1,9 @@
 package com.zakchat.android.data.remote
 
+import com.zakchat.android.data.model.AiConfig
+import com.zakchat.android.data.model.AiConfigTestResult
+import com.zakchat.android.data.model.AiSuggestionsResult
+import com.zakchat.android.data.model.AppReleaseInfo
 import com.zakchat.android.data.model.AuthSession
 import com.zakchat.android.data.model.BootstrapSnapshot
 import com.zakchat.android.data.model.Conversation
@@ -103,6 +107,16 @@ class ApiException(
             "distillation_not_ready" -> "蒸馏任务尚未完成"
             "run_not_finished" -> "运行尚未结束"
             "file_missing" -> "本地文件不存在，无法上传"
+            "ai_not_configured" -> "尚未配置 AI Key"
+            "ai_config_secret_not_configured" -> "服务端未配置 AI 密钥存储（ai_config_secret_not_configured）"
+            "ai_config_unreadable", "ai_config_invalid" -> "AI 配置不可用，请重新保存"
+            "llm_auth_failed" -> "API Key 无效或无权限"
+            "llm_timeout" -> "模型响应超时，请稍后重试"
+            "llm_rate_limited" -> "模型请求过于频繁，请稍后重试"
+            "llm_error" -> "模型调用失败，请稍后重试"
+            "invalid_output" -> "模型输出无法解析，请重试"
+            "upload_failed" -> "文件上传失败，请重试"
+            "delete_not_supported" -> "服务端暂不支持删除消息"
             else -> message.orEmpty().ifBlank { "请求失败（$code）" }
         }
     }
@@ -126,6 +140,11 @@ class ApiException(
             "avatar_url" -> "头像地址无效或与附件同时提供"
             "content" -> "内容长度或格式不符合要求"
             "command" -> "命令不符合要求"
+            "provider" -> "AI 服务商无效"
+            "model" -> "请填写模型名称（1–128 字符）"
+            "base_url" -> "请填写有效的 Base URL"
+            "api_key" -> "请填写 API Key（3–512 字符）"
+            "force" -> "参数无效"
             else -> "输入内容不符合要求"
         }
     }
@@ -185,6 +204,8 @@ interface ZakChatApi {
         mentions: List<String>,
     ): Message
     suspend fun recallMessage(conversationId: String, messageId: String): Message
+    /** 删除消息（服务端删除接口，失败由调用方决定是否回退撤回）。 */
+    suspend fun deleteMessage(conversationId: String, messageId: String): Message?
 
     // ---------------------------------------------------------------- 同步
     suspend fun bootstrap(): BootstrapSnapshot
@@ -216,6 +237,19 @@ interface ZakChatApi {
     suspend fun createUpload(purpose: String, filename: String, mime: String, sizeBytes: Long): UploadSlot
     suspend fun completeUpload(attachmentId: String, width: Int?, height: Int?): RemoteAttachment
     suspend fun uploadBytes(url: String, method: String, headers: List<UploadHeader>, bytes: ByteArray, contentType: String)
+    /** GET /api/v1/media/{attachment_id}：获取附件元数据与新的签名 url。 */
+    suspend fun fetchAttachment(attachmentId: String): RemoteAttachment
+
+    // ---------------------------------------------------------------- 用户级 BYOK AI
+    suspend fun fetchAiConfig(): AiConfig
+    suspend fun putAiConfig(provider: String, baseUrl: String?, model: String, apiKey: String?): AiConfig
+    suspend fun deleteAiConfig()
+    suspend fun testAiConfig(): AiConfigTestResult
+    suspend fun createAiSuggestions(refresh: Boolean = false, context: String? = null): AiSuggestionsResult
+
+    // ---------------------------------------------------------------- 应用内更新
+    /** GET /api/v1/app/latest；服务端未提供时返回 null。 */
+    suspend fun fetchLatestApp(): AppReleaseInfo?
 
     // ---------------------------------------------------------------- 虚拟联系人控制面
     suspend fun createVirtualContact(
@@ -253,7 +287,7 @@ interface ZakChatApi {
     suspend fun createMemory(contactId: String, content: String, importance: Int = 3): VirtualMemory
     suspend fun deleteMemory(contactId: String, memoryId: String)
     suspend fun clearMemories(contactId: String, source: String? = null): Int
-    suspend fun createDistillation(contactId: String, mode: String): Distillation
+    suspend fun createDistillation(contactId: String, mode: String, force: Boolean = false): Distillation
     suspend fun fetchDistillations(contactId: String): List<Distillation>
     suspend fun getDistillation(contactId: String, distillationId: String): Distillation
     suspend fun applyDistillation(contactId: String, distillationId: String): VirtualContact

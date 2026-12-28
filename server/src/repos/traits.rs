@@ -457,6 +457,20 @@ pub trait VirtualContactRepo: Send + Sync {
         contact_id: Uuid,
         limit: i64,
     ) -> AppResult<Vec<Memory>>;
+    /// Chronological impersonation memories (creator-authored impersonation
+    /// content) used as persona distillation samples. AI-generated memories
+    /// are never returned here.
+    async fn list_impersonation_memories(&self, contact_id: Uuid) -> AppResult<Vec<Memory>>;
+    /// Keeps only the newest `keep` memories for `(contact_id, source)` and
+    /// deletes older ones. Returns the number of deleted rows. Used to bound
+    /// automatically recorded memories (impersonation/AI) so they never grow
+    /// without limit.
+    async fn prune_memories(
+        &self,
+        contact_id: Uuid,
+        source: MemorySource,
+        keep: i64,
+    ) -> AppResult<u64>;
 
     async fn create_distillation(
         &self,

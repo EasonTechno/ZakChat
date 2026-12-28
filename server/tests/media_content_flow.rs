@@ -380,6 +380,109 @@ async fn stable_content_url_serves_after_time_and_enforces_access() {
         .to_str()
         .unwrap()
         .starts_with("inline;"));
+    // Avatar content is public (image loaders without headers), with public cache headers.
+    let (status, headers, bytes) =
+        raw_get(&app, &format!("/api/v1/media/{a_att}/content"), None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, IMAGE_BYTES);
+    assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "image/png");
+    let avatar_cache = headers
+        .get(header::CACHE_CONTROL)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        avatar_cache.contains("public") && avatar_cache.contains("max-age=604800"),
+        "unexpected avatar cache-control: {avatar_cache}"
+    );
+    let avatar_etag = headers
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let (status, _, bytes_304) = raw_get(
+        &app,
+        &format!("/api/v1/media/{a_att}/content"),
+        None,
+        Some(&avatar_etag),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(bytes_304.is_empty());
+
+    // All avatar-bearing DTOs return the same stable URL.
+    let friends = app.get("/api/v1/friends", Some(&bob.token)).await;
+    let friend_alice = friends
+        .arr("items")
+        .iter()
+        .find(|i| i["user"]["id"] == alice.id)
+        .unwrap_or_else(|| panic!("alice friend item missing: {}", friends.body));
+    assert_eq!(friend_alice["user"]["avatar_url"], a_url);
+    let bootstrap = app.get("/api/v1/sync/bootstrap", Some(&alice.token)).await;
+    assert_eq!(bootstrap.body["me"]["avatar_url"], a_url);
+    let convs = app.get("/api/v1/conversations", Some(&bob.token)).await;
+    let direct = convs
+        .arr("items")
+        .iter()
+        .find(|c| c["id"] == conv_id)
+        .unwrap_or_else(|| panic!("direct conversation missing: {}", convs.body));
+    assert_eq!(direct["peer"]["avatar_url"], a_url);
+    let group = app
+        .post(
+            "/api/v1/groups",
+            Some(&alice.token),
+            Some(json!({"name": "Avatar Group", "member_ids": [bob.id]})),
+        )
+        .await;
+    assert_eq!(group.status, StatusCode::CREATED, "{}", group.body);
+    let gid = group.body["id"].as_str().unwrap();
+    let members = app
+        .get(&format!("/api/v1/groups/{gid}/members"), Some(&bob.token))
+        .await;
+    let alice_member = members
+        .arr("items")
+        .iter()
+        .find(|m| m["user"]["id"] == alice.id)
+        .unwrap_or_else(|| panic!("alice group member missing: {}", members.body));
+    assert_eq!(alice_member["user"]["avatar_url"], a_url);
+    let moment_feed = app.get("/api/v1/moments/feed", Some(&bob.token)).await;
+    let author = moment_feed
+        .arr("items")
+        .iter()
+        .find(|m| m["author"]["id"] == alice.id)
+        .unwrap_or_else(|| panic!("alice moment missing: {}", moment_feed.body));
+    assert_eq!(author["author"]["avatar_url"], a_url);
+
+    // Legacy stored avatar_url (old presigned object-key URL) is upgraded on read.
+    let (b_att, _) = upload_complete(&app, &bob.token, "avatar", "legacy.png", "image/png").await;
+    let legacy_url = format!(
+        "https://82.156.99.214/zakchat-media/u/{}/avatar/{}/legacy.png?X-Amz-Signature=dead",
+        bob.id, b_att
+    );
+    let patched = app
+        .patch(
+            "/api/v1/me",
+            Some(&bob.token),
+            json!({"avatar_url": legacy_url}),
+        )
+        .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.body);
+    let bob_view = app
+        .get(&format!("/api/v1/users/{}", bob.id), Some(&carol.token))
+        .await;
+    let upgraded = bob_view.body["avatar_url"]
+        .as_str()
+        .unwrap_or_else(|| panic!("legacy avatar not upgraded: {}", bob_view.body));
+    assert!(
+        upgraded.starts_with(&format!(
+            "http://localhost:8080/api/v1/media/{b_att}/content?token="
+        )),
+        "unexpected upgraded avatar url: {upgraded}"
+    );
+    let (status, _, bytes) = raw_get(&app, path_of(upgraded), None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, IMAGE_BYTES);
 
     // Non-image files use attachment disposition.
     let (f_att, f_url) =

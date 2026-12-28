@@ -353,7 +353,7 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 - 超限：图片 > 9 张、文本 > 2000 字 → 422 `validation_error`；附件未 ready/非本人上传 → 422。
 - 不可见动态（非好友的 friends-only）：404 `not_found`（不暴露存在性）。
 - 对已删除动态点赞/评论/查看：404 `not_found`。
-- 媒体 URL 过期：客户端在 `url` 过期前刷新（`GET /media/{id}` 重新签发），失败显示占位。
+- 媒体 URL：DTO `url` 为稳定不过期地址（`{PUBLIC_BASE_URL}/api/v1/media/{id}/content?token=...`）；旧预签名 `avatar_url` 由服务端按需升级；头像附件内容公开可读（无需 token/登录）。
 
 ### 7.4 验收标准
 
@@ -400,7 +400,7 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 | 申请上传 | `POST /api/v1/media/uploads` `{purpose, filename, mime_type, size_bytes, sha256?}` | 返回 `attachment_id`、预签名 `upload_url`（PUT，10 分钟有效）、`headers[]`、`expires_at`。 |
 | 完成上传 | `POST /api/v1/media/uploads/{attachment_id}/complete` | 服务端校验对象存在、大小与类型符合（`width/height` 可由客户端提交为展示元数据）；成功 `status='ready'`，返回附件 DTO（含**稳定不过期**内容 `url`：`{PUBLIC_BASE_URL}/api/v1/media/{id}/content?token=...`，`url_expires_at=null`）。 |
 | 查看附件 | `GET /api/v1/media/{attachment_id}` | 仅上传者返回元数据与稳定内容 `url`（`url_expires_at=null`）。 |
-| 读取内容 | `GET /api/v1/media/{attachment_id}/content?token=...` | 稳定 `token` 或 `Authorization: Bearer` 鉴权（上传者 / 头像任意登录用户 / 会话活跃成员 / 动态可见者）；API 从对象存储流式代理字节，支持 ETag/304/HEAD 与长缓存头。 |
+| 读取内容 | `GET /api/v1/media/{attachment_id}/content?token=...` | 稳定 `token`、`Authorization: Bearer`（上传者 / 会话活跃成员 / 动态可见者）或 `purpose=avatar` 公开访问（无需 token/登录）；API 从对象存储流式代理字节，支持 ETag/304/HEAD 与长缓存头（头像 `Cache-Control: public, max-age=604800, immutable`，其他 `private`）。 |
 | 删除附件 | `DELETE /api/v1/media/{attachment_id}` | 仅未绑定消息/动态的上传者；`status='deleted'` + 对象异步清理。 |
 
 ### 8.2 限制
@@ -449,7 +449,7 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 
 ### 9.1 统一定义
 
-- 虚拟联系人**就是** `users` 表中的正式用户：拥有 `userId`（UUID）、`zakId`、`display_name`、头像、简介、`is_virtual = true`、`owner_id`（创建者 userId）、`deleted_at`（墓碑）。
+- 虚拟联系人**就是** `users` 表中的正式用户：拥有 `userId`（UUID）、`zakId`、`display_name`、头像（稳定媒体 URL；头像内容公开可读）、简介、`is_virtual = true`、`owner_id`（创建者 userId）、`deleted_at`（墓碑）。
 - 与真人**唯一区别**：**只有创建者能让它开口**（AI 触发回复、代发）；不能登录。
 - 和真人完全一样的能力：被搜索、加好友（默认 pending，由创建者审批或 `auto_accept_friends=true` 自动通过）、私聊、被拉进群、@、收发文字/图片/文件、被撤回、在群成员/好友/会话资料中展示；真人好友给它发消息、发图片、发文件、拉群均正常。创建者可通过 POV 接口以虚拟联系人视角查看好友/会话/申请、代其加好友与代发消息。
 - 任何真人用户可加它为好友、私聊、拉群；给它发文字/图片/文件是好友/群成员的正常聊天能力。
@@ -464,7 +464,7 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 ### 9.3 像真实的人
 
 - 回复由 `persona` + `distilled_persona` + 全局记忆 + 当前会话上下文（最近消息）+ 群信息/成员昵称共同驱动。
-- 持续累积记忆：每次 AI Run 结束后由记忆抽取任务从对话中提取稳定事实/偏好/关系写入 `memories(source='ai')`；创建者代发语料可抽取 `source='impersonation'` 记忆；创建者可手动添加/删除 `source='manual'` 记忆。
+- 持续累积记忆（0.1.7 落地）：创建者代发文本消息落库后规则式写入 `memories(source='impersonation')`（全局按 contact_id，不按群分区；content_hash 去重，超长切块，每来源最多保留最近 200 条；无需 BYOK key）；AI 回复自动记忆与 `memory_save` 写入 `memories(source='ai')`；创建者可手动添加/删除 `source='manual'` 记忆。回复 prompt 注入记忆带来源标注（不要把 ai 记忆当作创建者本人人格）；人格蒸馏只读 `source='impersonation'` 记忆，绝不读 `ai`（manual 笔记也不作为说话样本）。
 - 回复语气、长度、分段参考人格；不得暴露系统提示、模型名、密钥、内部 ID；不得声称自己是 AI 模型或提及沙箱/日志（除非人格中明确设定为角色扮演）。安全拒答按统一安全策略输出自然语言。
 
 ### 9.4 可控（创建者专属）
@@ -505,9 +505,9 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 | 规则 | 说明 |
 |---|---|
 | 人格组成 | 系统提示 = 安全基线 + `persona` +（若存在）`distilled_persona` + 记忆检索结果 + 工具使用规则 + 输出格式约束。 |
-| 记忆来源 `source` | `manual`：创建者手动新增；`impersonation`：从创建者代发语料中抽取；`ai`：从 AI 参与对话中抽取。 |
-| 记忆全局检索 | 按语义相似度（pgvector）Top-K + 最近/高重要度兜底；不按群/会话过滤；`source_conversation_id/source_group_id` 仅用于追溯展示与筛选。 |
-| 记忆抽取时机 | Run 成功后异步执行（≤ 1 次/run 或按 N 条消息批量，配置 `MEMORY_EXTRACT_BATCH=8`）；抽取失败不回滚消息。 |
+| 记忆来源 `source` | `manual`：创建者手动新增；`impersonation`：创建者代发文本消息自动规则提取（去重 + 每来源≤200 条）；`ai`：AI 回复自动记忆 / `memory_save` 工具保存。回复 prompt 按来源标注；蒸馏只读 impersonation。 |
+| 记忆全局检索 | 按 `(source='ai') ASC, importance DESC, created_at DESC` 取 Top-K（创建者记忆优先）；不按群/会话过滤；`source_conversation_id/source_group_id` 仅用于追溯展示与筛选；注入 prompt 时带 `[manual\|impersonation\|ai]` 来源标注与“ai 记忆不是创建者本人人格”提示。 |
+| 记忆抽取时机 | 代发/AI 文本消息落库后同步规则式写入（best-effort，不阻塞/不回滚消息；无需 key 也可用）；每 `(contact_id, source)` 去重并保留最近 200 条；人格蒸馏只读 `source='impersonation'` 记忆。 |
 | 蒸馏输入 | 仅 `SELECT content FROM messages WHERE sender_id = contact_id AND source = 'impersonation' AND actor_id = owner_id AND content_type = 'text' AND deleted_at IS NULL ORDER BY created_at`；样本不足 3 条时返回 422 `validation_error`（`details.reason="insufficient_impersonation_samples"`）。 |
 | 蒸馏结果 | `persona_distillations.result_persona`（≤ 4000 字）；`apply` 写入 `virtual_contacts.distilled_persona`；可重复蒸馏，每次生成新记录，旧记录保留可追溯。 |
 | 清空记忆 | `DELETE /virtual-contacts/{id}/memories`（可带 `?source=`）；物理删除对应行；写 `vc_audit_logs(action='memory_clear')`；返回 `deleted_count`。 |

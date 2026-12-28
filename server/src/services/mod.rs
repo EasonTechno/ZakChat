@@ -9,6 +9,7 @@ pub mod friend;
 pub mod group;
 pub mod mail;
 pub mod media;
+pub mod memory;
 pub mod message;
 pub mod moment;
 pub mod persona;
@@ -162,6 +163,23 @@ pub fn sign_attachment(
     (Some(media_content_url(state, attachment.id)), None)
 }
 
+/// Extracts an attachment id from legacy avatar URLs that embedded the
+/// object key (`.../u/{uploader}/avatar/{attachment_id}/{filename}...`, e.g.
+/// previously cached presigned URLs). Lets older stored `users.avatar_url`
+/// rows be upgraded on read to the stable content URL.
+pub fn legacy_avatar_attachment_id(raw: &str) -> Option<Uuid> {
+    let parsed = url::Url::parse(raw).ok()?;
+    let segments: Vec<&str> = parsed.path_segments()?.collect();
+    for pair in segments.windows(2) {
+        if pair[0] == "avatar" {
+            if let Ok(id) = Uuid::parse_str(pair[1]) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
 pub async fn user_summaries(
     state: &AppState,
     users: &[User],
@@ -181,6 +199,8 @@ pub async fn user_summaries(
             .map(|a| sign_attachment(state, a))
             .unwrap_or((None, None));
         // Fallback to a directly configured avatar URL (PATCH /me avatar_url).
+        // Legacy presigned avatar URLs are upgraded on read when the path
+        // embeds a ready avatar attachment id.
         if signed.0.is_none() {
             if let Some(url) = user
                 .avatar_url
@@ -188,7 +208,16 @@ pub async fn user_summaries(
                 .map(str::trim)
                 .filter(|u| !u.is_empty())
             {
-                signed = (Some(url.to_string()), None);
+                let mut upgraded = None;
+                if let Some(legacy_id) = legacy_avatar_attachment_id(url) {
+                    if let Some(att) = state.repos.attachments.find(legacy_id).await? {
+                        let signed_legacy = sign_attachment(state, &att);
+                        if signed_legacy.0.is_some() {
+                            upgraded = Some(signed_legacy);
+                        }
+                    }
+                }
+                signed = upgraded.unwrap_or_else(|| (Some(url.to_string()), None));
             }
         }
         map.insert(

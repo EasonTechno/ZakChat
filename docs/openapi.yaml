@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ZakChat API
-  version: 0.1.5
+  version: 0.1.7
   description: |
     ZakChat REST 契约（P0）。字段名、枚举值、错误码与 `docs/spec.md`、`docs/data-model.md`、`docs/architecture.md` 保持一致。
 
@@ -16,7 +16,9 @@ info:
     - 邮箱验证码（Resend）：`POST /auth/email-code` 发送 6 位数字验证码（只存 SHA-256、10 分钟有效、单次消费、最多 5 次尝试；同邮箱 60s 冷却、每小时 ≤10 次，可选 IP 每小时 ≤30 次）。`MAIL_ENABLED=true` 时 `POST /auth/register` 必须携带 `code`（`400 code_required/code_invalid/code_expired/code_too_many_attempts`）；`MAIL_ENABLED=false` 时沿用无码注册（测试/本地兼容）。找回密码走 `/auth/password/forgot` + `/auth/password/reset`（成功后吊销全部 refresh tokens）；对不存在邮箱返回相同 202 防枚举但不发信。
     - 列表分页：`cursor`（不透明）+ `limit`；消息历史使用 `before_seq`/`after_seq` + `limit`，结果按 `seq DESC` 返回。
     - 幂等：发送消息以 `(sender_id, client_msg_id)` 幂等；重复提交返回 200（首次 201）。虚拟联系人好友申请默认创建 `pending`（201）；仅当该虚拟联系人默认策略 `auto_accept_friends=true` 时自动通过（200，`auto_accepted=true`）。
-    - 媒体：先 `POST /media/uploads` 获取预签名 PUT，直传对象存储后调用 `POST /media/uploads/{attachment_id}/complete`；消息/动态/头像 DTO 的 `url` 为**稳定、不过期**的同源内容地址（`{PUBLIC_BASE_URL}/api/v1/media/{attachment_id}/content?token=...`，`url_expires_at=null`），由服务端流式代理对象存储；`GET /media/{attachment_id}/content` 同时支持 `token`（能力签名，供图片加载器无头访问）与 `Authorization: Bearer`（按会话成员/动态可见性/头像权限校验）。同步事件与客户端缓存中不再写入会过期的预签名 URL。
+    - 媒体：先 `POST /media/uploads` 获取预签名 PUT，直传对象存储后调用 `POST /media/uploads/{attachment_id}/complete`；消息/动态/头像 DTO 的 `url` 为**稳定、不过期**的同源内容地址（`{PUBLIC_BASE_URL}/api/v1/media/{attachment_id}/content?token=...`，`url_expires_at=null`），由服务端流式代理对象存储；`GET /media/{attachment_id}/content` 支持 `token`（能力签名，供图片加载器无头访问）、`Authorization: Bearer`（按会话成员/动态可见性校验）或 **头像公开访问**（`purpose=avatar` 的已完成附件无需 token/登录即可读取，图片加载器无需自定义 header）。同步事件与客户端缓存中不再写入会过期的预签名 URL。旧数据中 `users.avatar_url` 若是包含 `/u/{uploader}/avatar/{attachment_id}/...` 的旧预签名地址，读取 DTO 时会按需升级为稳定内容 URL。
+    - 0.1.7：BYOK `base_url` 归一化（`https://api.deepseek.com`、`.../v1`、尾斜杠、`.../chat/completions`、`.../v1/messages` 等统一为规范根地址 + provider 对应端点；`provider=custom` 无版本路径时自动补 `/v1`，已含版本段如 `/v4`、`/v1beta/openai` 保持）；OpenCode Go（`opencode.ai/inference/go`）请求自动带 `x-opencode-session`；测试/错误语义明确区分 `invalid_api_key` / `provider_http_400` / `provider_http_error` / `network_timeout` / `network_error` / `rate_limited` / `invalid_response`，测试结果带 `upstream_status`/`upstream_message`（key 已脱敏）。头像内容接口对 `avatar` 附件公开可读并使用 `Cache-Control: public, max-age=604800, immutable`。
+    - 0.1.7 虚拟联系人记忆来源：代发（`messages.source='impersonation'`）文本落库后规则式写入该联系人全局记忆（`memories.source='impersonation'`，去重 + 每来源最多 200 条）；AI 回复/AI `memory_save` 写入 `memories.source='ai'`；回复 prompt 注入记忆带 `[manual|impersonation|ai]` 来源标注并提示不要将 `ai` 记忆当作创建者本人人格；人格蒸馏只读 `source='impersonation'` 的记忆/代发语料，不读 `ai`（也不将 `manual` 笔记当作说话样本）。
     - 实时：REST 为消息真相源；实时通道（MobileIMSDK S2C）只推送 `SyncEvent` 信封唤醒客户端，客户端随后调用 `GET /sync/events?cursor=` 增量拉取。
     - 0.1.3 用户级 BYOK：`/me/ai-config` 一次配置（AES-256-GCM 加密落库，仅返回 `has_key`/`api_key_last4`），智能建议
       `POST /ai/suggestions`、虚拟联系人回复（以创建者 key 经宿主调用，沙箱不接触密钥）与七维人格蒸馏共用同一套 key。
@@ -386,9 +388,16 @@ paths:
       description: |
         `api_key` 可选：省略或空串时保留旧 key（首次保存必须提供）。API Key 以 AES-256-GCM 加密落库，主密钥来自服务端
         私有环境变量 `AI_CONFIG_SECRET`（≥32 字符，不写仓库/日志/响应）；未配置该变量时拒绝保存并返回
-        503 `ai_config_secret_not_configured`。`provider` 支持 `openai`（https://api.openai.com/v1）、
+        `provider` 支持 `openai`（https://api.openai.com/v1）、
         `anthropic`（https://api.anthropic.com/v1）、`deepseek`（https://api.deepseek.com/v1）、
         `openrouter`（https://openrouter.ai/api/v1）、`custom`（必须填写 `base_url`）；预设 provider 也可覆盖 `base_url`。
+        `base_url` 会先校验（http/https、无内嵌凭据、无 query/fragment、≤512）并归一化为规范根地址：接受
+        `https://api.deepseek.com`、`.../v1`、尾斜杠、`.../chat/completions`、`.../v1/messages` 等常见写法；
+        无版本路径（如 `https://opencode.ai/inference/go`）自动补 `/v1`，已含版本段（`/v4`、`/v1beta/openai` 等）保持。
+        保存响应返回归一化后的 `base_url`；端点按 provider 组合（OpenAI 兼容 `/chat/completions`，Anthropic
+        `/messages` + `anthropic-version: 2023-06-01`；`opencode.ai` 自动带 `x-opencode-session`）。
+        字段校验错误返回 422 `validation_error`（`details.field` 为 `provider`/`base_url`/`model`/`api_key`），
+        服务端未配置 `AI_CONFIG_SECRET` 返回 503 `ai_config_secret_not_configured`。
       requestBody:
         required: true
         content:
@@ -421,8 +430,13 @@ paths:
       operationId: testMyAiConfig
       summary: 用当前配置真实调用一次轻量 completion 验证连通性
       description: |
-        成功返回 200 `{ok:true, provider, model, latency_ms}`；上游失败仍返回 200 `{ok:false, code, message}`（友好中文错误，
-        如 `llm_auth_failed`/`llm_timeout`/`llm_rate_limited`/`llm_error`），绝不泄露 API Key。未配置返回 400 `ai_not_configured`。
+        使用最小 token（`max_tokens=16`）请求当前配置的端点并解析响应/超时。成功返回 200
+        `{ok:true, provider, model, latency_ms}`；上游/网络失败仍返回 200 `{ok:false, code, message, upstream_status?, upstream_message?}`。
+        错误码明确区分：`invalid_api_key`（上游 401/403 或 400 响应表明 key 无效/无权限）、`provider_http_400`（其他上游 400）、
+        `provider_http_error`（其他上游 HTTP 状态，如 404/500）、`network_timeout`（超时）、`network_error`（连接失败）、
+        `rate_limited`（429）、`invalid_response`（响应不可解析）、`ai_config_invalid`/`ai_config_unreadable`/
+        `ai_config_secret_not_configured`（本地配置问题）。`message` 为可读中文提示（如 404 提示检查 Base URL），
+        `upstream_status` 为上游 HTTP 状态，`upstream_message` 为脱敏截断后的上游摘要；响应与错误绝不包含 API Key。未配置返回 400 `ai_not_configured`。
       responses:
         '200':
           description: 测试结果
@@ -1454,12 +1468,13 @@ paths:
         由服务端从内部对象存储（MinIO/S3）流式代理附件字节，替代会过期的预签名 GET URL。
         DTO 中 `url` 即该地址（含稳定 `token`），可长期缓存与写入本地数据库。
 
-        鉴权（二选一）：
+        鉴权（任一即可）：
         - `token` 查询参数：`HMAC-SHA256(MEDIA_SIGNING_SECRET, "zakchat-media-content:v1:{attachment_id}")` 的 64 位十六进制稳定签名（不过期，供图片加载器无头访问）；
-        - `Authorization: Bearer <access_token>`：按原有权限模型校验（上传者本人；任意登录用户可读头像 `avatar`；消息附件要求当前为对应会话活跃成员；动态图片要求可按该动态 visibility 查看——作者本人 / 好友 / public 任意登录用户）。
+        - **头像公开访问**：`purpose=avatar` 且 `status=ready` 的附件无需 token/登录即可读取（用于不同设备/会话/朋友圈的头像加载）；
+        - `Authorization: Bearer <access_token>`：按权限模型校验（上传者本人；消息附件要求当前为对应会话活跃成员；动态图片要求可按该动态 visibility 查看——作者本人 / 好友 / public 任意登录用户）。
 
-        未授权返回 401 `unauthorized`（无任何凭据）或 403 `forbidden`（凭据无效/无权限）；附件不存在、未完成上传或已删除返回 404 `not_found`。
-        响应头：`Content-Type`、`Content-Length`、`Content-Disposition`（图片/音频/视频 `inline`，其余 `attachment`）、`Cache-Control: private, max-age=604800, immutable`、`ETag`（sha256 或 attachment id）与 `X-Content-Type-Options: nosniff`；支持 `If-None-Match` 返回 304。支持 `HEAD`。
+        未授权返回 401 `unauthorized`（无任何凭据且非公开头像）或 403 `forbidden`（凭据无效/无权限）；附件不存在、未完成上传或已删除返回 404 `not_found`。
+        响应头：`Content-Type`、`Content-Length`、`Content-Disposition`（图片/音频/视频 `inline`，其余 `attachment`）、`Cache-Control`（`avatar` 附件为 `public, max-age=604800, immutable`，其他为 `private, max-age=604800, immutable`）、`ETag`（sha256 或 attachment id）与 `X-Content-Type-Options: nosniff`；支持 `If-None-Match` 返回 304。支持 `HEAD`。
       security:
         - {}
         - bearerAuth: []
@@ -2040,7 +2055,11 @@ paths:
     get:
       tags: [VirtualContacts]
       operationId: listVirtualContactMemories
-      summary: 记忆列表（全局唯一一份；可按来源/关键字筛选；仅创建者）
+      summary: 记忆列表（全局唯一一份；含自动记录的 impersonation/ai 来源；可按来源/关键字筛选；仅创建者）
+      description: |
+        返回该虚拟联系人全局记忆（按 `contact_id`，不按群/会话分区），每条保留 `source`：`manual`（创建者手动新增）、
+        `impersonation`（创建者代发文本消息落库后自动记录，去重且每来源最多保留最近 200 条；全局唯一一份）、
+        `ai`（AI 回复自动记忆与 `memory_save` 工具保存）。仅创建者可访问（非创建者 403 `not_virtual_owner`）。
       parameters:
         - {$ref: '#/components/parameters/ContactIdPath'}
         - name: source
@@ -2130,15 +2149,17 @@ paths:
     post:
       tags: [VirtualContacts]
       operationId: createPersonaDistillation
-      summary: 发起人格蒸馏（仅读 source=impersonation 且 actor=owner 的文字消息；仅创建者）
+      summary: 发起人格蒸馏（仅读 source=impersonation 记忆/代发语料；忽略 ai；仅创建者）
       description: |
         异步任务：使用创建者 BYOK key 调用模型输出七维人格 JSON（`dims` 7 维 0..1 + `quirks` + `topics` + `summary`），
-        服务端做 schema 校验/clamp，脏输出最多重试 `DISTILL_MAX_ATTEMPTS` 次。仅读取 `source='impersonation'` 且
-        `actor_id=创建者` 的文字消息（不读 `ai` 回复/他人消息）。样本不足 3 条返回 422 `validation_error`
-        （`details.reason="insufficient_impersonation_samples"`）。`mode="apply"` 时成功后自动写回 `distilled_persona`；
-        `force=true` 取消待执行的自动去抖任务并立即重新蒸馏。无 key/失败时任务 `failed` 并记录 `error_code`
-        （如 `ai_not_configured`/`invalid_output`/`llm_timeout`），旧 `distilled_persona` 保持不变，不产出假人格。
-        每条新消息落库后还会按联系人 15s 去抖自动创建 `trigger_source="auto"`、`mode="apply"` 的蒸馏任务。
+        服务端做 schema 校验/clamp，脏输出最多重试 `DISTILL_MAX_ATTEMPTS` 次。仅读取该联系人的 `memories.source='impersonation'`
+        （由创建者代发文字消息自动记录/迁移回填；`manual` 笔记不作为说话样本，`ai` 回复与 `ai` 记忆绝不读取）。
+        样本不足 3 条返回 422 `validation_error`（`details.reason="insufficient_impersonation_samples"`）。
+        `mode="apply"` 时成功后自动写回 `distilled_persona`；`force=true` 取消待执行的自动去抖任务并立即重新蒸馏。
+        无 key/失败时任务 `failed` 并记录 `error_code`（如 `ai_not_configured`/`invalid_output`/`network_timeout`/
+        `rate_limited`/`invalid_api_key`/`provider_http_400`/`provider_http_error`/`network_error`/`invalid_response`），
+        旧 `distilled_persona` 保持不变，不产出假人格。每条新消息落库后还会按联系人 15s 去抖自动创建
+        `trigger_source="auto"`、`mode="apply"` 的蒸馏任务。
       parameters:
         - {$ref: '#/components/parameters/ContactIdPath'}
       requestBody:
@@ -3302,7 +3323,7 @@ components:
       properties:
         attachment_id: {type: string, format: uuid}
         position: {type: integer, minimum: 0, maximum: 8}
-        url: {type: [string, 'null'], format: uri, description: '稳定内容地址 {PUBLIC_BASE_URL}/api/v1/media/{attachment_id}/content?token=...（不过期）'}
+        url: {type: [string, 'null'], format: uri, description: '稳定内容地址 {PUBLIC_BASE_URL}/api/v1/media/{attachment_id}/content?token=...（不过期；头像附件也可无 token 公开读取）'}
         url_expires_at: {type: [string, 'null'], format: date-time, description: '稳定地址恒为 null（兼容保留）'}
         width: {type: [integer, 'null']}
         height: {type: [integer, 'null']}
@@ -3558,7 +3579,7 @@ components:
     MemorySource:
       type: string
       enum: [manual, impersonation, ai]
-      description: 记忆来源；人格蒸馏只读 impersonation
+      description: "记忆来源：manual=创建者手动填写；impersonation=创建者以虚拟联系人身份代发（自动记录，去重、每来源≤200 条）；ai=AI 回复自动记忆 / memory_save 工具保存。回复 prompt 按来源标注；人格蒸馏只读 impersonation，不读 ai（也不将 manual 笔记当作说话样本）"
     Memory:
       type: object
       required: [id, contact_id, content, source, importance, created_at, updated_at]
@@ -3603,7 +3624,7 @@ components:
       properties:
         configured: {type: boolean}
         provider: {type: [string, 'null'], enum: [openai, anthropic, deepseek, openrouter, custom, null]}
-        base_url: {type: [string, 'null'], format: uri}
+        base_url: {type: [string, 'null'], format: uri, description: '归一化后的规范 API 根地址（如 https://api.deepseek.com/v1；不含 /chat/completions 或 /messages）'}
         model: {type: [string, 'null']}
         has_key: {type: boolean, description: 是否已保存 API Key（永不返回明文/密文）}
         api_key_last4: {type: [string, 'null'], description: 掩码后的后 4 位}
@@ -3613,7 +3634,7 @@ components:
       required: [provider, model]
       properties:
         provider: {type: string, enum: [openai, anthropic, deepseek, openrouter, custom]}
-        base_url: {type: [string, 'null'], format: uri, maxLength: 512, description: 'custom 必填；其他 provider 省略时使用预设地址'}
+        base_url: {type: [string, 'null'], format: uri, maxLength: 512, description: 'custom 必填；其他 provider 省略时使用预设地址。接受无 /v1、带 /v1、尾斜杠、带 /chat/completions 或 /messages 等常见写法并归一化；响应返回归一化结果'}
         model: {type: string, minLength: 1, maxLength: 128}
         api_key: {type: [string, 'null'], minLength: 3, maxLength: 512, writeOnly: true, description: '可选；省略/空串保留旧 key；服务端 AES-256-GCM 加密存储，不落日志、不回显'}
     AiConfigTestResult:
@@ -3624,8 +3645,10 @@ components:
         provider: {type: [string, 'null']}
         model: {type: [string, 'null']}
         latency_ms: {type: [integer, 'null'], minimum: 0}
-        code: {type: [string, 'null'], enum: [ai_config_secret_not_configured, ai_config_unreadable, ai_config_invalid, llm_timeout, llm_rate_limited, llm_auth_failed, llm_error, null]}
-        message: {type: [string, 'null'], description: 友好中文提示，不含 API Key}
+        code: {type: [string, 'null'], enum: [ai_config_secret_not_configured, ai_config_unreadable, ai_config_invalid, invalid_api_key, provider_http_400, provider_http_error, network_timeout, network_error, rate_limited, invalid_response, null]}
+        message: {type: [string, 'null'], description: 友好中文提示（不含 API Key）}
+        upstream_status: {type: [integer, 'null'], minimum: 100, maximum: 599, description: 上游 HTTP 状态（provider/网络错误时有值）}
+        upstream_message: {type: [string, 'null'], description: '脱敏截断后的上游错误摘要（API Key 替换为 REDACTED）'}
     AiSuggestionsRequest:
       type: object
       properties:
@@ -3702,7 +3725,7 @@ components:
         mode: {type: string, enum: [preview, apply]}
         status: {$ref: '#/components/schemas/DistillationStatus'}
         trigger_source: {type: string, enum: [manual, auto], description: 'manual=接口手动触发；auto=新消息去抖自动触发'}
-        message_count: {type: integer, description: 参与蒸馏的 impersonation 文字消息条数}
+        message_count: {type: integer, description: 参与蒸馏的 impersonation 记忆条数（仅 source=impersonation；不含 ai/manual）}
         result_persona: {type: [string, 'null'], maxLength: 4000, description: '成功时为七维人格 JSON 文本（Persona）；失败为 null'}
         persona:
           description: 由 `result_persona` 解析出的结构化七维人格（含 dims 数值 + dim_labels + summary + catchphrases + topics + quirks + source_version）；失败/旧纯文本结果为 null
@@ -3712,7 +3735,7 @@ components:
         provider: {type: [string, 'null'], description: 使用的 BYOK provider 名称}
         model: {type: [string, 'null'], description: 使用的模型名称}
         attempt_count: {type: integer, minimum: 0, description: 模型调用尝试次数（脏输出重试递增）}
-        error_code: {type: [string, 'null'], description: 'ai_not_configured / invalid_output / llm_timeout / llm_rate_limited / llm_auth_failed / llm_error / insufficient_impersonation_samples / virtual_contact_deleted'}
+        error_code: {type: [string, 'null'], description: 'ai_not_configured / invalid_output / network_timeout / rate_limited / invalid_api_key / provider_http_400 / provider_http_error / network_error / invalid_response / insufficient_impersonation_samples / virtual_contact_deleted'}
         applied_at: {type: [string, 'null'], format: date-time}
         created_at: {type: string, format: date-time}
         started_at: {type: [string, 'null'], format: date-time}

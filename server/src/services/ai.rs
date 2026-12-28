@@ -110,6 +110,11 @@ impl ResolvedAiConfig {
         }
         text.replace(&self.api_key, "[redacted]")
     }
+
+    /// Stable per-user session id for providers that require one (OpenCode Go).
+    pub fn session_id(&self) -> String {
+        format!("zakchat-{}", self.user_id)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -192,8 +197,8 @@ pub enum LlmError {
     Timeout,
     #[error("AI provider rate limited the request")]
     RateLimited,
-    #[error("AI provider rejected the API key (HTTP {0})")]
-    AuthFailed(u16),
+    #[error("AI provider rejected the API key (HTTP {status}): {message}")]
+    AuthFailed { status: u16, message: String },
     #[error("AI provider returned HTTP {status}: {message}")]
     ProviderError { status: u16, message: String },
     #[error("AI provider network error: {0}")]
@@ -203,20 +208,47 @@ pub enum LlmError {
 }
 
 impl LlmError {
-    /// Stable error code used in suggestions responses, distillation failure
-    /// records and reply trigger errors.
+    /// Stable error code used in test results, suggestions responses,
+    /// distillation failure records and reply trigger errors.
+    ///
+    /// Clear taxonomy: `invalid_api_key` (bad/forbidden key), `provider_http_400`
+    /// (other upstream 400), `provider_http_error` (other upstream HTTP error),
+    /// `network_timeout`, `network_error`, `rate_limited`, `invalid_response`.
     pub fn code(&self) -> &'static str {
         match self {
             LlmError::NotConfigured => "ai_not_configured",
             LlmError::SecretMissing => "ai_config_secret_not_configured",
             LlmError::DecryptFailed => "ai_config_unreadable",
             LlmError::InvalidConfig(_) => "ai_config_invalid",
-            LlmError::Timeout => "llm_timeout",
-            LlmError::RateLimited => "llm_rate_limited",
-            LlmError::AuthFailed(_) => "llm_auth_failed",
-            LlmError::ProviderError { .. } | LlmError::Network(_) | LlmError::InvalidResponse => {
-                "llm_error"
+            LlmError::Timeout => "network_timeout",
+            LlmError::RateLimited => "rate_limited",
+            LlmError::AuthFailed { .. } => "invalid_api_key",
+            LlmError::ProviderError { status, .. } if *status == 400 => "provider_http_400",
+            LlmError::ProviderError { .. } => "provider_http_error",
+            LlmError::Network(_) => "network_error",
+            LlmError::InvalidResponse => "invalid_response",
+        }
+    }
+
+    /// Upstream HTTP status (when the failure came from a provider response).
+    pub fn upstream_status(&self) -> Option<u16> {
+        match self {
+            LlmError::AuthFailed { status, .. } | LlmError::ProviderError { status, .. } => {
+                Some(*status)
             }
+            _ => None,
+        }
+    }
+
+    /// Sanitized (key-free, bounded) upstream error summary.
+    pub fn upstream_message(&self) -> Option<&str> {
+        match self {
+            LlmError::AuthFailed { message, .. } | LlmError::ProviderError { message, .. }
+                if !message.trim().is_empty() =>
+            {
+                Some(message.trim())
+            }
+            _ => None,
         }
     }
 
@@ -233,14 +265,42 @@ impl LlmError {
                 "已保存的 AI Key 无法解密，请在「我的 → AI 配置」中重新填写".to_string()
             }
             LlmError::InvalidConfig(msg) => format!("AI 配置无效：{msg}"),
-            LlmError::Timeout => "模型服务响应超时，请稍后重试".to_string(),
-            LlmError::RateLimited => "模型服务请求过于频繁，请稍后重试".to_string(),
-            LlmError::AuthFailed(_) => "模型服务认证失败，请检查 API Key 是否正确".to_string(),
-            LlmError::ProviderError { status, .. } => {
-                format!("模型服务暂时不可用（HTTP {status}），请稍后重试")
+            LlmError::Timeout => {
+                "请求模型服务超时（network_timeout），请检查网络或稍后重试".to_string()
             }
-            LlmError::Network(_) => "无法连接到模型服务，请检查 Base URL 或网络".to_string(),
-            LlmError::InvalidResponse => "模型服务返回了无法解析的内容，请稍后重试".to_string(),
+            LlmError::RateLimited => "模型服务请求过于频繁（rate_limited），请稍后重试".to_string(),
+            LlmError::AuthFailed { status, message } => {
+                if message.trim().is_empty() {
+                    format!("模型服务认证失败（HTTP {status}），请检查 API Key 是否正确")
+                } else {
+                    format!(
+                        "模型服务认证失败（HTTP {status}）：{}；请检查 API Key 是否正确",
+                        message.trim()
+                    )
+                }
+            }
+            LlmError::ProviderError { status, message } => {
+                let msg = message.trim();
+                if *status == 404 {
+                    if msg.is_empty() {
+                        "模型服务接口地址不存在（HTTP 404），请检查 Base URL 是否正确".to_string()
+                    } else {
+                        format!(
+                            "模型服务接口地址不存在（HTTP 404）：{msg}；请检查 Base URL 是否正确"
+                        )
+                    }
+                } else if msg.is_empty() {
+                    format!("模型服务返回错误（HTTP {status}），请稍后重试")
+                } else {
+                    format!("模型服务返回错误（HTTP {status}）：{msg}")
+                }
+            }
+            LlmError::Network(_) => {
+                "无法连接到模型服务（network_error），请检查 Base URL 或网络".to_string()
+            }
+            LlmError::InvalidResponse => {
+                "模型服务返回了无法解析的内容（invalid_response），请稍后重试".to_string()
+            }
         }
     }
 }
@@ -319,15 +379,51 @@ pub fn key_last4(key: &str) -> String {
 // Validation + unified LLM client
 // ---------------------------------------------------------------------------
 
+/// Whether a path segment looks like an API version (`v1`, `v1beta`, `v4`, ...).
+fn is_version_segment(seg: &str) -> bool {
+    let s = seg.trim();
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first != 'v' && first != 'V' {
+        return false;
+    }
+    let rest: String = chars.collect();
+    rest.chars()
+        .next()
+        .map(|c| c.is_ascii_digit())
+        .unwrap_or(false)
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Validates and normalizes a user-supplied provider Base URL into the canonical
+/// API root (without the trailing `/chat/completions` or `/messages` endpoint).
+///
+/// Accepted forms (all normalize to `https://api.deepseek.com/v1`):
+/// - `https://api.deepseek.com`
+/// - `https://api.deepseek.com/`
+/// - `https://api.deepseek.com/v1`
+/// - `https://api.deepseek.com/v1/`
+/// - `https://api.deepseek.com/chat/completions`
+/// - `https://api.deepseek.com/v1/chat/completions`
+///
+/// Anthropic likewise maps `https://api.anthropic.com[/v1][/messages]` to
+/// `https://api.anthropic.com/v1`. Non-versioned custom bases such as
+/// `https://opencode.ai/inference/go` get `/v1` appended, and paths already
+/// containing a version segment (`/api/paas/v4`, `/v1beta/openai`, `/api/v1`)
+/// are preserved as-is.
 pub fn validate_base_url(raw: &str) -> AppResult<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 512 {
         return Err(AppError::validation(
             "base_url",
             "base_url 必须是有效的 http(s) 地址（≤512 字符）",
         ));
     }
-    let parsed = url::Url::parse(trimmed)
+    let mut parsed = url::Url::parse(trimmed)
         .map_err(|_| AppError::validation("base_url", "base_url 必须是有效的 http(s) 地址"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(AppError::validation(
@@ -344,12 +440,61 @@ pub fn validate_base_url(raw: &str) -> AppResult<String> {
             "base_url 不能包含用户名或密码",
         ));
     }
-    Ok(trimmed.to_string())
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(AppError::validation(
+            "base_url",
+            "base_url 不能包含查询参数（?）或锚点（#）",
+        ));
+    }
+    let mut path = parsed.path().trim_end_matches('/').to_string();
+    // Strip terminal endpoint paths users commonly paste as Base URL.
+    loop {
+        let mut stripped = false;
+        for suffix in ["/chat/completions", "/completions", "/messages"] {
+            if path.ends_with(suffix) {
+                path.truncate(path.len() - suffix.len());
+                stripped = true;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    if path.is_empty() || !path.split('/').any(is_version_segment) {
+        path.push_str("/v1");
+    }
+    parsed.set_path(&path);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Ok(parsed.to_string().trim_end_matches('/').to_string())
+}
+
+pub fn normalize_base_url(provider: AiProvider, raw: &str) -> AppResult<String> {
+    let _ = provider;
+    validate_base_url(raw)
+}
+
+/// Builds the concrete chat endpoint from a canonical Base URL.
+pub fn endpoint_url(provider: AiProvider, base_url: &str) -> String {
+    let root = base_url.trim_end_matches('/');
+    if provider.uses_anthropic_messages() {
+        format!("{root}/messages")
+    } else {
+        format!("{root}/chat/completions")
+    }
+}
+
+fn is_opencode_host(base_url: &str) -> bool {
+    url::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .map(|h| h == "opencode.ai" || h.ends_with(".opencode.ai"))
+        .unwrap_or(false)
 }
 
 pub fn resolve_base_url(provider: AiProvider, custom_base_url: Option<&str>) -> AppResult<String> {
     match custom_base_url.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => validate_base_url(raw),
+        Some(raw) => normalize_base_url(provider, raw),
         None => match provider.preset_base_url() {
             Some(url) => Ok(url.to_string()),
             None => Err(AppError::validation(
@@ -412,7 +557,7 @@ impl LlmClient {
         config: &ResolvedAiConfig,
         request: &LlmRequest,
     ) -> Result<LlmResponse, LlmError> {
-        let endpoint = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
+        let endpoint = endpoint_url(config.provider, &config.base_url);
         let mut body = json!({
             "model": config.model,
             "messages": request.messages,
@@ -424,11 +569,18 @@ impl LlmClient {
         if request.json {
             body["response_format"] = json!({"type": "json_object"});
         }
-        let resp = self
+        let mut req = self
             .http
             .post(&endpoint)
             .header("authorization", format!("Bearer {}", config.api_key))
-            .header("content-type", "application/json")
+            .header("content-type", "application/json");
+        // OpenCode Go requires a stable session id header to route chat
+        // requests; without it the gateway rejects with HTTP 400
+        // `MissingSessionID`. Sending it is harmless for other providers.
+        if is_opencode_host(&config.base_url) {
+            req = req.header("x-opencode-session", config.session_id());
+        }
+        let resp = req
             .json(&body)
             .send()
             .await
@@ -485,7 +637,7 @@ impl LlmClient {
         config: &ResolvedAiConfig,
         request: &LlmRequest,
     ) -> Result<LlmResponse, LlmError> {
-        let endpoint = format!("{}/messages", config.base_url.trim_end_matches('/'));
+        let endpoint = endpoint_url(config.provider, &config.base_url);
         let mut system_parts: Vec<String> = Vec::new();
         let mut messages: Vec<Value> = Vec::new();
         for msg in &request.messages {
@@ -514,12 +666,16 @@ impl LlmClient {
         if let Some(t) = request.temperature {
             body["temperature"] = json!(t);
         }
-        let resp = self
+        let mut req = self
             .http
             .post(&endpoint)
             .header("x-api-key", &config.api_key)
             .header("anthropic-version", "2023-06-01")
-            .header("content-type", "application/json")
+            .header("content-type", "application/json");
+        if is_opencode_host(&config.base_url) {
+            req = req.header("x-opencode-session", config.session_id());
+        }
+        let resp = req
             .json(&body)
             .send()
             .await
@@ -580,19 +736,104 @@ fn map_reqwest_error(config: &ResolvedAiConfig, err: reqwest::Error) -> LlmError
     }
 }
 
+fn sanitize_upstream_message(config: &ResolvedAiConfig, raw: &str) -> String {
+    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let redacted = config.redact(&compact);
+    let mut out: String = redacted.chars().take(300).collect();
+    if redacted.chars().count() > 300 {
+        out.push('…');
+    }
+    out.trim().to_string()
+}
+
+fn looks_like_auth_error(status: u16, kind: &str, code: &str, message: &str) -> bool {
+    if matches!(status, 401 | 403) {
+        return true;
+    }
+    let hay = format!(
+        "{} {} {}",
+        kind.to_ascii_lowercase(),
+        code.to_ascii_lowercase(),
+        message.to_ascii_lowercase()
+    );
+    const MARKERS: &[&str] = &[
+        "invalid_api_key",
+        "invalid api key",
+        "incorrect api key",
+        "invalid x-api-key",
+        "invalid credential",
+        "invalid_credentials",
+        "authentication_error",
+        "authentication failed",
+        "invalid authentication",
+        "unauthorized",
+        "api key is invalid",
+        "api key not valid",
+        "api key expired",
+        "api key missing",
+        "missing api key",
+        "missing x-api-key",
+        "登录凭证",
+    ];
+    if MARKERS.iter().any(|m| hay.contains(m)) {
+        return true;
+    }
+    hay.contains("api key")
+        && (hay.contains("invalid")
+            || hay.contains("incorrect")
+            || hay.contains("expired")
+            || hay.contains("missing")
+            || hay.contains("revoked")
+            || hay.contains("denied"))
+}
+
 fn map_http_error(config: &ResolvedAiConfig, status: u16, body: &str) -> LlmError {
-    let provider_message = serde_json::from_str::<Value>(body)
-        .ok()
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let json_message = parsed.as_ref().and_then(|v| {
+        v.pointer("/error/message")
+            .and_then(|m| m.as_str())
+            .or_else(|| v.get("message").and_then(|m| m.as_str()))
+            .or_else(|| v.get("detail").and_then(|m| m.as_str()))
+            .map(str::to_string)
+    });
+    let kind = parsed
+        .as_ref()
         .and_then(|v| {
-            v.pointer("/error/message")
-                .and_then(|m| m.as_str())
-                .or_else(|| v.get("message").and_then(|m| m.as_str()))
-                .map(str::to_string)
+            v.pointer("/error/type")
+                .and_then(|t| t.as_str())
+                .or_else(|| v.get("type").and_then(|t| t.as_str()))
         })
-        .unwrap_or_else(|| body.chars().take(200).collect());
-    let message = config.redact(provider_message.trim());
+        .unwrap_or("");
+    let code = parsed
+        .as_ref()
+        .and_then(|v| {
+            v.pointer("/error/code")
+                .and_then(|t| t.as_str())
+                .or_else(|| v.get("code").and_then(|t| t.as_str()))
+        })
+        .unwrap_or("");
+    let raw_message = json_message
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| body.chars().take(300).collect());
+    let base_message = sanitize_upstream_message(config, &raw_message);
+    let label = if !kind.trim().is_empty() {
+        kind.trim()
+    } else {
+        code.trim()
+    };
+    let message = if !label.is_empty()
+        && !base_message
+            .to_ascii_lowercase()
+            .contains(&label.to_ascii_lowercase())
+    {
+        sanitize_upstream_message(config, &format!("{label}: {base_message}"))
+    } else {
+        base_message
+    };
+    if looks_like_auth_error(status, kind, code, &message) {
+        return LlmError::AuthFailed { status, message };
+    }
     match status {
-        401 | 403 => LlmError::AuthFailed(status),
         429 => LlmError::RateLimited,
         _ => LlmError::ProviderError { status, message },
     }
@@ -785,11 +1026,15 @@ impl AiService {
                     latency_ms: None,
                     code: Some(err.code().to_string()),
                     message: Some(err.friendly_message()),
+                    upstream_status: err.upstream_status(),
+                    upstream_message: err.upstream_message().map(str::to_string),
                 });
             }
         };
         let started = Instant::now();
-        let request = LlmRequest::new(vec![ChatMessage::user("ping")], 8).with_temperature(0.0);
+        // Minimal real request: a tiny max_tokens reply verifies endpoint,
+        // auth header/version and response parsing without meaningful cost.
+        let request = LlmRequest::new(vec![ChatMessage::user("ping")], 16);
         match self.client.complete(&config, &request).await {
             Ok(_) => Ok(AiConfigTestResponse {
                 ok: true,
@@ -798,6 +1043,8 @@ impl AiService {
                 latency_ms: Some(started.elapsed().as_millis() as u64),
                 code: None,
                 message: Some("连接成功".to_string()),
+                upstream_status: None,
+                upstream_message: None,
             }),
             Err(err) => Ok(AiConfigTestResponse {
                 ok: false,
@@ -806,6 +1053,8 @@ impl AiService {
                 latency_ms: Some(started.elapsed().as_millis() as u64),
                 code: Some(err.code().to_string()),
                 message: Some(err.friendly_message()),
+                upstream_status: err.upstream_status(),
+                upstream_message: err.upstream_message().map(str::to_string),
             }),
         }
     }
@@ -887,7 +1136,7 @@ impl AiService {
                 },
                 Err(err) => {
                     last_error = Some(err.clone());
-                    if matches!(err, LlmError::AuthFailed(_) | LlmError::NotConfigured) {
+                    if matches!(err, LlmError::AuthFailed { .. } | LlmError::NotConfigured) {
                         break;
                     }
                 }
@@ -1130,10 +1379,23 @@ pub fn build_byok_system_prompt(context: &ReplyContext) -> String {
             .memories
             .iter()
             .take(12)
-            .map(|m| format!("- {}", m.content.trim()))
+            .map(|m| {
+                let source = match m.source {
+                    crate::models::virtual_contact::MemorySource::Manual => "manual",
+                    crate::models::virtual_contact::MemorySource::Impersonation => "impersonation",
+                    crate::models::virtual_contact::MemorySource::Ai => "ai",
+                };
+                format!(
+                    "- [{source}|重要度 {}] {}",
+                    m.importance,
+                    m.content.trim().replace('\n', " ")
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n");
-        parts.push(format!("\n## 相关记忆\n{memories}"));
+        parts.push(format!(
+            "\n## 相关记忆（来源区分：manual=创建者手动填写；impersonation=创建者以你身份代发；ai=AI 自动生成/保存。注意：[ai] 只是参考信息，不是创建者本人人格或原话，不要当作真实设定或模仿对象）\n{memories}"
+        ));
     }
     parts.push(format!(
         "\n## 工具能力\n- allow_tools={}",
@@ -1338,7 +1600,140 @@ mod tests {
             "bad key [redacted] rejected"
         );
         assert_eq!(LlmError::NotConfigured.code(), "ai_not_configured");
-        assert_eq!(LlmError::Timeout.code(), "llm_timeout");
-        assert!(!LlmError::AuthFailed(401).friendly_message().contains("sk-"));
+        assert_eq!(LlmError::Timeout.code(), "network_timeout");
+        let auth = LlmError::AuthFailed {
+            status: 401,
+            message: "invalid credential".into(),
+        };
+        assert_eq!(auth.code(), "invalid_api_key");
+        assert_eq!(auth.upstream_status(), Some(401));
+        assert!(auth.friendly_message().contains("invalid credential"));
+    }
+
+    #[test]
+    fn base_url_normalization_handles_common_forms() {
+        for raw in [
+            "https://api.deepseek.com",
+            "https://api.deepseek.com/",
+            "https://api.deepseek.com/v1",
+            "https://api.deepseek.com/v1/",
+            "https://api.deepseek.com/chat/completions",
+            "https://api.deepseek.com/v1/chat/completions",
+            "https://api.deepseek.com/v1/chat/completions/",
+        ] {
+            assert_eq!(
+                resolve_base_url(AiProvider::Deepseek, Some(raw)).unwrap(),
+                "https://api.deepseek.com/v1",
+                "raw={raw}"
+            );
+        }
+        for raw in [
+            "https://api.anthropic.com",
+            "https://api.anthropic.com/v1",
+            "https://api.anthropic.com/v1/",
+            "https://api.anthropic.com/messages",
+            "https://api.anthropic.com/v1/messages",
+        ] {
+            assert_eq!(
+                resolve_base_url(AiProvider::Anthropic, Some(raw)).unwrap(),
+                "https://api.anthropic.com/v1",
+                "raw={raw}"
+            );
+        }
+        // Non-versioned custom gateway base gets /v1 appended; versioned paths stay.
+        assert_eq!(
+            resolve_base_url(AiProvider::Custom, Some("https://opencode.ai/inference/go")).unwrap(),
+            "https://opencode.ai/inference/go/v1"
+        );
+        assert_eq!(
+            resolve_base_url(AiProvider::Openrouter, Some("https://openrouter.ai/api")).unwrap(),
+            "https://openrouter.ai/api/v1"
+        );
+        assert_eq!(
+            resolve_base_url(
+                AiProvider::Custom,
+                Some("https://open.bigmodel.cn/api/paas/v4")
+            )
+            .unwrap(),
+            "https://open.bigmodel.cn/api/paas/v4"
+        );
+        assert_eq!(
+            resolve_base_url(
+                AiProvider::Custom,
+                Some("https://generativelanguage.googleapis.com/v1beta/openai")
+            )
+            .unwrap(),
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
+        // Endpoints are always composed from the canonical root.
+        assert_eq!(
+            endpoint_url(AiProvider::Openai, "https://api.deepseek.com/v1"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint_url(AiProvider::Anthropic, "https://api.anthropic.com/v1"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert!(validate_base_url("https://api.deepseek.com/v1?x=1").is_err());
+        assert!(validate_base_url("https://api.deepseek.com/v1#frag").is_err());
+    }
+
+    #[test]
+    fn upstream_errors_map_to_clear_codes_without_leaking_key() {
+        let key = "sk-fake-invalid-key-123456";
+        let cfg = ResolvedAiConfig {
+            user_id: Uuid::new_v4(),
+            provider: AiProvider::Custom,
+            base_url: "https://opencode.ai/inference/go/v1".into(),
+            model: "m".into(),
+            api_key: key.into(),
+        };
+        // OpenCode missing session / bad credential -> invalid_api_key.
+        let err = map_http_error(
+            &cfg,
+            401,
+            r#"{"error":{"type":"authentication_error","message":"Invalid credential"}}"#,
+        );
+        assert_eq!(err.code(), "invalid_api_key");
+        assert_eq!(err.upstream_status(), Some(401));
+        assert_eq!(
+            err.upstream_message(),
+            Some("authentication_error: Invalid credential")
+        );
+
+        // Some OpenAI-compatible gateways return HTTP 400 for invalid keys.
+        let err = map_http_error(
+            &cfg,
+            400,
+            &format!(
+                r#"{{"error":{{"code":"invalid_api_key","message":"Incorrect API key provided: {key}"}}}}"#
+            ),
+        );
+        assert_eq!(err.code(), "invalid_api_key");
+        assert_eq!(err.upstream_status(), Some(400));
+        assert!(!err.upstream_message().unwrap().contains(key));
+        assert!(!err.friendly_message().contains(key));
+
+        // Other 400 (bad model / missing session) stays provider_http_400 with summary.
+        let err = map_http_error(
+            &cfg,
+            400,
+            r#"{"error":{"type":"MissingSessionID","message":"Request is missing x-opencode-session"}}"#,
+        );
+        assert_eq!(err.code(), "provider_http_400");
+        assert_eq!(err.upstream_status(), Some(400));
+        assert!(err.upstream_message().unwrap().contains("MissingSessionID"));
+        assert!(err
+            .upstream_message()
+            .unwrap()
+            .contains("x-opencode-session"));
+        assert!(err.friendly_message().contains("HTTP 400"));
+
+        // Other upstream status -> provider_http_error; 429 -> rate_limited.
+        let err = map_http_error(&cfg, 500, &format!("boom with {key}"));
+        assert_eq!(err.code(), "provider_http_error");
+        assert!(!err.upstream_message().unwrap().contains(key));
+        let err = map_http_error(&cfg, 429, r#"{"error":{"message":"too many requests"}}"#);
+        assert_eq!(err.code(), "rate_limited");
     }
 }

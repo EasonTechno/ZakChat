@@ -282,13 +282,21 @@ async fn ai_config_crud_encryption_masking_test_and_delete() {
         .await;
     assert_eq!(test_bad.status, StatusCode::OK, "{}", test_bad.body);
     assert_eq!(test_bad.body["ok"], false);
-    assert_eq!(test_bad.body["code"], "llm_auth_failed");
+    assert_eq!(test_bad.body["code"], "invalid_api_key");
+    assert_eq!(test_bad.body["upstream_status"], 401);
     assert!(test_bad.body["message"]
         .as_str()
         .unwrap()
         .contains("API Key"));
+    assert!(test_bad.body["upstream_message"]
+        .as_str()
+        .unwrap()
+        .contains("[redacted]"));
     assert!(!test_bad.body.to_string().contains(bad_key));
-    assert!(!test_bad.body.to_string().contains("Incorrect API key"));
+    assert!(!test_bad
+        .body
+        .to_string()
+        .contains("Incorrect API key provided: sk-"));
 
     // Delete -> subsequent GET configured=false, test -> ai_not_configured.
     let deleted = app.delete("/api/v1/me/ai-config", Some(&alice.token)).await;
@@ -416,6 +424,166 @@ async fn provider_adaptation_openai_compatible_and_anthropic() {
 }
 
 #[tokio::test]
+async fn ai_config_base_url_forms_normalize_and_errors_are_explicit() {
+    let mock = MockLlm::start(vec![MockLlmResponse::openai_text("pong")]).await;
+    let mock_ant = MockLlm::start(vec![MockLlmResponse::anthropic_text("pong-ant")]).await;
+    let mock_401 = MockLlm::start(vec![MockLlmResponse::json(
+        401,
+        json!({"error": {"type": "authentication_error", "message": "Invalid credential"}}),
+    )])
+    .await;
+    let mock_400 = MockLlm::start(vec![MockLlmResponse::json(
+        400,
+        json!({"error": {"type": "MissingSessionID", "message": "Request is missing x-opencode-session"}}),
+    )])
+    .await;
+    let app = test_app().await;
+    let owner = user(&app, "url_forms_01", "Owner").await;
+    let bare = mock.base_url.trim_end_matches("/v1").to_string();
+    let key = "sk-url-forms-secret-1234";
+
+    // Every common Base URL spelling is normalized to the same endpoint.
+    let variants = [
+        bare.clone(),
+        format!("{bare}/"),
+        format!("{bare}/v1"),
+        format!("{bare}/v1/"),
+        format!("{bare}/chat/completions"),
+        format!("{bare}/v1/chat/completions"),
+    ];
+    for (idx, base) in variants.iter().enumerate() {
+        let saved = app
+            .put(
+                "/api/v1/me/ai-config",
+                Some(&owner.token),
+                json!({
+                    "provider": "custom",
+                    "base_url": base,
+                    "model": "mock-model",
+                    "api_key": if idx == 0 { key } else { "" },
+                }),
+            )
+            .await;
+        assert_eq!(saved.status, StatusCode::OK, "base={base} {}", saved.body);
+        assert_eq!(saved.body["base_url"], format!("{bare}/v1"), "base={base}");
+        let res = app
+            .post("/api/v1/me/ai-config/test", Some(&owner.token), None)
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "base={base} {}", res.body);
+        assert_eq!(res.body["ok"], true, "base={base} {}", res.body);
+    }
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), variants.len());
+    assert!(reqs.iter().all(|r| r.path == "/v1/chat/completions"));
+    assert!(!reqs[0].body.to_string().contains(key));
+
+    // Anthropic base without /v1 + /messages suffix normalizes to /v1/messages.
+    let ant_bare = mock_ant.base_url.trim_end_matches("/v1").to_string();
+    for base in [
+        ant_bare.clone(),
+        format!("{ant_bare}/v1"),
+        format!("{ant_bare}/v1/messages"),
+    ] {
+        let saved = app
+            .put(
+                "/api/v1/me/ai-config",
+                Some(&owner.token),
+                json!({
+                    "provider": "anthropic",
+                    "base_url": base,
+                    "model": "claude-mock",
+                }),
+            )
+            .await;
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+        let res = app
+            .post("/api/v1/me/ai-config/test", Some(&owner.token), None)
+            .await;
+        assert_eq!(res.body["ok"], true, "base={base} {}", res.body);
+    }
+    let ant_reqs = mock_ant.requests();
+    assert_eq!(ant_reqs.len(), 3);
+    assert!(ant_reqs.iter().all(|r| {
+        r.path == "/v1/messages"
+            && r.header("anthropic-version") == Some("2023-06-01")
+            && r.header("x-api-key").is_some()
+            && r.header("authorization").is_none()
+    }));
+
+    // Fake key on an OpenAI-compatible style upstream -> explicit invalid_api_key.
+    let bad_bare = mock_401.base_url.trim_end_matches("/v1").to_string();
+    let saved = app
+        .put(
+            "/api/v1/me/ai-config",
+            Some(&owner.token),
+            json!({
+                "provider": "custom",
+                "base_url": format!("{bad_bare}/v1/chat/completions"),
+                "model": "deepseek-v4.1-flash-fast",
+            }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let bad = app
+        .post("/api/v1/me/ai-config/test", Some(&owner.token), None)
+        .await;
+    assert_eq!(bad.status, StatusCode::OK, "{}", bad.body);
+    assert_eq!(bad.body["ok"], false);
+    assert_eq!(bad.body["code"], "invalid_api_key");
+    assert_eq!(bad.body["upstream_status"], 401);
+    assert!(bad.body["upstream_message"]
+        .as_str()
+        .unwrap()
+        .contains("Invalid credential"));
+
+    // Upstream 400 (not auth) -> provider_http_400 with readable summary + status.
+    let bad400_bare = mock_400.base_url.trim_end_matches("/v1").to_string();
+    let saved = app
+        .put(
+            "/api/v1/me/ai-config",
+            Some(&owner.token),
+            json!({
+                "provider": "custom",
+                "base_url": format!("{bad400_bare}/v1"),
+                "model": "mock-model",
+            }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let bad400 = app
+        .post("/api/v1/me/ai-config/test", Some(&owner.token), None)
+        .await;
+    assert_eq!(bad400.status, StatusCode::OK, "{}", bad400.body);
+    assert_eq!(bad400.body["ok"], false);
+    assert_eq!(bad400.body["code"], "provider_http_400");
+    assert_eq!(bad400.body["upstream_status"], 400);
+    assert!(bad400.body["upstream_message"]
+        .as_str()
+        .unwrap()
+        .contains("MissingSessionID"));
+    assert!(bad400.body["message"]
+        .as_str()
+        .unwrap()
+        .contains("HTTP 400"));
+    assert!(!bad400.body.to_string().contains(key));
+
+    // OpenCode host base URL gets /v1 appended; verify via saved config view.
+    let oc = app
+        .put(
+            "/api/v1/me/ai-config",
+            Some(&owner.token),
+            json!({
+                "provider": "custom",
+                "base_url": "https://opencode.ai/inference/go",
+                "model": "deepseek-v4.1-flash-fast",
+            }),
+        )
+        .await;
+    assert_eq!(oc.status, StatusCode::OK, "{}", oc.body);
+    assert_eq!(oc.body["base_url"], "https://opencode.ai/inference/go/v1");
+}
+
+#[tokio::test]
 async fn smart_suggestions_use_byok_with_cache_and_never_fabricate() {
     let good_items = json!({
         "items": [
@@ -537,7 +705,7 @@ async fn smart_suggestions_use_byok_with_cache_and_never_fabricate() {
     assert_eq!(bad.body["status"], "ai_error");
     assert_eq!(bad.body["degraded"], true);
     assert!(bad.body["items"].as_array().unwrap().is_empty());
-    assert_eq!(bad.body["error_code"], "llm_error");
+    assert_eq!(bad.body["error_code"], "invalid_response");
     assert_eq!(
         bad_mock.requests().len(),
         2,

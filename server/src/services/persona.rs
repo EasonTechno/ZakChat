@@ -59,6 +59,32 @@ pub fn sample_hash(samples: &[String]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Loads persona-distillation samples for a virtual contact.
+///
+/// Source rules:
+/// - reads only `memories.source = 'impersonation'` (creator-authored
+///   impersonation content, chronological) — never `source = 'ai'` (AI replies
+///   / `memory_save` / auto AI memories cannot feed back into the creator's
+///   persona) and never `manual` owner notes (not speech samples);
+/// - legacy impersonation messages are backfilled into impersonation memories
+///   by migration `20261229000001_vc_memory_source_backfill.sql`, and new
+///   impersonation messages are recorded by `services::memory` at persist time.
+pub async fn load_distill_samples(
+    repos: &Repos,
+    contact_id: Uuid,
+    _owner_id: Uuid,
+) -> AppResult<Vec<String>> {
+    let memories = repos
+        .virtual_contacts
+        .list_impersonation_memories(contact_id)
+        .await?;
+    Ok(memories
+        .into_iter()
+        .map(|m| m.content.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect())
+}
+
 /// Validates that the model emitted a usable persona object: must be a JSON
 /// object with a `dims` object containing at least one recognized dimension.
 fn looks_like_persona_output(value: &serde_json::Value) -> bool {

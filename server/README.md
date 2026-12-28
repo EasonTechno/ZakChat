@@ -17,13 +17,32 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
 - `migrations/20261226000005_zak_id_and_vc_auto_accept.sql`（0.1.2）：`users.rain_id`→`users.zak_id`（列/约束/索引重命名，DO 块兼容已有库）；`virtual_contact_policies.auto_accept_friends boolean`（default 行默认 false）与 CHECK 约束
 - `migrations/20261227000001_ai_byok_and_persona.sql`（0.1.3）：`user_ai_settings`（用户级 BYOK，AES-256-GCM 密文 key）、`persona_distillations` 扩展（`trigger_source/provider/model/attempt_count`）、`vc_persona_distill_jobs`（自动重蒸馏 15s 去抖队列）
 - `migrations/20261228000001_message_delete_metadata.sql`（0.1.5）：`messages.delete_kind`（`recall`/`delete`）与 `messages.deleted_by`（操作者）及索引；历史已撤回行回填 `delete_kind='recall'`
+- `migrations/20261229000001_vc_memory_source_backfill.sql`（0.1.7）：将历史 `messages.source='impersonation'` 文本消息回填为全局 `memories(source='impersonation')`（去重/截断/每联系人保留 200 条）
 - `models/`、`repos/`（`traits.rs` + `pg.rs` + `memory.rs`：生产 PostgreSQL，测试同构内存实现）
-- `services/`：auth/user/friend/conversation/message/group/moment/media/virtual_contact/sync/reply/pi/pi_cli/sandbox/sandbox_docker/sandbox_proxy/sandbox_token/vc_queue/mail（Resend）/email_code（验证码/找回密码）/**ai（BYOK 加密配置 + 统一 LLM 客户端 + 智能建议 + BYOK 回复引擎）**/**persona（immortal-skill 七维人格蒸馏与去抖调度）**
+- `services/`：auth/user/friend/conversation/message/group/moment/media/memory/virtual_contact/sync/reply/pi/pi_cli/sandbox/sandbox_docker/sandbox_proxy/sandbox_token/vc_queue/mail（Resend）/email_code（验证码/找回密码）/**ai（BYOK 加密配置 + 统一 LLM 客户端 + 智能建议 + BYOK 回复引擎）**/**persona（immortal-skill 七维人格蒸馏与去抖调度）**
 - `gateway/`：宿主 `sandbox-gateway`（`mod.rs` HTTP 端点 + `proxy.rs` 白名单正向代理）
 - `realtime/`：`RealtimeTransport`（`HubTransport` WS 开发通道；`SidecarTransport` MobileIMSDK `/internal/push` + `/internal/kick`）
 - `workers/`：`ReplyWorker`（防抖合并/串行/幂等/策略复查/退避重试/工具记忆）、`DistillationWorker`（异步人格蒸馏）、空闲沙箱回收
 - `storage/`：S3 SigV4 预签名（MinIO / S3，PUT 直传 + GET 短时签名）
 - `routes/`：OpenAPI 全部 110 个 operation 路由（含 `/users/by-rain-id/{zak_id}` 与虚拟联系人 POV/审批兼容别名）+ `/healthz` `/readyz` `/metrics`
+
+## 0.1.7（BYOK 配置修复 + 头像稳定加载 + 代发/AI 记忆来源区分）
+
+- **AI 配置/测试 400 修复**：
+  - `base_url` 归一化：接受 `https://api.deepseek.com`、`.../v1`、尾斜杠、`.../chat/completions`、`.../v1/messages` 等常见写法，保存与运行时统一为规范根地址（无版本路径自动补 `/v1`，已有版本段如 `/v4`、`/v1beta/openai` 保持）；provider 预设自动补全默认地址；OpenAI 兼容固定 `/chat/completions`，Anthropic 固定 `/v1/messages` + `anthropic-version: 2023-06-01`（`x-api-key`）。
+  - OpenCode Go（`opencode.ai/inference/go`）：自动补 `/v1` 并携带稳定的 `x-opencode-session` 头，修复上游 400 `MissingSessionID`。
+  - 错误语义：`invalid_api_key`（401/403 或 400 认证类错误）、`provider_http_400`（其他上游 400）、`provider_http_error`（404/500 等）、`network_timeout`、`network_error`、`rate_limited`、`invalid_response`，以及本地配置类 `ai_config_invalid`/`ai_config_unreadable`/`ai_config_secret_not_configured`；测试接口使用最小 token（`max_tokens=16`），返回 `upstream_status` 与脱敏截断的 `upstream_message`（API key 替换 `[redacted]`），404 等带 Base URL 检查提示；保存接口字段校验保持 422 `validation_error` + `details.field`。生产/上游错误不再映射为无意义 HTTP 400。
+  - 说明：历史已保存的非规范 `base_url`（如 `https://api.deepseek.com`、`https://opencode.ai/inference/go`）无需手动重填，运行时自动归一化。
+- **头像稳定加载**：
+  - 所有用户头像 DTO（`/users/{id}`、`/me`、friends、conversations、群成员、朋友圈/评论/点赞、虚拟联系人、POV、bootstrap/cursor 同步）统一返回稳定内容 URL `/api/v1/media/{attachment_id}/content?token=...`（`url_expires_at=null`）；仅无头像用户返回 null。
+  - 头像内容接口放宽为 **公开可读**（`purpose=avatar` 且 `status=ready` 无需 token/登录），并使用 `Cache-Control: public, max-age=604800, immutable` + `ETag`/304 + `X-Content-Type-Options: nosniff`；其他媒体保持 token/Bearer 权限模型与 `private` 缓存。
+  - 旧数据回填/按需升级：`services::user_summaries` 对旧 `users.avatar_url`（包含 `/u/{uploader}/avatar/{attachment_id}/...` 的旧预签名地址）按需解析 attachment 并返回稳定 URL。
+- **虚拟联系人记忆来源区分（0.1.7）**：
+  - 代发文本消息落库后规则式写入该虚拟联系人**全局记忆**（按 `contact_id`，不按 `group_id` 分区；`source='impersonation'`，`source_message_id/source_conversation_id/source_group_id` 仅追溯），`content_hash` 去重、超长 1000 字符切块、每 `(contact_id, source)` 最多保留最近 200 条；不依赖 BYOK key，无 key 也落记忆。
+  - AI 回复自动记忆与 `memory_save` 工具写入 `memories(source='ai')`；与 `impersonation` 清楚区分。
+  - 回复 prompt 注入记忆带 `[manual|impersonation|ai]` 来源标注并明确提示「`ai` 记忆不是创建者本人人格/原话，仅作参考」；`memory_search` 返回 `source`。
+  - 人格蒸馏只读 `memories.source='impersonation'`（迁移回填历史代发消息；`manual` 笔记不是说话样本、`ai` 记忆/回复绝不读取），保证防自我蒸馏失真；记忆接口保持返回 `source` 并支持按来源筛选/清空，仅创建者可访问（非创建者 403 `not_virtual_owner`）。
+  - 新迁移 `20261229000001_vc_memory_source_backfill.sql`；测试 `vc_memory_sources_flow.rs`（代发全局/去重/切块/无 key、AI 回复 source=ai、蒸馏忽略 ai、仅创建者权限、清空后样本清零）、`media_content_flow.rs`（头像公开读取/缓存/匿名 200、全 DTO URL 一致、旧预签名 avatar_url 升级）、`ai_byok_persona_flow.rs`（Base URL 形态归一化/各 provider/假 key→`invalid_api_key`/上游 400→`provider_http_400`）。
 
 ## 0.1.5（消息撤回/删除修复 + 稳定媒体 URL + 客户端内更新）
 
@@ -35,7 +54,7 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
 - **稳定媒体内容 URL（修复朋友圈/聊天图片/头像过一段时间打不开）**：
   - 根因：附件 DTO 与 `sync_events.payload`、客户端本地库缓存的是 1 小时 TTL 的 MinIO 预签名 GET URL，过期后 Nginx `/zakchat-media/` 校验签名失败 403。
   - 修复：`url` 改为**不过期**的同源地址 `{PUBLIC_BASE_URL}/api/v1/media/{attachment_id}/content?token={HMAC-SHA256(MEDIA_SIGNING_SECRET,"zakchat-media-content:v1:{id}")}`，`url_expires_at=null`；新增 `GET /api/v1/media/{attachment_id}/content` 由 API 经内部端点（`S3_INTERNAL_ENDPOINT`，生产 `http://minio:9000`）从 MinIO 流式代理字节。
-  - 鉴权：`token` 稳定能力签名（图片加载器无需自定义 header）；或 `Authorization: Bearer` 按原有权限模型校验（上传者本人；任意登录用户可读 `avatar`；消息附件要求对应会话活跃成员；动态图片按 `visibility`：作者/好友/public 任意登录用户）。无凭据 401，签名无效/无权限 403，附件不存在/未完成/已删除 404。
+  - 鉴权：`token` 稳定能力签名（图片加载器无需自定义 header）；或 `Authorization: Bearer` 按权限模型校验（上传者本人；消息附件要求对应会话活跃成员；动态图片按 `visibility`：作者/好友/public 任意登录用户）；0.1.7 起 `avatar` 附件公开可读（无需 token/登录）。无凭据且非公开头像 401，签名无效/无权限 403，附件不存在/未完成/已删除 404。
   - 响应头：`Content-Type`、`Content-Length`、`Content-Disposition`（图片/音视频 `inline`，其他 `attachment`）、`Cache-Control: private, max-age=604800, immutable`、`ETag`、`X-Content-Type-Options: nosniff`，支持 `If-None-Match`→304 与 `HEAD`。上传仍走预签名 PUT（10 分钟），`ATTACHMENT_SIGNED_URL_TTL_SECONDS` 保留兼容但不再用于 DTO。
   - 客户端契约：字段名不变（`url` / `url_expires_at`），现有同源加载即可直接工作；Android 端无需再处理 URL 过期，URL 可安全落本地库/同步事件。
 - **软件内更新服务端**：
@@ -277,7 +296,7 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
 | `RESEND_API_KEY` | Resend API Key（仅环境变量；不写仓库/日志；缺失时发信返回 503 `mail_not_configured`） |
 | `MAIL_FROM` | 发件人，默认 `ZakChat <no-reply@send.imnzak.cn>`（已验证域名 `send.imnzak.cn`） |
 | `RESEND_API_URL` | 可选，默认 `https://api.resend.com/emails`；测试可指向本地 mock |
-| `AI_CONFIG_SECRET`（≥32；生产私有 env 注入） / `AI_REQUEST_TIMEOUT_MS`（20000） / `AI_SUGGESTIONS_CACHE_SECS`（120） | 用户级 BYOK API Key 的 AES-256-GCM 主密钥与统一 LLM 超时/建议缓存；缺失时保存 key 返回 503 `ai_config_secret_not_configured` |
+| `AI_CONFIG_SECRET`（≥32；生产私有 env 注入） / `AI_REQUEST_TIMEOUT_MS`（20000） / `AI_SUGGESTIONS_CACHE_SECS`（120） | 用户级 BYOK API Key 的 AES-256-GCM 主密钥与统一 LLM 超时/建议缓存；缺失时保存 key 返回 503 `ai_config_secret_not_configured`；`base_url` 归一化规则见 0.1.7 节与 `.env.example` 注释 |
 | `PUBLIC_BASE_URL`（生产 `https://82.156.99.214`） / `MEDIA_SIGNING_SECRET`（≥32，可选） | 稳定媒体内容 URL 与 `apk_url` 的公网 origin；媒体 token HMAC 密钥（缺省由 `JWT_SECRET` 域分离派生） |
 | `S3_INTERNAL_ENDPOINT`（生产 `http://minio:9000`） | API 流式代理附件时访问的内部对象存储端点（缺省同 `S3_ENDPOINT`） |
 | `APP_RELEASES_DIR`（默认 `/opt/zakchat/releases`） | 仅保留最新 APK（`ZakChat-latest.apk` + `latest.json`）的目录；`GET /api/v1/app/latest` 读取 |

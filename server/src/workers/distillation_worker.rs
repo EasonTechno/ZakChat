@@ -126,21 +126,15 @@ impl DistillationWorker {
             {
                 continue;
             }
-            let samples = self
-                .state
-                .repos
-                .messages
-                .list_impersonation_text_messages(job.contact_id, owner_id)
-                .await?;
-            if samples.len() < 3 {
+            let texts = crate::services::persona::load_distill_samples(
+                &self.state.repos,
+                job.contact_id,
+                owner_id,
+            )
+            .await?;
+            if texts.len() < 3 {
                 continue;
             }
-            let texts: Vec<String> = samples
-                .iter()
-                .filter_map(|m| m.content.as_deref().map(str::trim))
-                .filter(|t| !t.is_empty())
-                .map(str::to_string)
-                .collect();
             let hash = sample_hash(&texts);
             // Skip redundant LLM calls when the impersonation sample set is
             // unchanged relative to an already-applied distillation.
@@ -281,18 +275,12 @@ impl DistillationWorker {
                 .await;
         };
         let owner_id = vuser.owner_id.unwrap_or(task.requested_by);
-        let samples = self
-            .state
-            .repos
-            .messages
-            .list_impersonation_text_messages(task.contact_id, owner_id)
-            .await?;
-        let texts: Vec<String> = samples
-            .iter()
-            .filter_map(|m| m.content.as_deref().map(str::trim))
-            .filter(|t| !t.is_empty())
-            .map(str::to_string)
-            .collect();
+        let texts = crate::services::persona::load_distill_samples(
+            &self.state.repos,
+            task.contact_id,
+            owner_id,
+        )
+        .await?;
         let hash = sample_hash(&texts);
         if texts.len() < 3 {
             return self

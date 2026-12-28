@@ -813,8 +813,15 @@ pub async fn get_attachment_content(
         if_none_match,
     )
     .await?;
+    let cache_control =
+        if content.attachment.purpose == crate::models::attachment::AttachmentPurpose::Avatar {
+            // Public, immutable avatar bytes (content-addressed by attachment id).
+            "public, max-age=604800, immutable"
+        } else {
+            "private, max-age=604800, immutable"
+        };
     let mut builder = Response::builder()
-        .header(CACHE_CONTROL, "private, max-age=604800, immutable")
+        .header(CACHE_CONTROL, cache_control)
         .header(ETAG, content.etag.clone())
         .header("x-content-type-options", "nosniff");
     if content.not_modified {

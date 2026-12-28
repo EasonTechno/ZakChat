@@ -84,6 +84,12 @@ pub struct AiConfigTestResponse {
     pub code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Upstream HTTP status when the provider returned an error response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_status: Option<u16>,
+    /// Sanitized upstream error summary (API key redacted, bounded length).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_message: Option<String>,
 }
 
 /// `POST /api/v1/ai/suggestions` body.

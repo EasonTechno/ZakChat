@@ -391,7 +391,7 @@ CREATE TABLE message_attachments (
 | `seq` 分配：`UPDATE conversations SET last_seq = last_seq + 1 WHERE id=$1 RETURNING last_seq`（同事务行锁） | `zakchat-db::messages::alloc_seq` |
 | 消息发送者必须是 `conversation_members.left_at IS NULL`（系统消息除外） | API 成员校验 |
 | 撤回（`DELETE /conversations/{cid}/messages/{mid}`，发送者 120s 内或虚拟联系人创建者）与删除（`POST .../messages/{mid}/delete`，发送者随时 / 虚拟联系人创建者 / 群主或管理员）：`deleted_at=now()`、`delete_kind`（首次墓碑保留）、`deleted_by=操作者`、`content=NULL`、删除 `message_attachments` 行；DTO 返回 `deleted=true`、`content=null`、`attachments=[]`、`mentions=[]`、`meta={}`，并写入 `message.deleted` sync 事件（`payload={message, action, actor_id}`）；重复操作幂等 | 墓碑事务（`messages_content_shape` 已放行 `deleted_at` 非空）；迁移 `20261228000001_message_delete_metadata.sql` |
-| 媒体内容访问：DTO `url` 为稳定地址 `{PUBLIC_BASE_URL}/api/v1/media/{attachment_id}/content?token=HMAC(...)`（`url_expires_at=null`）；`GET .../content` 通过 `token`（能力签名）或 `Bearer`（上传者/头像/会话活跃成员/动态可见性）鉴权后由 API 流式代理 MinIO | `services::media::get_content` / `storage::ObjectStorage::get_object`（`S3_INTERNAL_ENDPOINT`） |
+| 媒体内容访问：DTO `url` 为稳定地址 `{PUBLIC_BASE_URL}/api/v1/media/{attachment_id}/content?token=HMAC(...)`（`url_expires_at=null`）；`GET .../content` 通过 `token`（能力签名）、`Bearer`（上传者/会话活跃成员/动态可见性）或 **`purpose='avatar'` 公开访问**（无需 token/登录，缓存头 `public, max-age=604800, immutable`；非头像 `private`）后由 API 流式代理 MinIO；旧 `users.avatar_url` 若路径含 `/u/{uploader}/avatar/{attachment_id}/...` 则按需升级为稳定内容 URL | `services::media::get_content` / `services::user_summaries` / `storage::ObjectStorage::get_object`（`S3_INTERNAL_ENDPOINT`） |
 | 客户端更新：服务端仅保留最新 APK（`<APP_RELEASES_DIR>/ZakChat-latest.apk` + `latest.json`），`GET /api/v1/app/latest` 返回 `{versionName, versionCode, apk_url, sha256, size, notes, published_at}`；新版本发布原子替换并删除旧包 | `services::app_release`；`infra/scripts/install-apk.sh` / `publish-apk.sh` |
 
 ### 3.4 朋友圈
@@ -512,6 +512,15 @@ CREATE INDEX memories_contact_created_idx ON memories (contact_id, created_at DE
 CREATE INDEX memories_contact_source_idx  ON memories (contact_id, source);
 CREATE INDEX memories_contact_importance_idx ON memories (contact_id, importance DESC, created_at DESC);
 CREATE INDEX memories_embedding_hnsw_idx ON memories USING hnsw (embedding vector_cosine_ops);
+
+-- 3.5.3.1 0.1.7 自动记忆来源约定：
+--   * 创建者代发（messages.source='impersonation' AND content_type='text'）落库后规则式写入
+--     memories(source='impersonation')：全局按 contact_id（source_group_id 仅追溯），content_hash 去重，
+--     超长按 1000 字符切块，每 (contact_id, source) 最多保留最近 200 条；无需 BYOK key。
+--   * AI 回复自动记忆与 memory_save 工具写入 memories(source='ai')（同样去重/限 200 条）。
+--   * manual 仅由 POST .../memories 创建；回复 prompt 注入时来源标注为 [manual|impersonation|ai]；
+--     人格蒸馏只读 source='impersonation' 的 memories，绝不读 ai/manual。
+--   * 迁移 20261229000001_vc_memory_source_backfill.sql 回填历史 impersonation 文本消息。
 
 -- 3.5.4 persona_distillations：人格蒸馏任务与结果
 CREATE TABLE persona_distillations (
@@ -747,9 +756,9 @@ ALTER TABLE users
 | 加好友幂等 | `ON CONFLICT (least, greatest)`（表达式唯一索引） | `friendships_pair_key` |
 | 朋友圈 feed | 取好友 id 集合 → `moments WHERE deleted_at IS NULL AND ((author_id = ANY($friends) AND visibility='friends') OR visibility='public') AND (created_at, id) < ($cursor_ts, $cursor_id) ORDER BY created_at DESC, id DESC LIMIT $n` | `moments_created_idx` + `moments_author_created_idx` |
 | 点赞幂等 | `INSERT INTO moment_likes ... ON CONFLICT DO NOTHING`；若插入 1 行 → `UPDATE moments SET like_count = like_count + 1` 同事务 | `moment_likes` PK |
-| 记忆全局检索 | `SELECT id, content, source, importance FROM memories WHERE contact_id=$1 ORDER BY (embedding IS NULL) ASC, embedding <=> $2 ASC LIMIT 12`；无向量降级 `ORDER BY importance DESC, created_at DESC LIMIT 12` | `memories_contact_created_idx` / `memories_embedding_hnsw_idx` |
+| 记忆全局检索 | `SELECT ... FROM memories WHERE contact_id=$1 ORDER BY (source='ai') ASC, importance DESC, created_at DESC, id DESC LIMIT 12`（创建者记忆优先于 AI 记忆，prompt 带来源标注；当前无 embedding 查询） | `memories_contact_created_idx` / `memories_contact_importance_idx` |
 | 记忆去重 | `INSERT ... ON CONFLICT (contact_id, content_hash) DO NOTHING` | `memories_contact_hash_key` |
-| 蒸馏语料 | `SELECT content FROM messages WHERE sender_id=$1 AND source='impersonation' AND actor_id=$2 AND content_type='text' AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 200` | `messages_impersonation_idx` |
+| 蒸馏语料 | `SELECT content FROM memories WHERE contact_id=$1 AND source='impersonation' ORDER BY created_at ASC, id ASC`（只读 impersonation 记忆；不读 ai/manual；历史消息已由迁移回填，清空后不再回退读取 messages） | `memories_contact_source_idx` + `memories_contact_hash_key` |
 | 自动蒸馏去抖队列 | `DELETE FROM vc_persona_distill_jobs WHERE due_at <= now() ORDER BY due_at ASC LIMIT $n FOR UPDATE SKIP LOCKED RETURNING ...` | `vc_persona_distill_jobs_due_idx` |
 | 用户 BYOK 配置 | `SELECT ... FROM user_ai_settings WHERE user_id=$1`；保存 `INSERT ... ON CONFLICT (user_id) DO UPDATE` | `user_ai_settings` PK |
 | 待处理触发（兜底扫表） | `WHERE status='queued' AND created_at < now() - interval '5 seconds' ORDER BY created_at ASC LIMIT 100` | `vc_triggers_queued_idx` |
@@ -801,7 +810,7 @@ ALTER TABLE users
 ## 7. 迁移与容量
 
 - 迁移文件命名：`server/migrations/0001_init.sql`（本文件 §2–§3 全量 DDL，按 §3.7 末尾顺序建表）、后续按功能 `NNNN_<slug>.sql`；CI 在空库重放全部迁移并跑 `sqlx prepare` 校验。
-- 现有迁移：`20261226000001_init.sql`（26 表/20 ENUM）、`20261226000002_p2_runtime.sql`（`vc_triggers.available_at` 与索引）、`20261226000003_email_auth.sql`（email/avatar_url 兼容、约束与索引修复）、`20261226000004_email_codes.sql`（`email_code_purpose` ENUM 与 `email_codes` 表/索引）、`20261226000005_zak_id_and_vc_auto_accept.sql`（`users.zak_id` 重命名 + `virtual_contact_policies.auto_accept_friends`）、`20261227000001_ai_byok_and_persona.sql`（`user_ai_settings`、`persona_distillations` 扩展 `trigger_source/provider/model/attempt_count`、`vc_persona_distill_jobs` 去抖队列）；均已包含在本仓库，空库按版本顺序执行（当前共 29 张业务表 + `_sqlx_migrations` = 30 张表）。
+- 现有迁移：`20261226000001_init.sql`（26 表/20 ENUM）、`20261226000002_p2_runtime.sql`（`vc_triggers.available_at` 与索引）、`20261226000003_email_auth.sql`（email/avatar_url 兼容、约束与索引修复）、`20261226000004_email_codes.sql`（`email_code_purpose` ENUM 与 `email_codes` 表/索引）、`20261226000005_zak_id_and_vc_auto_accept.sql`（`users.zak_id` 重命名 + `virtual_contact_policies.auto_accept_friends`）、`20261227000001_ai_byok_and_persona.sql`（`user_ai_settings`、`persona_distillations` 扩展 `trigger_source/provider/model/attempt_count`、`vc_persona_distill_jobs` 去抖队列）、`20261228000001_message_delete_metadata.sql`（消息删除/撤回墓碑字段）、`20261229000001_vc_memory_source_backfill.sql`（0.1.7：历史 impersonation 文本消息回填为 `memories(source='impersonation')` 并裁剪至每联系人 200 条）；均已包含在本仓库，空库按版本顺序执行（当前共 29 张业务表 + `_sqlx_migrations` = 30 张表）。
 - 分区评估：`sync_events`、`sandbox_logs`、`vc_run_events` 增长最快；P3 前单表 + 清理任务足够（预估 100 DAU、50 条消息/人/日 → `sync_events` 约 1.5 万行/日，30 天约 45 万行）；超过 5000 万行时按 `created_at` 月度分区。
 - `memories.embedding` 维度：当前 `VECTOR(1536)`；若供应商 embedding 维度不同（1024/3072 等），在 P2 开工前按选定模型调整迁移，并增加 `embedding_model text` 记录维度来源，检索时按当前模型过滤。**待 owner 确认模型后定稿**。
 - `pg_trgm` 仅用于 `users.display_name` 模糊搜索；消息/朋友圈全文检索不在 P0–P3 范围。

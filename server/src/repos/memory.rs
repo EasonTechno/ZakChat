@@ -1842,8 +1842,10 @@ impl VirtualContactRepo for MemoryVirtualContactRepo {
                 .cloned()
                 .collect();
             items.sort_by(|a, b| {
-                b.importance
-                    .cmp(&a.importance)
+                let a_ai = matches!(a.source, MemorySource::Ai);
+                let b_ai = matches!(b.source, MemorySource::Ai);
+                a_ai.cmp(&b_ai)
+                    .then(b.importance.cmp(&a.importance))
                     .then(b.created_at.cmp(&a.created_at))
                     .then(b.id.cmp(&a.id))
             });
@@ -1852,6 +1854,48 @@ impl VirtualContactRepo for MemoryVirtualContactRepo {
                 let _ = items.split_off(limit);
             }
             Ok(items)
+        })
+    }
+    async fn list_impersonation_memories(&self, contact_id: Uuid) -> AppResult<Vec<Memory>> {
+        self.0.with(|db| {
+            let mut items: Vec<Memory> = db
+                .memories
+                .iter()
+                .filter(|m| m.contact_id == contact_id && m.source == MemorySource::Impersonation)
+                .cloned()
+                .collect();
+            items.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+            Ok(items)
+        })
+    }
+    async fn prune_memories(
+        &self,
+        contact_id: Uuid,
+        source: MemorySource,
+        keep: i64,
+    ) -> AppResult<u64> {
+        self.0.with(|db| {
+            let mut matching: Vec<Memory> = db
+                .memories
+                .iter()
+                .filter(|m| m.contact_id == contact_id && m.source == source)
+                .cloned()
+                .collect();
+            matching.sort_by(|a, b| {
+                b.updated_at
+                    .cmp(&a.updated_at)
+                    .then(b.created_at.cmp(&a.created_at))
+                    .then(b.id.cmp(&a.id))
+            });
+            let keep = keep.max(1) as usize;
+            if matching.len() <= keep {
+                return Ok(0);
+            }
+            let remove_ids: std::collections::HashSet<Uuid> =
+                matching.into_iter().skip(keep).map(|m| m.id).collect();
+            let before = db.memories.len();
+            db.memories.retain(|m| !remove_ids.contains(&m.id));
+            Ok((before - db.memories.len()) as u64)
         })
     }
     async fn create_distillation(

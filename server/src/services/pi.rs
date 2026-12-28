@@ -244,6 +244,9 @@ pub fn build_system_prompt(context: &ReplyContext, requester_is_owner: bool) -> 
                 memory.content.trim().replace('\n', " ")
             ));
         }
+        out.push_str(
+            "- 来源区分：manual=创建者手动填写；impersonation=创建者以你身份代发；ai=AI 自动生成/保存。注意：[ai] 记忆不是创建者本人人格或原话，只作参考，绝不要把它当作创建者真实设定或说话风格。\n",
+        );
         out.push('\n');
     }
     out.push_str("【工具使用规则】\n");

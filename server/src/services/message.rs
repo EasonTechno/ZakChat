@@ -298,6 +298,31 @@ pub async fn persist_outgoing(
     };
     let saved = state.repos.messages.insert_message_bundle(bundle).await?;
     let view = build_message_view(state, &saved).await?;
+    // Automatic virtual-contact global memory:
+    // - impersonation -> source='impersonation' (creator-authored voice)
+    // - AI reply -> source='ai' (kept distinct; excluded from distillation)
+    // Text-only, deduplicated and bounded; best-effort so the message is never lost.
+    if let Some((memory_source, importance)) = match saved.source {
+        MessageSource::Impersonation => Some((
+            crate::models::virtual_contact::MemorySource::Impersonation,
+            4i16,
+        )),
+        MessageSource::Ai => Some((crate::models::virtual_contact::MemorySource::Ai, 2i16)),
+        _ => None,
+    } {
+        if let Err(err) = crate::services::memory::record_message_memory(
+            state,
+            input.sender_id,
+            &saved,
+            memory_source,
+            importance,
+            input.now,
+        )
+        .await
+        {
+            tracing::warn!(error = %err, message_id = %saved.id, "failed to record automatic virtual contact memory");
+        }
+    }
     let recipients: Vec<Uuid> = input.active_members.iter().map(|m| m.user_id).collect();
     let payload = serde_json::json!({ "message": view });
     let event = make_sync_event(

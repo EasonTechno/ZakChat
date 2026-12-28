@@ -1739,7 +1739,38 @@ impl VirtualContactRepo for PgVirtualContactRepo {
         contact_id: Uuid,
         limit: i64,
     ) -> AppResult<Vec<Memory>> {
-        Ok(sqlx::query_as::<_, Memory>(&format!("SELECT {MEM_COLS} FROM memories WHERE contact_id=$1 ORDER BY importance DESC, created_at DESC, id DESC LIMIT $2")).bind(contact_id).bind(limit).fetch_all(&self.pool).await?)
+        // Creator-authored/manual memories first; AI-generated memories are
+        // still included but never crowd out creator memories (and are
+        // source-labelled in prompts).
+        Ok(sqlx::query_as::<_, Memory>(&format!("SELECT {MEM_COLS} FROM memories WHERE contact_id=$1 ORDER BY (source = 'ai') ASC, importance DESC, created_at DESC, id DESC LIMIT $2")).bind(contact_id).bind(limit).fetch_all(&self.pool).await?)
+    }
+    async fn list_impersonation_memories(&self, contact_id: Uuid) -> AppResult<Vec<Memory>> {
+        Ok(sqlx::query_as::<_, Memory>(&format!(
+            "SELECT {MEM_COLS} FROM memories WHERE contact_id=$1 AND source='impersonation' ORDER BY created_at ASC, id ASC"
+        ))
+        .bind(contact_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+    async fn prune_memories(
+        &self,
+        contact_id: Uuid,
+        source: MemorySource,
+        keep: i64,
+    ) -> AppResult<u64> {
+        let keep = keep.max(1);
+        let r = sqlx::query(
+            "DELETE FROM memories WHERE contact_id=$1 AND source=$2 AND id NOT IN (
+                SELECT id FROM memories WHERE contact_id=$1 AND source=$2
+                ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT $3
+            )",
+        )
+        .bind(contact_id)
+        .bind(source)
+        .bind(keep)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected())
     }
     async fn create_distillation(&self, d: PersonaDistillation) -> AppResult<PersonaDistillation> {
         let sql = format!("INSERT INTO persona_distillations ({DIS_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING {DIS_COLS}");

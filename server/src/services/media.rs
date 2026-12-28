@@ -225,23 +225,27 @@ pub async fn get_content(
     token: Option<&str>,
     if_none_match: Option<&str>,
 ) -> AppResult<MediaContent> {
-    // Authenticate before revealing whether the attachment exists.
     let token_ok = token
         .map(|t| verify_media_content_token(state, attachment_id, t))
         .unwrap_or(false);
-    if !token_ok && caller.is_none() {
-        if token.is_some_and(|t| !t.trim().is_empty()) {
-            return Err(AppError::forbidden("forbidden", "媒体访问签名无效或已过期"));
-        }
-        return Err(AppError::unauthorized());
+    if token.is_some_and(|t| !t.trim().is_empty()) && !token_ok {
+        return Err(AppError::forbidden("forbidden", "媒体访问签名无效或已过期"));
     }
     let Some(att) = state.repos.attachments.find(attachment_id).await? else {
+        if caller.is_none() && !token_ok {
+            return Err(AppError::unauthorized());
+        }
         return Err(AppError::not_found());
     };
     if att.status != AttachmentStatus::Ready || att.deleted_at.is_some() {
         return Err(AppError::not_found());
     }
-    if !token_ok {
+    // Avatars are public profile images: any signed-in or anonymous viewer may
+    // load them (many image loaders cannot send Authorization headers, and
+    // avatars are surfaced across friends/groups/moments). Non-avatar media
+    // still requires the stable token or the visibility permission check.
+    let public_avatar = att.purpose == AttachmentPurpose::Avatar;
+    if !token_ok && !public_avatar {
         let Some(user) = caller else {
             return Err(AppError::unauthorized());
         };

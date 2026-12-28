@@ -314,11 +314,19 @@ async fn memory_save_tool_call_is_persisted_only_when_allow_tools() {
     let memories = app
         .get(&format!("{base}/memories?source=ai"), Some(&owner.token))
         .await;
-    assert_eq!(memories.arr("items").len(), 1, "{}", memories.body);
-    assert_eq!(memories.body["items"][0]["content"], "Likes matcha");
-    assert_eq!(memories.body["items"][0]["source"], "ai");
-    assert_eq!(memories.body["items"][0]["importance"], 4);
-    assert_eq!(memories.body["items"][0]["source_conversation_id"], conv_id);
+    let matcha = memories
+        .arr("items")
+        .iter()
+        .find(|m| m["content"] == "Likes matcha")
+        .expect("memory_save persisted as ai memory");
+    assert_eq!(matcha["source"], "ai");
+    assert_eq!(matcha["importance"], 4);
+    assert_eq!(matcha["source_conversation_id"], conv_id);
+    // The AI reply text itself is auto-recorded with source=ai as well.
+    assert!(memories
+        .arr("items")
+        .iter()
+        .any(|m| m["content"] == "ok" && m["source"] == "ai"));
     let rs = runs(&app, &contact_id).await;
     let run1 = &rs[0];
     let events = app
@@ -349,13 +357,18 @@ async fn memory_save_tool_call_is_persisted_only_when_allow_tools() {
     let memories = app
         .get(&format!("{base}/memories?source=ai"), Some(&owner.token))
         .await;
-    assert_eq!(
-        memories.arr("items").len(),
-        1,
+    assert!(
+        memories
+            .arr("items")
+            .iter()
+            .all(|m| m["content"] != "Likes coffee"),
         "allow_tools=false must not persist memory_save: {}",
         memories.body
     );
-    assert_eq!(memories.body["items"][0]["content"], "Likes matcha");
+    assert!(memories
+        .arr("items")
+        .iter()
+        .any(|m| m["content"] == "Likes matcha" && m["source"] == "ai"));
 }
 
 #[tokio::test]

@@ -407,7 +407,10 @@ private fun FreebuffZMark(size: androidx.compose.ui.unit.Dp) {
 fun AboutScreen() {
     val graph = LocalGraph.current
     val nav = LocalNav.current
+    val toast = LocalToast.current
+    val scope = rememberCoroutineScope()
     val settings by graph.settings.settings.collectAsState()
+    var checkingUpdate by remember { mutableStateOf(false) }
 
     MochiLazyCompactTitleScaffold(
         title = "关于 ZakChat",
@@ -454,6 +457,27 @@ fun AboutScreen() {
                     title = "服务端",
                     value = hostOf(settings.apiBaseUrl).ifBlank { "未连接" },
                     leading = { MochiLucideIcon("server") },
+                )
+                MochiListRow(
+                    title = "检查更新",
+                    subtitle = if (checkingUpdate) "正在检查…" else "软件内下载并安装最新 APK",
+                    value = com.zakchat.android.BuildConfig.VERSION_NAME,
+                    leading = { MochiLucideIcon("refresh-cw") },
+                    chevron = true,
+                    enabled = !checkingUpdate,
+                    onClick = {
+                        if (checkingUpdate) return@MochiListRow
+                        checkingUpdate = true
+                        scope.launch {
+                            val result = graph.appUpdate.checkNow(silent = false)
+                            checkingUpdate = false
+                            when (result) {
+                                is com.zakchat.android.data.update.UpdateCheckResult.UpToDate -> toast.show("已是最新版本")
+                                is com.zakchat.android.data.update.UpdateCheckResult.Available -> toast.show("发现新版本 ${result.info.versionName}")
+                                is com.zakchat.android.data.update.UpdateCheckResult.Error -> toast.show("检查更新失败：${result.message}")
+                            }
+                        }
+                    },
                 )
             }
         }

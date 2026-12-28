@@ -82,6 +82,7 @@ fun Attachment.toJson(): JSONObject = JSONObject().apply {
     put("sizeBytes", sizeBytes)
     put("remoteId", remoteId ?: JSONObject.NULL)
     put("remoteUrl", remoteUrl ?: JSONObject.NULL)
+    put("stableUrl", stableUrl ?: JSONObject.NULL)
 }
 
 fun JSONObject.toAttachment(): Attachment = Attachment(
@@ -95,6 +96,7 @@ fun JSONObject.toAttachment(): Attachment = Attachment(
     sizeBytes = lng("sizeBytes"),
     remoteId = strOrNull("remoteId"),
     remoteUrl = strOrNull("remoteUrl"),
+    stableUrl = strOrNull("stableUrl"),
 )
 
 // ---------------------------------------------------------------- Profile
@@ -253,6 +255,9 @@ fun Message.toJson(): JSONObject = JSONObject().apply {
     put("errorMessage", errorMessage ?: JSONObject.NULL)
     put("retryable", retryable)
     put("source", source)
+    put("deleted", deleted)
+    put("deleteKind", deleteKind ?: JSONObject.NULL)
+    put("deletedBy", deletedBy ?: JSONObject.NULL)
 }
 
 fun JSONObject.toMessage(): Message = Message(
@@ -277,6 +282,9 @@ fun JSONObject.toMessage(): Message = Message(
     errorMessage = strOrNull("errorMessage"),
     retryable = bool("retryable", true),
     source = str("source", "user"),
+    deleted = bool("deleted"),
+    deleteKind = strOrNull("deleteKind"),
+    deletedBy = strOrNull("deletedBy"),
 )
 
 // ---------------------------------------------------------------- Contact / requests

@@ -25,7 +25,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import com.zakchat.android.EditorTarget
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
 import com.zakchat.android.ui.glue.LocalToast
@@ -54,7 +53,7 @@ import ui.feice.mochi.theme.MochiTheme
 
 /**
  * 朋友圈发布页：文字 + 最多 9 张图片（MochiEditableGrid 拖拽排序 / 移除）+ 定位 + 可见范围。
- * 图片来自系统 Photo Picker / 系统相机，按 G1 决策不做 App 内编辑，直接保存原图。
+ * 图片来自系统 Photo Picker / 系统相机，选图后直接进入待发布草稿。
  */
 @Composable
 fun MomentComposeScreen() {
@@ -68,32 +67,33 @@ fun MomentComposeScreen() {
     var visibility by rememberSaveable { mutableStateOf(0) }
     var publishing by remember { mutableStateOf(false) }
 
-    val pickMultiple = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_IMAGES)) { uris: List<Uri> ->
-        if (uris.isNotEmpty()) {
-            val remaining = (MAX_IMAGES - images.size).coerceAtLeast(0)
+    fun importPicked(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        scope.launch {
+            val current = graph.momentDrafts.images.value.size
+            val remaining = (MAX_IMAGES - current).coerceAtLeast(0)
             if (remaining <= 0) {
                 toast.show("最多选择 $MAX_IMAGES 张图片")
-            } else {
-                val picked = uris.take(remaining)
-                if (uris.size > remaining) toast.show("最多选择 $MAX_IMAGES 张图片，已选取前 $remaining 张")
-                graph.editor.start(EditorTarget.Moments, picked.map { it.toString() })
-                nav.push(Routes.EDITOR)
+                return@launch
             }
+            val picked = uris.take(remaining)
+            if (uris.size > remaining) toast.show("最多选择 $MAX_IMAGES 张图片，已选取前 $remaining 张")
+            val imported = picked.mapNotNull { uri -> runCatching { graph.media.importImage(uri, 1600) }.getOrNull() }
+            if (imported.isNotEmpty()) graph.momentDrafts.add(imported)
+            val failed = picked.size - imported.size
+            if (failed > 0) toast.show("有 $failed 张图片读取失败")
         }
+    }
+
+    val pickMultiple = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_IMAGES)) { uris: List<Uri> ->
+        importPicked(uris)
     }
 
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     val takePicture = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
         val uri = pendingCameraUri
         pendingCameraUri = null
-        if (success && uri != null) {
-            if (images.size >= MAX_IMAGES) {
-                toast.show("最多选择 $MAX_IMAGES 张图片")
-            } else {
-                graph.editor.start(EditorTarget.Moments, listOf(uri.toString()))
-                nav.push(Routes.EDITOR)
-            }
-        }
+        if (success && uri != null) importPicked(listOf(uri))
     }
 
     val canPublish = (text.isNotBlank() || images.isNotEmpty()) && !publishing

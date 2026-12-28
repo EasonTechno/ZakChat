@@ -82,6 +82,7 @@ fun <T> HomeCardDeck(
     expanded: Boolean,
     onExpandedChange: (Boolean) -> Unit,
     key: (T) -> Any,
+    onTopChanged: (T) -> Unit = {},
     modifier: Modifier = Modifier,
     cardSpacing: Dp = 12.dp,
     cornerRadius: Dp = 26.dp,
@@ -92,6 +93,7 @@ fun <T> HomeCardDeck(
     val scope = rememberCoroutineScope()
     val haptics = rememberMochiHaptics(MochiHapticProfile.IosLike)
     val reduceMotion = mochiReduceMotion()
+    val currentOnTopChanged by rememberUpdatedState(onTopChanged)
     val order = remember { mutableStateListOf<T>().apply { addAll(items) } }
     val entries = remember {
         HashMap<Any, DeckEntry>().also { map ->
@@ -231,6 +233,7 @@ fun <T> HomeCardDeck(
         order.clear()
         order.addAll(rest)
         order.add(item)
+        order.firstOrNull()?.let { currentOnTopChanged(it) }
         // 3) 其余卡片从当前层深平滑上升一层（独立 job：互不取消、不阻塞新手势）
         order.forEachIndexed { index, other ->
             val otherEntry = entryOf(other)

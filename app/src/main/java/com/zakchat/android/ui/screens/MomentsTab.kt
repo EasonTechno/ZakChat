@@ -37,6 +37,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.AppGraph
+import com.zakchat.android.data.model.Attachment
 import com.zakchat.android.data.model.Conversation
 import com.zakchat.android.data.model.ConversationKind
 import com.zakchat.android.data.model.ME_ID
@@ -118,6 +119,8 @@ fun MomentsTab() {
     val lightbox = rememberMochiLightboxState()
     val shareSheet = rememberMochiSheetState()
     val shareOptionsSheet = rememberMochiSheetState()
+    val photoViewer = rememberMochiSheetState()
+    var viewerPhotos by remember { mutableStateOf<List<Attachment>>(emptyList()) }
     var sharingMoment by remember { mutableStateOf<Moment?>(null) }
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
@@ -142,6 +145,7 @@ fun MomentsTab() {
     }
 
     val authorName = profile.nickname.ifBlank { "我" }
+    val attachmentByPath = remember(moments) { moments.flatMap { it.images }.associateBy { it.path } }
     val captionMap = remember(moments, authorName) {
         moments.flatMap { moment ->
             val author = moment.authorName.ifBlank { authorName }
@@ -162,7 +166,9 @@ fun MomentsTab() {
                 }
             },
             onRefresh = {
-                graph.moments.refresh().onFailure { error ->
+                val result = graph.moments.refresh()
+                graph.bumpMediaReload()
+                result.onFailure { error ->
                     toast.show("同步失败：${(error as? com.zakchat.android.data.remote.ApiException)?.userMessage() ?: error.message ?: "未连接服务端"}")
                 }
             },
@@ -286,6 +292,10 @@ fun MomentsTab() {
                             sharingMoment = it
                             shareSheet.show()
                         },
+                        onOpenStack = { photos ->
+                            viewerPhotos = photos
+                            photoViewer.show()
+                        },
                     )
                 }
             }
@@ -311,10 +321,12 @@ fun MomentsTab() {
                         contentDescription = "动态图片",
                         contentScale = ContentScale.Crop,
                         maxSize = 1600,
+                        attachmentId = attachmentByPath[path]?.remoteId,
                     )
                 }
             }
         }
+        PhotoViewerSheet(state = photoViewer, images = viewerPhotos, title = "照片")
     }
 
     // ---------------------------------------------------------------- 朋友圈分享面板（MochiShareSheet）
@@ -615,6 +627,7 @@ fun MomentsTab() {
                         ) {
                             MediaImage(
                                 path = firstImage.path,
+                                attachmentId = firstImage.remoteId,
                                 modifier = Modifier.fillMaxSize(),
                                 contentDescription = "动态缩略图",
                                 contentScale = ContentScale.Crop,
@@ -701,6 +714,7 @@ private fun MomentCard(
     graph: AppGraph,
     lightbox: ui.feice.mochi.basic.MochiLightboxState,
     onShare: (Moment) -> Unit,
+    onOpenStack: (List<Attachment>) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val toast = LocalToast.current
@@ -814,6 +828,7 @@ private fun MomentCard(
                             ) {
                                 MediaImage(
                                     path = att.path,
+                                    attachmentId = att.remoteId,
                                     modifier = Modifier.fillMaxSize(),
                                     contentDescription = "图片预览",
                                     contentScale = ContentScale.Fit,
@@ -833,6 +848,7 @@ private fun MomentCard(
                         ) {
                             MediaImage(
                                 path = att.path,
+                                attachmentId = att.remoteId,
                                 modifier = Modifier.fillMaxSize(),
                                 contentDescription = "动态图片",
                                 contentScale = ContentScale.Crop,
@@ -841,64 +857,12 @@ private fun MomentCard(
                         }
                     }
                 } else {
-                    // 对齐官方 EditableGridPage：默认 104dp 行高、12dp 间距、26dp 连续圆角与分组底色；
-                    // 2–4 张按 2×2 排布，5–9 张按 3×3 九宫格排布，点按由格子 morph 进 MochiLightbox。
-                    val twoColumns = moment.images.size in 2..4
-                    MochiEditableGrid(
-                        items = moment.images.toImmutableList(),
-                        key = { it.id },
-                        onMove = { _, _ -> },
-                        editing = false,
-                        onItemClick = { att -> lightbox.open(att.path) },
-                        minColumnWidth = if (twoColumns) 130.dp else 88.dp,
-                        rowHeight = 104.dp,
-                        spacing = 12.dp,
-                    ) { att, _ ->
-                        MochiContextMenu(
-                            items = persistentListOf(
-                                MochiItem(
-                                    label = "查看大图",
-                                    icon = { tint -> MochiLucideIcon("image", tint = tint) },
-                                    onClick = { lightbox.open(att.path) },
-                                ),
-                            ),
-                            shape = ui.feice.mochi.shape.MochiRoundedRectangle(26.dp),
-                            cornerRadius = 26.dp,
-                            previewCornerRadius = 26.dp,
-                            onPreviewClick = { lightbox.open(att.path) },
-                            preview = {
-                                Box(
-                                    modifier = Modifier
-                                        .width(300.dp)
-                                        .height(240.dp)
-                                        .clip(ui.feice.mochi.shape.MochiRoundedRectangle(24.dp))
-                                        .background(MochiTheme.colorScheme.surfaceContainerHighest),
-                                ) {
-                                    MediaImage(
-                                        path = att.path,
-                                        modifier = Modifier.fillMaxSize(),
-                                        contentDescription = "图片预览",
-                                        contentScale = ContentScale.Fit,
-                                        maxSize = 1024,
-                                    )
-                                }
-                            },
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .mochiLightboxSource(lightbox, key = att.path, cornerRadius = 26.dp),
-                            ) {
-                                MediaImage(
-                                    path = att.path,
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentDescription = "动态图片",
-                                    contentScale = ContentScale.Crop,
-                                    maxSize = 768,
-                                )
-                            }
-                        }
-                    }
+                    // 多图：一打照片堆叠视觉 + 数量胶囊，点击展开 MochiCarousel 滑动查看全部
+                    PhotoStack(
+                        images = moment.images,
+                        onClick = { onOpenStack(moment.images) },
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
                 }
             }
 

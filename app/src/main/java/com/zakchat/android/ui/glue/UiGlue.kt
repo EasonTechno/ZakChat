@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -29,6 +30,7 @@ import coil.request.SuccessResult
 import coil.size.Scale
 import com.zakchat.android.AppGraph
 import com.zakchat.android.data.model.Attachment
+import com.zakchat.android.data.model.ChatRecordCodec
 import com.zakchat.android.data.model.Contact
 import com.zakchat.android.data.model.Group
 import com.zakchat.android.data.model.ME_ID
@@ -83,12 +85,12 @@ val LocalBrowser = staticCompositionLocalOf<MochiBrowserState> { error("MochiBro
 
 object Routes {
     const val MAIN = "main"
-    const val EDITOR = "editor"
     const val CONTACT_REQUESTS = "contacts/requests"
     const val GROUP_NEW = "groups/new"
     const val MOMENT_COMPOSE = "moments/compose"
     const val PROFILE_EDIT = "profile/edit"
     const val SETTINGS_APPEARANCE = "settings/appearance"
+    const val SETTINGS_AI = "settings/ai"
     const val SETTINGS_NOTIFICATIONS = "settings/notifications"
     const val SETTINGS_STORAGE = "settings/storage"
     const val SETTINGS_ABOUT = "settings/about"
@@ -112,28 +114,52 @@ object Routes {
  * 画面仍由 mochi 组件内容槽（MochiProgressiveImage / MochiLightbox 等）承载。
  */
 /** G2：Coil 仅作图片基础设施（解码 / 内存与磁盘缓存为 Bitmap），供 mochi 内容槽使用。 */
-suspend fun loadMediaBitmap(context: android.content.Context, graph: AppGraph, target: String, maxSize: Int): ImageBitmap? =
-    withContext(Dispatchers.IO) {
-        runCatching {
-            val request = ImageRequest.Builder(context.applicationContext)
-                .data(target)
-                .size(maxSize, maxSize)
-                .scale(Scale.FIT)
-                .allowHardware(false)
-                .memoryCacheKey("zakchat:$target@$maxSize")
-                .build()
-            val result = graph.imageLoader.execute(request)
-            ((result as? SuccessResult)?.drawable as? BitmapDrawable)?.bitmap?.asImageBitmap()
-        }.getOrNull()
+suspend fun loadMediaBitmap(
+    context: android.content.Context,
+    graph: AppGraph,
+    target: String,
+    maxSize: Int,
+    attachmentId: String? = null,
+): ImageBitmap? = withContext(Dispatchers.IO) {
+    val remote = target.startsWith("http://") || target.startsWith("https://")
+    val cacheKey = attachmentId?.takeIf { it.isNotBlank() } ?: target
+    val diskKey = if (remote || attachmentId != null) "zakchat-media:$cacheKey" else null
+    suspend fun tryLoad(url: String): ImageBitmap? = runCatching {
+        val request = ImageRequest.Builder(context.applicationContext)
+            .data(url)
+            .size(maxSize, maxSize)
+            .scale(Scale.FIT)
+            .allowHardware(false)
+            .memoryCacheKey("zakchat:$cacheKey@$maxSize")
+            .apply { if (diskKey != null) diskCacheKey(diskKey) }
+            .build()
+        val result = graph.imageLoader.execute(request)
+        ((result as? SuccessResult)?.drawable as? BitmapDrawable)?.bitmap?.asImageBitmap()
+    }.getOrNull()
+
+    val preferred = if (remote && attachmentId != null) graph.mediaUrls.cached(attachmentId) ?: target else target
+    tryLoad(preferred)?.let { return@withContext it }
+    if (remote && attachmentId != null) {
+        // URL 过期（403/404）或加载失败：向服务端换取新的短时地址并重试
+        val fresh = graph.mediaUrls.refresh(attachmentId)
+        if (!fresh.isNullOrBlank()) {
+            tryLoad(fresh)?.let { return@withContext it }
+        }
+        if (preferred != target) {
+            tryLoad(target)?.let { return@withContext it }
+        }
     }
+    null
+}
 
 @Composable
-fun rememberMediaBitmap(path: String?, maxSize: Int = 768): ImageBitmap? {
+fun rememberMediaBitmap(path: String?, maxSize: Int = 768, attachmentId: String? = null): ImageBitmap? {
     val graph = LocalGraph.current
     val context = LocalContext.current
-    val bitmap by produceState<ImageBitmap?>(initialValue = null, path, maxSize) {
+    val reloadTick by graph.mediaReloadTick.collectAsState()
+    val bitmap by produceState<ImageBitmap?>(initialValue = null, path, maxSize, attachmentId, reloadTick) {
         val target = path?.takeIf { it.isNotBlank() } ?: return@produceState
-        value = loadMediaBitmap(context, graph, target, maxSize)
+        value = loadMediaBitmap(context, graph, target, maxSize, attachmentId)
     }
     return bitmap
 }
@@ -145,8 +171,9 @@ fun MediaImage(
     contentDescription: String? = null,
     contentScale: ContentScale = ContentScale.Crop,
     maxSize: Int = 768,
+    attachmentId: String? = null,
 ) {
-    val bitmap = rememberMediaBitmap(path, maxSize)
+    val bitmap = rememberMediaBitmap(path, maxSize, attachmentId)
     MochiProgressiveImage(
         image = bitmap,
         modifier = modifier,
@@ -492,7 +519,7 @@ fun formatBytes(bytes: Long): String {
 // ------------------------------------------------------------------ 消息展示
 
 fun messagePreviewText(message: Message): String = when (message.kind) {
-    MessageKind.Text -> message.text.replace('\n', ' ').take(60)
+    MessageKind.Text -> if (message.deleted) (if (message.deleteKind == "delete") "[消息已删除]" else "[消息已撤回]") else (ChatRecordCodec.previewTitle(message.text) ?: message.text.replace('\n', ' ').take(60))
     MessageKind.Image -> if (message.attachments.size > 1) "[图片 ×${message.attachments.size}]" else "[图片]"
     MessageKind.File -> "[文件] ${message.attachments.firstOrNull()?.name.orEmpty()}".trim()
     MessageKind.Voice -> "[语音]"

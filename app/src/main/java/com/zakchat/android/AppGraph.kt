@@ -4,6 +4,8 @@ import android.app.Application
 import coil.ImageLoader
 import com.zakchat.android.data.local.LocalStore
 import com.zakchat.android.data.media.LocalMediaRepository
+import com.zakchat.android.data.media.MediaUrlResolver
+import com.zakchat.android.data.update.AppUpdateManager
 import com.zakchat.android.data.model.Attachment
 import com.zakchat.android.data.model.Contact
 import com.zakchat.android.data.model.Conversation
@@ -18,7 +20,10 @@ import com.zakchat.android.data.remote.ZakChatApi
 import com.zakchat.android.data.repository.AuthRepository
 import com.zakchat.android.data.repository.ChatRepository
 import com.zakchat.android.data.repository.ContactRepository
+import com.zakchat.android.data.repository.AiRepository
 import com.zakchat.android.data.repository.GroupRepository
+import com.zakchat.android.data.repository.HomeDeckRepository
+import com.zakchat.android.data.repository.LocalAiRepository
 import com.zakchat.android.data.repository.LocalAuthRepository
 import com.zakchat.android.data.repository.LocalChatRepository
 import com.zakchat.android.data.repository.LocalContactRepository
@@ -42,39 +47,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-
-/** 图片编辑页的来源：聊天会话附件或朋友圈发布草稿（owner 批准的 G1 方案 C）。 */
-sealed interface EditorTarget {
-    data class Chat(val conversationId: String) : EditorTarget
-    data object Moments : EditorTarget
-}
-
-data class EditorRequest(val target: EditorTarget, val sources: List<String>)
-
-/**
- * 图片编辑会话：记录来源图（content:// 或本地路径）与目标草稿；
- * 每张编辑完成后立即追加到目标草稿（聊天附件 / 朋友圈图片），未保存的当前图片在返回时丢弃。
- */
-class EditorSession(private val graph: AppGraph) {
-    private val _request = MutableStateFlow<EditorRequest?>(null)
-    val request: StateFlow<EditorRequest?> = _request.asStateFlow()
-
-    fun start(target: EditorTarget, sources: List<String>) {
-        if (sources.isEmpty()) return
-        _request.value = EditorRequest(target, sources)
-    }
-
-    fun addResult(target: EditorTarget, attachment: Attachment) {
-        when (target) {
-            is EditorTarget.Chat -> graph.chatDrafts.add(target.conversationId, listOf(attachment))
-            EditorTarget.Moments -> graph.momentDrafts.add(listOf(attachment))
-        }
-    }
-
-    fun finish() {
-        _request.value = null
-    }
-}
 
 /** 聊天输入框待发送附件（内存草稿，发送或清空后释放）。 */
 class ChatDraftStore {
@@ -116,6 +88,14 @@ class FavoritesStore(private val store: LocalStore) {
         store.kvPut("favorites", next.joinToString("\n"))
         _ids.value = next
         return nowFavorite
+    }
+
+    fun add(key: String) {
+        val current = _ids.value
+        if (key in current) return
+        val next = current + key
+        store.kvPut("favorites", next.joinToString("\n"))
+        _ids.value = next
     }
 }
 
@@ -162,6 +142,10 @@ class AppGraph(val application: Application) {
         onSessionExpired = { scope.launch { authImpl?.expireSession() } },
     )
     val uploader = MediaUploader(api)
+    val mediaUrls = MediaUrlResolver(api, store)
+    val homeDeck = HomeDeckRepository(application, scope)
+    val ai: AiRepository = LocalAiRepository(api)
+    val appUpdate = AppUpdateManager(application, api, scope)
 
     private val chatImpl = LocalChatRepository(store, api, session, uploader, scope)
     private val virtualImpl = LocalVirtualContactRepository(store, api, session, uploader, scope)
@@ -215,7 +199,10 @@ class AppGraph(val application: Application) {
     val chatDrafts = ChatDraftStore()
     val momentDrafts = MomentDraftStore()
     val favorites = FavoritesStore(store)
-    val editor = EditorSession(this)
+
+    private val _mediaReloadTick = MutableStateFlow(0)
+    val mediaReloadTick: StateFlow<Int> = _mediaReloadTick.asStateFlow()
+    fun bumpMediaReload() { _mediaReloadTick.update { it + 1 } }
 
     private var booted = false
 
@@ -258,6 +245,8 @@ class AppGraph(val application: Application) {
         store.clearAll()
         socialImpl.clearCache()
         favorites.clearCache()
+        mediaUrls.clear()
+        ai.clearCache()
         runCatching { media.clearMedia() }
         chatImpl.reload()
         contactImpl.reload()
@@ -266,7 +255,6 @@ class AppGraph(val application: Application) {
         virtualImpl.reload()
         chatDrafts.attachments.value.keys.toList().forEach { chatDrafts.clear(it) }
         momentDrafts.clear()
-        editor.finish()
     }
 
     fun requestSync() {

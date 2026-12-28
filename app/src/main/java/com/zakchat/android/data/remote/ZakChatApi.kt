@@ -102,22 +102,38 @@ class ApiException(
             "conflict" -> "操作冲突，请刷新后重试"
             "validation_error" -> validationMessage()
             "internal_error" -> "服务端内部错误，请稍后重试"
-            "bad_request" -> "请求格式无效"
+            "bad_request" -> if (message.contains("deserialize", ignoreCase = true) || message.equals("HTTP $httpStatus", ignoreCase = true)) {
+                "请求参数格式有误，请检查后重试"
+            } else {
+                message.trim().takeIf { it.isNotBlank() && !it.equals("HTTP $httpStatus", ignoreCase = true) }
+                    ?: "请求参数格式有误，请检查后重试"
+            }
             "tool_not_allowed" -> "该工具调用未被允许"
             "distillation_not_ready" -> "蒸馏任务尚未完成"
             "run_not_finished" -> "运行尚未结束"
             "file_missing" -> "本地文件不存在，无法上传"
-            "ai_not_configured" -> "尚未配置 AI Key"
-            "ai_config_secret_not_configured" -> "服务端未配置 AI 密钥存储（ai_config_secret_not_configured）"
-            "ai_config_unreadable", "ai_config_invalid" -> "AI 配置不可用，请重新保存"
-            "llm_auth_failed" -> "API Key 无效或无权限"
-            "llm_timeout" -> "模型响应超时，请稍后重试"
-            "llm_rate_limited" -> "模型请求过于频繁，请稍后重试"
-            "llm_error" -> "模型调用失败，请稍后重试"
+            "ai_not_configured" -> "尚未保存 AI 配置，请先保存后再测试连接"
+            "ai_config_secret_not_configured" -> "服务端未配置 AI 密钥存储，暂无法保存或读取 API Key"
+            "ai_config_unreadable", "ai_config_invalid" -> "AI 配置不可用，请重新填写并保存"
+            "llm_auth_failed", "invalid_api_key", "provider_http_401", "provider_http_403" -> "API Key 无效或无权限，请检查 Key 是否正确"
+            "provider_http_400" -> "模型服务拒绝了请求（HTTP 400），请检查模型名称与 Base URL"
+            "provider_http_404" -> "模型或接口不存在（HTTP 404），请检查模型名称与 Base URL"
+            "provider_http_429", "llm_rate_limited" -> "模型请求过于频繁，请稍后重试"
+            "provider_http_error" -> "模型服务返回错误，请检查 Base URL、模型名称与 API Key"
+            "llm_timeout", "network_timeout" -> "模型响应超时，请稍后重试"
+            "llm_network", "provider_unreachable" -> "无法连接到模型服务，请检查 Base URL 或网络"
+            "llm_error" -> "模型调用失败，请检查模型名称、Base URL 与 API Key"
             "invalid_output" -> "模型输出无法解析，请重试"
             "upload_failed" -> "文件上传失败，请重试"
             "delete_not_supported" -> "服务端暂不支持删除消息"
-            else -> message.orEmpty().ifBlank { "请求失败（$code）" }
+            else -> {
+                val raw = message.trim()
+                if (raw.isBlank() || raw.equals("HTTP $httpStatus", ignoreCase = true)) {
+                    "请求失败（HTTP $httpStatus），请稍后重试"
+                } else {
+                    raw
+                }
+            }
         }
     }
 

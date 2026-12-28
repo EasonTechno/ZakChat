@@ -209,6 +209,7 @@ fun friendshipToRequest(f: Friendship, myId: String): FriendRequest {
         createdAt = f.createdAt,
         outgoing = f.isOutgoing(myId),
         userId = other.id,
+        avatarUrl = other.avatarUrl,
     )
 }
 
@@ -478,7 +479,7 @@ fun parseVirtualContact(obj: JSONObject, local: VirtualContact? = null): Virtual
     return VirtualContact(
         id = id,
         name = user?.s("display_name")?.takeIf { it.isNotBlank() } ?: local?.name.orEmpty(),
-        avatarPath = user?.so("avatar_url") ?: local?.avatarPath,
+        avatarPath = user?.so("avatar_url") ?: local?.avatarPath?.takeIf { it.startsWith("/") },
         note = local?.note.orEmpty(),
         bio = user?.s("bio") ?: local?.bio.orEmpty(),
         persona = remotePersona ?: local?.persona.orEmpty(),

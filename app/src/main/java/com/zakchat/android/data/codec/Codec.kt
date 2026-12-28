@@ -323,6 +323,7 @@ fun FriendRequest.toJson(): JSONObject = JSONObject().apply {
     put("createdAt", createdAt)
     put("outgoing", outgoing)
     put("userId", userId ?: JSONObject.NULL)
+    put("avatarUrl", avatarUrl ?: JSONObject.NULL)
 }
 
 fun JSONObject.toFriendRequest(): FriendRequest = FriendRequest(
@@ -335,6 +336,7 @@ fun JSONObject.toFriendRequest(): FriendRequest = FriendRequest(
     createdAt = lng("createdAt"),
     outgoing = bool("outgoing"),
     userId = strOrNull("userId"),
+    avatarUrl = strOrNull("avatarUrl"),
 )
 
 // ---------------------------------------------------------------- Group
@@ -395,6 +397,7 @@ fun MomentComment.toJson(): JSONObject = JSONObject().apply {
     put("replyToName", replyToName ?: JSONObject.NULL)
     put("authorId", authorId)
     put("replyToId", replyToId ?: JSONObject.NULL)
+    put("authorAvatarPath", authorAvatarPath ?: JSONObject.NULL)
 }
 
 fun JSONObject.toMomentComment(): MomentComment = MomentComment(
@@ -405,6 +408,7 @@ fun JSONObject.toMomentComment(): MomentComment = MomentComment(
     replyToName = strOrNull("replyToName"),
     authorId = str("authorId"),
     replyToId = strOrNull("replyToId"),
+    authorAvatarPath = strOrNull("authorAvatarPath"),
 )
 
 fun Moment.toJson(): JSONObject = JSONObject().apply {
@@ -541,6 +545,7 @@ fun VirtualFriendRequest.toJson(): JSONObject = JSONObject().apply {
     put("direction", direction.name)
     put("status", status.name)
     put("createdAt", createdAt)
+    put("avatarUrl", avatarUrl ?: JSONObject.NULL)
 }
 
 fun JSONObject.toVirtualFriendRequest(): VirtualFriendRequest = VirtualFriendRequest(
@@ -551,4 +556,5 @@ fun JSONObject.toVirtualFriendRequest(): VirtualFriendRequest = VirtualFriendReq
     direction = enumOr("direction", VirtualRequestDirection.Incoming),
     status = enumOr("status", FriendRequestStatus.Pending),
     createdAt = lng("createdAt"),
+    avatarUrl = strOrNull("avatarUrl"),
 )

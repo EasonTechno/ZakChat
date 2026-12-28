@@ -339,7 +339,10 @@ CREATE TABLE messages (
   mention_user_ids    uuid[] NOT NULL DEFAULT '{}',
   meta                jsonb NOT NULL DEFAULT '{}'::jsonb,
   edited_at           timestamptz,
-  deleted_at          timestamptz,                 -- 撤回
+  deleted_at          timestamptz,                 -- 撤回/删除（软墓碑）
+  delete_kind         text CHECK (delete_kind IS NULL OR delete_kind IN ('recall','delete')),
+                                                   -- 0.1.5：recall=限时撤回；delete=发送者/群主管理员删除
+  deleted_by          uuid REFERENCES users(id) ON DELETE SET NULL, -- 0.1.5：执行撤回/删除的用户
   created_at          timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT messages_conv_group_fk FOREIGN KEY (conversation_id, group_id)
     REFERENCES conversations(id, group_id),
@@ -387,7 +390,9 @@ CREATE TABLE message_attachments (
 | `source='system'` ⇒ `meta->>'event'` 属于系统事件枚举（`group_created` 等） | 域服务枚举 |
 | `seq` 分配：`UPDATE conversations SET last_seq = last_seq + 1 WHERE id=$1 RETURNING last_seq`（同事务行锁） | `zakchat-db::messages::alloc_seq` |
 | 消息发送者必须是 `conversation_members.left_at IS NULL`（系统消息除外） | API 成员校验 |
-| 撤回时：`deleted_at=now()`、`content=NULL`、删除 `message_attachments` 行；DTO 返回 `deleted=true`、`content=null`、`attachments=[]` | 撤回事务（`messages_content_shape` 已放行 `deleted_at` 非空） |
+| 撤回（`DELETE /conversations/{cid}/messages/{mid}`，发送者 120s 内或虚拟联系人创建者）与删除（`POST .../messages/{mid}/delete`，发送者随时 / 虚拟联系人创建者 / 群主或管理员）：`deleted_at=now()`、`delete_kind`（首次墓碑保留）、`deleted_by=操作者`、`content=NULL`、删除 `message_attachments` 行；DTO 返回 `deleted=true`、`content=null`、`attachments=[]`、`mentions=[]`、`meta={}`，并写入 `message.deleted` sync 事件（`payload={message, action, actor_id}`）；重复操作幂等 | 墓碑事务（`messages_content_shape` 已放行 `deleted_at` 非空）；迁移 `20261228000001_message_delete_metadata.sql` |
+| 媒体内容访问：DTO `url` 为稳定地址 `{PUBLIC_BASE_URL}/api/v1/media/{attachment_id}/content?token=HMAC(...)`（`url_expires_at=null`）；`GET .../content` 通过 `token`（能力签名）或 `Bearer`（上传者/头像/会话活跃成员/动态可见性）鉴权后由 API 流式代理 MinIO | `services::media::get_content` / `storage::ObjectStorage::get_object`（`S3_INTERNAL_ENDPOINT`） |
+| 客户端更新：服务端仅保留最新 APK（`<APP_RELEASES_DIR>/ZakChat-latest.apk` + `latest.json`），`GET /api/v1/app/latest` 返回 `{versionName, versionCode, apk_url, sha256, size, notes, published_at}`；新版本发布原子替换并删除旧包 | `services::app_release`；`infra/scripts/install-apk.sh` / `publish-apk.sh` |
 
 ### 3.4 朋友圈
 

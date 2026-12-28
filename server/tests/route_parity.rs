@@ -51,6 +51,7 @@ async fn every_openapi_operation_is_registered_and_auth_gated() {
     ("POST", "/api/v1/conversations/00000000-0000-0000-0000-000000000001/messages", false),
     ("GET", "/api/v1/conversations/00000000-0000-0000-0000-000000000001/messages/00000000-0000-0000-0000-000000000001", false),
     ("DELETE", "/api/v1/conversations/00000000-0000-0000-0000-000000000001/messages/00000000-0000-0000-0000-000000000001", false),
+    ("POST", "/api/v1/conversations/00000000-0000-0000-0000-000000000001/messages/00000000-0000-0000-0000-000000000001/delete", false),
     ("GET", "/api/v1/sync/bootstrap", false),
     ("GET", "/api/v1/sync/events?cursor=1", false),
     ("POST", "/api/v1/groups", false),
@@ -78,6 +79,7 @@ async fn every_openapi_operation_is_registered_and_auth_gated() {
     ("POST", "/api/v1/media/uploads/00000000-0000-0000-0000-000000000001/complete", false),
     ("GET", "/api/v1/media/00000000-0000-0000-0000-000000000001", false),
     ("DELETE", "/api/v1/media/00000000-0000-0000-0000-000000000001", false),
+    ("GET", "/api/v1/media/00000000-0000-0000-0000-000000000001/content", false),
     ("POST", "/api/v1/virtual-contacts", false),
     ("GET", "/api/v1/virtual-contacts/mine", false),
     ("GET", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001", false),
@@ -116,7 +118,16 @@ async fn every_openapi_operation_is_registered_and_auth_gated() {
     ("GET", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/sandbox/logs", false),
     ("POST", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/sandbox/exec", false),
     ];
-    assert_eq!(routes.len(), 104, "openapi.yaml declares 104 operations");
+    // Anonymous endpoints (no bearer required) that must reach the handler
+    // instead of being auth-gated. `GET /app/latest` returns 404 in tests
+    // because the test config points APP_RELEASES_DIR at an empty temp dir.
+    let anonymous_routes: Vec<(&str, &str, StatusCode)> =
+        vec![("GET", "/api/v1/app/latest", StatusCode::NOT_FOUND)];
+    assert_eq!(
+        routes.len() + anonymous_routes.len(),
+        107,
+        "openapi.yaml declares 107 operations"
+    );
     for (method, path, public) in routes {
         let method = Method::from_bytes(method.as_bytes()).unwrap();
         let mut builder = Request::builder().method(method).uri(path);
@@ -154,5 +165,25 @@ async fn every_openapi_operation_is_registered_and_auth_gated() {
                 "{path} must require auth, got {status}"
             );
         }
+    }
+    for (method, path, expected) in anonymous_routes {
+        let method = Method::from_bytes(method.as_bytes()).unwrap();
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("router response");
+        assert_eq!(
+            resp.status(),
+            expected,
+            "{path} must be reachable anonymously (got {})",
+            resp.status()
+        );
     }
 }

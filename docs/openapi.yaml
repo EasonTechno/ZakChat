@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ZakChat API
-  version: 0.1.3
+  version: 0.1.5
   description: |
     ZakChat REST 契约（P0）。字段名、枚举值、错误码与 `docs/spec.md`、`docs/data-model.md`、`docs/architecture.md` 保持一致。
 
@@ -16,11 +16,13 @@ info:
     - 邮箱验证码（Resend）：`POST /auth/email-code` 发送 6 位数字验证码（只存 SHA-256、10 分钟有效、单次消费、最多 5 次尝试；同邮箱 60s 冷却、每小时 ≤10 次，可选 IP 每小时 ≤30 次）。`MAIL_ENABLED=true` 时 `POST /auth/register` 必须携带 `code`（`400 code_required/code_invalid/code_expired/code_too_many_attempts`）；`MAIL_ENABLED=false` 时沿用无码注册（测试/本地兼容）。找回密码走 `/auth/password/forgot` + `/auth/password/reset`（成功后吊销全部 refresh tokens）；对不存在邮箱返回相同 202 防枚举但不发信。
     - 列表分页：`cursor`（不透明）+ `limit`；消息历史使用 `before_seq`/`after_seq` + `limit`，结果按 `seq DESC` 返回。
     - 幂等：发送消息以 `(sender_id, client_msg_id)` 幂等；重复提交返回 200（首次 201）。虚拟联系人好友申请默认创建 `pending`（201）；仅当该虚拟联系人默认策略 `auto_accept_friends=true` 时自动通过（200，`auto_accepted=true`）。
-    - 媒体：先 `POST /media/uploads` 获取预签名 PUT，直传对象存储后调用 `POST /media/uploads/{attachment_id}/complete`；附件在消息/动态 DTO 中带短时签名 `url`。
+    - 媒体：先 `POST /media/uploads` 获取预签名 PUT，直传对象存储后调用 `POST /media/uploads/{attachment_id}/complete`；消息/动态/头像 DTO 的 `url` 为**稳定、不过期**的同源内容地址（`{PUBLIC_BASE_URL}/api/v1/media/{attachment_id}/content?token=...`，`url_expires_at=null`），由服务端流式代理对象存储；`GET /media/{attachment_id}/content` 同时支持 `token`（能力签名，供图片加载器无头访问）与 `Authorization: Bearer`（按会话成员/动态可见性/头像权限校验）。同步事件与客户端缓存中不再写入会过期的预签名 URL。
     - 实时：REST 为消息真相源；实时通道（MobileIMSDK S2C）只推送 `SyncEvent` 信封唤醒客户端，客户端随后调用 `GET /sync/events?cursor=` 增量拉取。
     - 0.1.3 用户级 BYOK：`/me/ai-config` 一次配置（AES-256-GCM 加密落库，仅返回 `has_key`/`api_key_last4`），智能建议
       `POST /ai/suggestions`、虚拟联系人回复（以创建者 key 经宿主调用，沙箱不接触密钥）与七维人格蒸馏共用同一套 key。
       生产需注入私有环境变量 `AI_CONFIG_SECRET`（≥32 字符）；缺失时保存 key 返回 503 `ai_config_secret_not_configured`。
+    - 0.1.5 消息撤回/删除：`DELETE /conversations/{cid}/messages/{mid}` 为**撤回**（发送者 `MESSAGE_RECALL_WINDOW_SECS` 默认 120 秒内，或虚拟联系人创建者撤回其消息）；`POST /conversations/{cid}/messages/{mid}/delete` 为**删除**（发送者随时删除自己的消息；虚拟联系人创建者；群主/管理员可删除群内非系统消息）。两者均落软墓碑（`deleted=true`, `content=null`, `attachments=[]`, `mentions=[]`, `meta={}`），新增 `delete_kind`（`recall`|`delete`）与 `deleted_by`，向会话活跃成员写入 `message.deleted` sync 事件（payload `{message, action, actor_id}`）并实时唤醒；重复操作幂等返回 200。
+    - 0.1.5 客户端内更新：`GET /app/latest`（匿名，`Cache-Control: public, max-age=300` + `ETag`/304）返回 `{versionName, versionCode, apk_url, sha256, size, notes, published_at}`；`apk_url` 为 `{PUBLIC_BASE_URL}/downloads/zakchat/latest.apk`（同 IP HTTPS，仅保留最新 APK，支持 HEAD/Range）。
     - 0.1.3 immortal-skill 七维人格蒸馏：`closeness/initiative/stability/expressiveness/humor/boundaries/routine`（0..1）
       + `quirks/catchphrases/topics/summary`，仅读创建者 `source='impersonation'` 文字消息（不读 `ai`）；每条新消息落库后
       按联系人 15s 去抖自动重蒸馏（`trigger_source="auto"`，成功后自动 apply 到 `distilled_persona`）；无 key/失败保留旧人格并
@@ -46,13 +48,15 @@ tags:
   - name: Conversations
     description: 会话列表、会话设置、已读状态
   - name: Messages
-    description: 消息历史、发送、撤回
+    description: 消息历史、发送、撤回与删除
   - name: Groups
     description: 群组 CRUD 与成员
   - name: Moments
     description: 朋友圈发布、流、点赞、评论
   - name: Media
-    description: 媒体上传签名与附件
+    description: 媒体上传签名、稳定内容地址、附件
+  - name: App
+    description: 客户端内更新（最新 APK 元数据）
   - name: VirtualContacts
     description: 虚拟联系人 CRUD、策略、代发、记忆、蒸馏、Runs、沙箱（控制面仅创建者）
   - name: Sync
@@ -931,13 +935,13 @@ paths:
       tags: [Messages]
       operationId: recallMessage
       summary: 撤回消息
-      description: 发送者可在 120 秒内撤回自己的消息；虚拟联系人的创建者可不限时撤回其虚拟联系人发出的消息（`sender_id=contact_id`）；其他用户 403 `forbidden`。重复撤回幂等返回 200 已撤回态。
+      description: 发送者可在 120 秒（`MESSAGE_RECALL_WINDOW_SECS`）内撤回自己的消息；虚拟联系人的创建者可不限时撤回其虚拟联系人发出的消息（`sender_id=contact_id`）；其他用户 403 `forbidden`。撤回写软墓碑（`delete_kind="recall"`, `deleted_by=操作者`）并向会话活跃成员写入 `message.deleted` sync 事件（payload `{message, action:"recall", actor_id}`）；会话预览同步为 `deleted=true`。重复撤回幂等返回 200 已撤回态；超过时限需使用 `POST .../messages/{message_id}/delete`。
       parameters:
         - {$ref: '#/components/parameters/ConversationIdPath'}
         - {$ref: '#/components/parameters/MessageIdPath'}
       responses:
         '200':
-          description: 撤回后的消息（`deleted=true`, `content=null`, `attachments=[]`）
+          description: 撤回后的消息（`deleted=true`, `content=null`, `attachments=[]`, `mentions=[]`, `meta={}`, `delete_kind="recall"`）
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Message'}
@@ -945,6 +949,34 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
+
+  /api/v1/conversations/{conversation_id}/messages/{message_id}/delete:
+    post:
+      tags: [Messages]
+      operationId: deleteMessage
+      summary: 删除消息（发送者 / 虚拟联系人创建者 / 群主或管理员）
+      description: |
+        与 `DELETE /conversations/{cid}/messages/{mid}`（限时撤回）不同，删除不受时间限制：
+        - 发送者可随时删除自己的消息；
+        - 虚拟联系人的创建者可删除该虚拟联系人发出的 `impersonation`/`ai` 消息；
+        - 群聊中群主（owner）或管理员（admin）可删除群内任意非系统消息；
+        - 系统消息（`source=system`）不可删除（403 `forbidden`），其他成员删除他人消息 403 `forbidden`，非会话成员 403 `not_in_conversation`。
+
+        删除为软墓碑：`deleted=true`, `content=null`, `attachments=[]`, `mentions=[]`, `meta={}`, `delete_kind="delete"`, `deleted_by=操作者`。
+        向会话活跃成员写入 `message.deleted` sync 事件（payload `{message, action:"delete", actor_id}`）并推送实时唤醒；会话预览 `last_message.deleted=true`, `content_preview=null`, `delete_kind="delete"`。
+        重复删除（或对已撤回消息再次删除）幂等：200 返回既有墓碑并保留首次 `delete_kind`。
+      parameters:
+        - {$ref: '#/components/parameters/ConversationIdPath'}
+        - {$ref: '#/components/parameters/MessageIdPath'}
+      responses:
+        '200':
+          description: 删除后的消息墓碑
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Message'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
 
   # ───────────────────────────── Sync ─────────────────────────────
   /api/v1/sync/bootstrap:
@@ -1404,7 +1436,7 @@ paths:
             schema: {$ref: '#/components/schemas/CompleteUploadRequest'}
       responses:
         '200':
-          description: 附件已就绪（含签名 url）
+          description: 附件已就绪（含稳定的内容 url，`url_expires_at=null`）
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Attachment'}
@@ -1413,11 +1445,63 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
         '422': {$ref: '#/components/responses/ValidationError'}
+  /api/v1/media/{attachment_id}/content:
+    get:
+      tags: [Media]
+      operationId: getAttachmentContent
+      summary: 稳定媒体内容代理（token 或 Bearer）
+      description: |
+        由服务端从内部对象存储（MinIO/S3）流式代理附件字节，替代会过期的预签名 GET URL。
+        DTO 中 `url` 即该地址（含稳定 `token`），可长期缓存与写入本地数据库。
+
+        鉴权（二选一）：
+        - `token` 查询参数：`HMAC-SHA256(MEDIA_SIGNING_SECRET, "zakchat-media-content:v1:{attachment_id}")` 的 64 位十六进制稳定签名（不过期，供图片加载器无头访问）；
+        - `Authorization: Bearer <access_token>`：按原有权限模型校验（上传者本人；任意登录用户可读头像 `avatar`；消息附件要求当前为对应会话活跃成员；动态图片要求可按该动态 visibility 查看——作者本人 / 好友 / public 任意登录用户）。
+
+        未授权返回 401 `unauthorized`（无任何凭据）或 403 `forbidden`（凭据无效/无权限）；附件不存在、未完成上传或已删除返回 404 `not_found`。
+        响应头：`Content-Type`、`Content-Length`、`Content-Disposition`（图片/音频/视频 `inline`，其余 `attachment`）、`Cache-Control: private, max-age=604800, immutable`、`ETag`（sha256 或 attachment id）与 `X-Content-Type-Options: nosniff`；支持 `If-None-Match` 返回 304。支持 `HEAD`。
+      security:
+        - {}
+        - bearerAuth: []
+      parameters:
+        - {$ref: '#/components/parameters/AttachmentIdPath'}
+        - name: token
+          in: query
+          required: false
+          schema: {type: string, pattern: '^[0-9a-f]{64}$'}
+          description: 稳定媒体能力签名（DTO `url` 中已带）
+        - name: If-None-Match
+          in: header
+          required: false
+          schema: {type: string}
+      responses:
+        '200':
+          description: 附件内容字节流
+          headers:
+            Cache-Control:
+              schema: {type: string}
+            ETag:
+              schema: {type: string}
+            Content-Disposition:
+              schema: {type: string}
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '304':
+          description: ETag 命中（无响应体）
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503':
+          description: 对象存储暂不可用（`storage_unavailable`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
   /api/v1/media/{attachment_id}:
     get:
       tags: [Media]
       operationId: getAttachment
-      summary: 获取附件元数据与新的签名 url（1 小时有效）
+      summary: 获取附件元数据与稳定的内容 url（不过期）
       parameters:
         - {$ref: '#/components/parameters/AttachmentIdPath'}
       responses:
@@ -1442,6 +1526,32 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
+
+  # ───────────────────────────── App update ─────────────────────────────
+  /api/v1/app/latest:
+    get:
+      tags: [App]
+      operationId: getLatestAppRelease
+      summary: 查询最新客户端版本与 APK 下载地址（匿名）
+      description: |
+        返回服务端当前唯一保留的最新版 APK 元数据（`APP_RELEASES_DIR` 下的 `latest.json` 与 `ZakChat-latest.apk`；发布新版本时原子替换并删除旧包）。
+        匿名可访问（`security: []`）。`apk_url` 为 `{PUBLIC_BASE_URL}/downloads/zakchat/latest.apk`（同 IP HTTPS、`Content-Type: application/vnd.android.package-archive`、支持 `HEAD`/`Range`）。
+        响应带 `Cache-Control: public, max-age=300` 与 `ETag: "<sha256>"`；携带匹配的 `If-None-Match` 返回 304。尚未发布任何版本返回 404 `not_found`；元数据/APK 不一致返回 500 `internal_error`。
+      security: []
+      responses:
+        '200':
+          description: 最新版本元数据
+          headers:
+            Cache-Control:
+              schema: {type: string, example: public, max-age=300}
+            ETag:
+              schema: {type: string}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AppRelease'}
+        '304':
+          description: ETag 命中（无响应体）
+        '404': {$ref: '#/components/responses/NotFound'}
 
   # ───────────────────────────── VirtualContacts: CRUD ─────────────────────────────
   /api/v1/virtual-contacts:
@@ -2929,8 +3039,9 @@ components:
         sender_display_name: {type: [string, 'null']}
         content_type: {$ref: '#/components/schemas/MessageContentType'}
         source: {$ref: '#/components/schemas/MessageSource'}
-        content_preview: {type: [string, 'null'], description: 文本截断（≤ 100 字符）；图片/文件为占位描述；撤回为 null}
+        content_preview: {type: [string, 'null'], description: 文本截断（≤ 100 字符）；图片/文件为占位描述；撤回/删除为 null}
         deleted: {type: boolean}
+        delete_kind: {type: [string, 'null'], enum: [recall, delete, null], description: 墓碑类型（撤回/删除）；未删除为 null}
         created_at: {type: string, format: date-time}
     Conversation:
       type: object
@@ -3013,8 +3124,8 @@ components:
         size_bytes: {type: integer, format: int64}
         width: {type: [integer, 'null']}
         height: {type: [integer, 'null']}
-        url: {type: [string, 'null'], format: uri, description: 签名下载地址（1 小时有效）}
-        url_expires_at: {type: [string, 'null'], format: date-time}
+        url: {type: [string, 'null'], format: uri, description: '稳定内容地址 {PUBLIC_BASE_URL}/api/v1/media/{id}/content?token=...（不过期；服务端代理对象存储）'}
+        url_expires_at: {type: [string, 'null'], format: date-time, description: '稳定地址恒为 null（兼容保留）'}
     Message:
       type: object
       required: [id, conversation_id, seq, client_msg_id, sender, source, content_type, attachments, mentions, meta, deleted, created_at]
@@ -3050,6 +3161,8 @@ components:
         edited_at: {type: [string, 'null'], format: date-time}
         deleted: {type: boolean}
         deleted_at: {type: [string, 'null'], format: date-time}
+        delete_kind: {type: [string, 'null'], enum: [recall, delete, null], description: '墓碑类型：recall=限时撤回，delete=发送者/群主或管理员删除；未删除为 null'}
+        deleted_by: {type: [string, 'null'], format: uuid, description: 执行撤回/删除的用户 id；未删除为 null}
         created_at: {type: string, format: date-time}
     MessageListResponse:
       type: object
@@ -3189,8 +3302,8 @@ components:
       properties:
         attachment_id: {type: string, format: uuid}
         position: {type: integer, minimum: 0, maximum: 8}
-        url: {type: [string, 'null'], format: uri}
-        url_expires_at: {type: [string, 'null'], format: date-time}
+        url: {type: [string, 'null'], format: uri, description: '稳定内容地址 {PUBLIC_BASE_URL}/api/v1/media/{attachment_id}/content?token=...（不过期）'}
+        url_expires_at: {type: [string, 'null'], format: date-time, description: '稳定地址恒为 null（兼容保留）'}
         width: {type: [integer, 'null']}
         height: {type: [integer, 'null']}
     Moment:
@@ -3315,9 +3428,20 @@ components:
         width: {type: [integer, 'null']}
         height: {type: [integer, 'null']}
         status: {type: string, enum: [pending, ready, deleted]}
-        url: {type: [string, 'null'], format: uri}
-        url_expires_at: {type: [string, 'null'], format: date-time}
+        url: {type: [string, 'null'], format: uri, description: '稳定内容地址 {PUBLIC_BASE_URL}/api/v1/media/{id}/content?token=...（不过期）'}
+        url_expires_at: {type: [string, 'null'], format: date-time, description: '稳定地址恒为 null（兼容保留）'}
         created_at: {type: string, format: date-time}
+    AppRelease:
+      type: object
+      required: [versionName, versionCode, apk_url, sha256, size, notes, published_at]
+      properties:
+        versionName: {type: string, example: 0.1.5}
+        versionCode: {type: integer, format: int64, example: 6}
+        apk_url: {type: string, format: uri, description: 同 IP HTTPS 稳定下载地址（仅保留最新 APK）}
+        sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        size: {type: integer, format: int64, description: APK 字节数}
+        notes: {type: string, description: 更新说明}
+        published_at: {type: string, format: date-time}
 
     # ───────────── Virtual Contacts ─────────────
     GroupReplyMode:

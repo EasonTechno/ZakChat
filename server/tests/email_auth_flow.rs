@@ -404,10 +404,10 @@ async fn profile_completed_flow_with_avatar_url_and_avatar_attachment() {
         .await;
     assert_eq!(attached.status, StatusCode::OK, "{}", attached.body);
     assert_eq!(attached.body["profile_completed"], true);
-    assert!(attached.body["avatar_url"]
-        .as_str()
-        .unwrap()
-        .contains("X-Amz-Signature="));
+    let avatar_url = attached.body["avatar_url"].as_str().unwrap();
+    assert!(avatar_url.starts_with("http://localhost:8080/api/v1/media/"));
+    assert!(avatar_url.contains("/content?token="));
+    assert!(attached.body["avatar_url_expires_at"].is_null());
 
     // Both fields at once -> validation error; clearing via attachment null.
     let both = app

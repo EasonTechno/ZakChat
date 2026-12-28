@@ -398,8 +398,9 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 | 功能 | 接口 | 说明 |
 |---|---|---|
 | 申请上传 | `POST /api/v1/media/uploads` `{purpose, filename, mime_type, size_bytes, sha256?}` | 返回 `attachment_id`、预签名 `upload_url`（PUT，10 分钟有效）、`headers[]`、`expires_at`。 |
-| 完成上传 | `POST /api/v1/media/uploads/{attachment_id}/complete` | 服务端校验对象存在、大小与类型符合（`width/height` 可由客户端提交为展示元数据）；成功 `status='ready'`，返回附件 DTO（含签名 `url`，1 小时有效）。 |
-| 查看附件 | `GET /api/v1/media/{attachment_id}` | 仅已认证且有权访问（上传者、消息/动态可见者）返回元数据与新的签名 `url`。 |
+| 完成上传 | `POST /api/v1/media/uploads/{attachment_id}/complete` | 服务端校验对象存在、大小与类型符合（`width/height` 可由客户端提交为展示元数据）；成功 `status='ready'`，返回附件 DTO（含**稳定不过期**内容 `url`：`{PUBLIC_BASE_URL}/api/v1/media/{id}/content?token=...`，`url_expires_at=null`）。 |
+| 查看附件 | `GET /api/v1/media/{attachment_id}` | 仅上传者返回元数据与稳定内容 `url`（`url_expires_at=null`）。 |
+| 读取内容 | `GET /api/v1/media/{attachment_id}/content?token=...` | 稳定 `token` 或 `Authorization: Bearer` 鉴权（上传者 / 头像任意登录用户 / 会话活跃成员 / 动态可见者）；API 从对象存储流式代理字节，支持 ETag/304/HEAD 与长缓存头。 |
 | 删除附件 | `DELETE /api/v1/media/{attachment_id}` | 仅未绑定消息/动态的上传者；`status='deleted'` + 对象异步清理。 |
 
 ### 8.2 限制

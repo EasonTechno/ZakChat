@@ -30,7 +30,7 @@ const G_COLS: &str = "id, name, avatar_attachment_id, owner_id, announcement, ma
 const GM_COLS: &str = "group_id, user_id, role, group_nickname, invited_by, joined_at, left_at, muted_until, updated_at";
 const C_COLS: &str = "id, type AS conversation_type, group_id, direct_key, last_seq, last_message_id, last_message_at, created_at, updated_at";
 const CM_COLS: &str = "conversation_id, user_id, role, last_read_seq, cleared_before_seq, is_pinned, is_muted, joined_at, left_at, updated_at";
-const M_COLS: &str = "id, conversation_id, group_id, seq, client_msg_id, sender_id, source, actor_id, content_type, content, reply_to_message_id, mention_user_ids, meta, edited_at, deleted_at, created_at";
+const M_COLS: &str = "id, conversation_id, group_id, seq, client_msg_id, sender_id, source, actor_id, content_type, content, reply_to_message_id, mention_user_ids, meta, edited_at, deleted_at, delete_kind, deleted_by, created_at";
 const A_COLS: &str = "id, uploader_id, purpose, bucket, object_key, original_filename, mime_type, size_bytes, width, height, sha256, status, created_at, completed_at, deleted_at";
 const MO_COLS: &str = "id, author_id, content, visibility, media_count, like_count, comment_count, created_at, updated_at, deleted_at";
 const MM_COLS: &str = "id, moment_id, attachment_id, position, width, height, created_at";
@@ -970,12 +970,20 @@ impl MessageRepo for PgMessageRepo {
             .fetch_all(&self.pool)
             .await?)
     }
-    async fn recall_message(&self, id: Uuid, now: DateTime<Utc>) -> AppResult<Option<Message>> {
+    async fn recall_message(
+        &self,
+        id: Uuid,
+        delete_kind: &str,
+        deleted_by: Uuid,
+        now: DateTime<Utc>,
+    ) -> AppResult<Option<Message>> {
         let mut tx = self.pool.begin().await?;
-        let sql = format!("UPDATE messages SET deleted_at=COALESCE(deleted_at,$2), content=NULL WHERE id=$1 RETURNING {M_COLS}");
+        let sql = format!("UPDATE messages SET deleted_at=COALESCE(deleted_at,$2), delete_kind=COALESCE(delete_kind,$3), deleted_by=COALESCE(deleted_by,$4), content=NULL WHERE id=$1 RETURNING {M_COLS}");
         let row = sqlx::query_as::<_, Message>(&sql)
             .bind(id)
             .bind(now)
+            .bind(delete_kind)
+            .bind(deleted_by)
             .fetch_optional(&mut *tx)
             .await?;
         if row.is_some() {
@@ -1148,6 +1156,38 @@ impl AttachmentRepo for PgAttachmentRepo {
     }
     async fn is_linked(&self, id: Uuid) -> AppResult<bool> {
         Ok(sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM message_attachments WHERE attachment_id=$1) OR EXISTS(SELECT 1 FROM moments_media WHERE attachment_id=$1)").bind(id).fetch_one(&self.pool).await?)
+    }
+    async fn is_visible_to_user(&self, attachment_id: Uuid, user_id: Uuid) -> AppResult<bool> {
+        let visible: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM attachments a
+                WHERE a.id=$1 AND a.status='ready' AND (a.uploader_id=$2 OR a.purpose='avatar')
+             ) OR EXISTS(
+                SELECT 1 FROM message_attachments ma
+                JOIN messages m ON m.id=ma.message_id
+                JOIN conversation_members cm ON cm.conversation_id=m.conversation_id
+                WHERE ma.attachment_id=$1 AND cm.user_id=$2 AND cm.left_at IS NULL
+             ) OR EXISTS(
+                SELECT 1 FROM moments_media mm
+                JOIN moments mo ON mo.id=mm.moment_id
+                WHERE mm.attachment_id=$1 AND mo.deleted_at IS NULL AND (
+                    mo.author_id=$2 OR mo.visibility='public' OR (
+                        mo.visibility='friends' AND EXISTS (
+                            SELECT 1 FROM friendships f
+                            WHERE f.status='accepted' AND (
+                                (f.requester_id=mo.author_id AND f.addressee_id=$2)
+                                OR (f.addressee_id=mo.author_id AND f.requester_id=$2)
+                            )
+                        )
+                    )
+                )
+             )",
+        )
+        .bind(attachment_id)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(visible)
     }
 }
 

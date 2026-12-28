@@ -52,6 +52,7 @@ pub struct LastMessagePreview {
     pub source: MessageSource,
     pub content_preview: Option<String>,
     pub deleted: bool,
+    pub delete_kind: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 

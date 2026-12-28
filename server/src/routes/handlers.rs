@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
+};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
@@ -54,7 +56,7 @@ use crate::services::email_code::{
 };
 use crate::services::user::{self, ChangePasswordRequest, UpdateDeviceRequest, UpdateMeRequest};
 use crate::services::{
-    auth as auth_service, conversation, friend, group, media, message, moment, sync,
+    app_release, auth as auth_service, conversation, friend, group, media, message, moment, sync,
     virtual_contact, workspace,
 };
 use crate::state::AppState;
@@ -542,6 +544,15 @@ pub async fn recall_message(
         message::recall_message(&state, &auth.user, conversation_id, message_id).await?,
     ))
 }
+pub async fn delete_message(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((conversation_id, message_id)): ApiPath<(Uuid, Uuid)>,
+) -> AppResult<Json<MessageView>> {
+    Ok(Json(
+        message::delete_message(&state, &auth.user, conversation_id, message_id).await?,
+    ))
+}
 
 // ---------------------------------------------------------------------------
 // Sync
@@ -748,6 +759,124 @@ pub async fn delete_moment_comment(
 // ---------------------------------------------------------------------------
 // Media
 // ---------------------------------------------------------------------------
+#[derive(Debug, Deserialize, Default)]
+pub struct MediaContentQuery {
+    pub token: Option<String>,
+}
+
+fn content_disposition(attachment: &crate::models::attachment::Attachment) -> String {
+    let inline = attachment.mime_type.starts_with("image/")
+        || attachment.mime_type.starts_with("video/")
+        || attachment.mime_type.starts_with("audio/");
+    let kind = if inline { "inline" } else { "attachment" };
+    let fallback: String = attachment
+        .original_filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded = percent_encoding::utf8_percent_encode(
+        &attachment.original_filename,
+        percent_encoding::NON_ALPHANUMERIC,
+    );
+    format!("{kind}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+/// Streams attachment bytes from the internal object store through a stable
+/// `/api/v1/media/{attachment_id}/content?token=...` URL (or Bearer auth).
+pub async fn get_attachment_content(
+    State(state): State<Arc<AppState>>,
+    ApiPath(attachment_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<MediaContentQuery>,
+    headers: HeaderMap,
+) -> AppResult<Response> {
+    let caller = match crate::auth::extractor::bearer_token(&headers) {
+        Some(token) => crate::auth::extractor::authenticate_token(&state, &token)
+            .await
+            .ok()
+            .map(|auth| auth.user),
+        None => None,
+    };
+    let if_none_match = headers
+        .get(IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok());
+    let content = media::get_content(
+        &state,
+        caller.as_ref(),
+        attachment_id,
+        q.token.as_deref(),
+        if_none_match,
+    )
+    .await?;
+    let mut builder = Response::builder()
+        .header(CACHE_CONTROL, "private, max-age=604800, immutable")
+        .header(ETAG, content.etag.clone())
+        .header("x-content-type-options", "nosniff");
+    if content.not_modified {
+        builder = builder.status(StatusCode::NOT_MODIFIED);
+        return builder
+            .body(Body::empty())
+            .map_err(|err| AppError::internal(anyhow::anyhow!("build media response: {err}")));
+    }
+    let body = content
+        .body
+        .ok_or_else(|| AppError::internal(anyhow::anyhow!("media body missing")))?;
+    let attachment = &content.attachment;
+    let length = body
+        .content_length
+        .unwrap_or_else(|| attachment.size_bytes.max(0) as u64);
+    builder = builder
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, attachment.mime_type.clone())
+        .header(CONTENT_LENGTH, length.to_string())
+        .header(CONTENT_DISPOSITION, content_disposition(attachment));
+    builder
+        .body(Body::from_stream(body.stream))
+        .map_err(|err| AppError::internal(anyhow::anyhow!("build media response: {err}")))
+}
+
+pub async fn latest_app_release(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> AppResult<Response> {
+    let view = app_release::latest_view(&state)?;
+    let etag = format!("\"{}\"", view.sha256);
+    let cache = app_release::RELEASE_CACHE_CONTROL;
+    if let Some(inm) = headers
+        .get(IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+    {
+        let matches = inm.split(',').any(|candidate| {
+            let value = candidate.trim().trim_start_matches("W/").trim();
+            value == "*" || value == etag
+        });
+        if matches {
+            return Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(CACHE_CONTROL, cache)
+                .header(ETAG, etag)
+                .body(Body::empty())
+                .map_err(|err| {
+                    AppError::internal(anyhow::anyhow!("build app release response: {err}"))
+                });
+        }
+    }
+    let body = serde_json::to_vec(&view)
+        .map_err(|err| AppError::internal(anyhow::anyhow!("serialize app release: {err}")))?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/json")
+        .header(CACHE_CONTROL, cache)
+        .header(ETAG, etag)
+        .body(Body::from(body))
+        .map_err(|err| AppError::internal(anyhow::anyhow!("build app release response: {err}")))
+}
+
 pub async fn create_upload(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,

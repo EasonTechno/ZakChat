@@ -247,3 +247,94 @@ sudo sh -c 'cd /opt/zakchat && docker compose up -d --remove-orphans --pull neve
 
 回滚后旧的 `api`（`APP_ROLE=all`、`SANDBOX_RUNNER=stub`、BYOK 回复）恢复；`worker`/`sandbox-gateway` 被 `--remove-orphans` 移除，
 `/opt/zakchat/workspaces` 与新增 env 文件保留可手动删除。DB 迁移 `20261227000001` 已由 0.1.3 应用，0.1.3 镜像兼容。
+
+## 8. 0.1.5 生产增量：稳定媒体代理、消息删除、客户端内更新
+
+### 8.1 生产环境变量（api.env 增量，保留既有全部密钥）
+
+```sh
+# 仅新增以下非敏感项 / 可选密钥（不要覆盖现有 JWT_SECRET / AI_CONFIG_SECRET / S3_* 等）
+PUBLIC_BASE_URL=https://82.156.99.214
+S3_INTERNAL_ENDPOINT=http://minio:9000
+APP_RELEASES_DIR=/opt/zakchat/releases
+# MEDIA_SIGNING_SECRET 可选：不设时由 JWT_SECRET 域分离派生（api 重启后稳定）
+```
+- `api` 容器需挂载发布目录（只读）并在 compose 增加 env：
+  ```yaml
+  # compose.yaml -> services.api
+  environment:
+    PUBLIC_BASE_URL: https://82.156.99.214
+    S3_INTERNAL_ENDPOINT: http://minio:9000
+    APP_RELEASES_DIR: /opt/zakchat/releases
+  volumes:
+    - './api.env:/app/.env:ro'
+    - './workspaces:/opt/zakchat/workspaces'
+    - './releases:/opt/zakchat/releases:ro'
+  ```
+  若继续用 env_file 注入，需同时把三项写入 api.env 并增加 volumes 行。
+- 迁移：0.1.5 新增 `server/migrations/20261228000001_message_delete_metadata.sql`（`messages.delete_kind/deleted_by`）。生产 `DATABASE_AUTO_MIGRATE=false`，显式执行一次：
+  ```sh
+  sudo sh -c 'cd /opt/zakchat && docker compose run --rm --entrypoint /usr/local/bin/zakchat-server api --migrate'
+  # 需使用迁移角色连接串（migrate.env / zc_migrator）；若 compose 无 migrate 入口可用：
+  # docker run --rm --env-file /opt/zakchat/migrate.env --network zakchat_private zakchat-local:<tag> --migrate
+  ```
+
+### 8.2 Nginx：同 IP 443 下载最新 APK
+
+在 `sites-enabled/zz-zakchat.conf` 的 443 server 内（`/api/v1/` 附近）加入：
+
+```nginx
+    location = /downloads/zakchat/latest.apk {
+        limit_except GET HEAD { deny all; }
+        alias /opt/zakchat/releases/ZakChat-latest.apk;
+        default_type application/vnd.android.package-archive;
+        add_header X-Content-Type-Options nosniff always;
+        add_header Cache-Control "public, max-age=300" always;
+        # Nginx 静态文件自动提供 Content-Length / Accept-Ranges / HEAD / Range
+    }
+    location ^~ /downloads/zakchat/ { return 404; }
+```
+80 端口 server 内可加 `location ^~ /downloads/ { return 404; }`（仅 HTTPS 下载）。改完执行 `sudo nginx -t && sudo systemctl reload nginx`。
+`/api/v1/media/{id}/content` 走现有 `location /api/v1/` 反代即可（无需额外 Nginx 配置）；图片/文件字节由 API 从 `http://minio:9000` 内部流式转发。
+
+可选：为媒体代理关闭响应缓冲（大文件更平滑）：
+```nginx
+    location ^~ /api/v1/media/ {
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_pass http://127.0.0.1:19080;
+    }
+```
+
+### 8.3 发布最新 APK（只保留最新一个版本）
+
+```sh
+# 首次基线（当前最新 0.1.5，versionName=0.1.5 / versionCode=6）
+infra/scripts/publish-apk.sh ~/orca-artifacts/zakchat-release/ZakChat-0.1.5-release.apk \
+  --notes "ZakChat 0.1.5 更新"
+
+# 0.1.6 出包后替换最新版（旧 APK 会在服务器 /opt/zakchat/releases 被删除）
+infra/scripts/publish-apk.sh ~/orca-artifacts/zakchat-release/ZakChat-0.1.6-release.apk \
+  --notes "0.1.6 更新说明"
+```
+脚本行为：`apkanalyzer` 读取 `versionName/versionCode`（或用 `--version-name/--version-code` 覆盖）→ 计算 sha256/size → scp 到服务器临时目录 → `sudo bash install-apk.sh` 校验 sha256/size 后**原子替换** `ZakChat-latest.apk` 与 `latest.json` 并删除其他 `*.apk` → 公网校验 `GET /api/v1/app/latest` 与下载 `apk_url` 的大小/SHA-256。
+- 回滚：用上一版 APK 文件重新执行 `publish-apk.sh`（服务端不保留历史包，属有意设计）；本地自测 `bash infra/scripts/test-release-install.sh`。
+- 校验：`curl -s https://82.156.99.214/api/v1/app/latest | python3 -m json.tool`；`curl -sI https://82.156.99.214/downloads/zakchat/latest.apk`（应含 `Content-Type: application/vnd.android.package-archive` 与 `Content-Length`）。
+
+### 8.4 0.1.5 部署与备份步骤（沿用 §7.2–7.5）
+
+```sh
+TS=$(date -u +%Y%m%dT%H%M%SZ); D=/opt/zakchat/backup/pre-015-$TS
+sudo install -d -m 700 -o root -g root "$D"
+sudo cp -a /opt/zakchat/compose.yaml /opt/zakchat/api.env /opt/zakchat/worker.env /opt/zakchat/gateway.env "$D/"
+sudo cp -a /etc/nginx/sites-enabled/zz-zakchat.conf "$D/"
+sudo sh -c "cd /opt/zakchat && docker compose exec -T db pg_dump -U postgres zakchat | gzip > $D/zakchat-db.sql.gz"
+# 构建/传输 zakchat-local:0.1.5-fix（见 §7.1 buildx 命令，替换 tag）后：
+sudo docker load -i /tmp/zakchat-local-0.1.5-fix.tar.gz
+# 更新 compose 中 api/worker/sandbox-gateway image 为 zakchat-local:0.1.5-fix
+# 更新 api.env（§8.1）、compose 挂载 releases（§8.1）、Nginx（§8.2）
+sudo mkdir -p /opt/zakchat/releases && sudo chmod 755 /opt/zakchat/releases
+sudo sh -c 'cd /opt/zakchat && docker compose up -d --pull never --remove-orphans'
+sudo sh -c 'cd /opt/zakchat && docker compose ps && docker compose logs --tail=50 api'
+curl -fsS https://82.156.99.214/healthz && curl -fsS https://82.156.99.214/readyz
+```

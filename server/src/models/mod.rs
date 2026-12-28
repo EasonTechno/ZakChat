@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod app_release;
 pub mod attachment;
 pub mod conversation;
 pub mod email_code;

@@ -59,10 +59,10 @@ async fn publish_feed_visibility_media_and_validation() {
     assert_eq!(media[0]["attachment_id"], img1);
     assert_eq!(media[0]["position"], 0);
     assert_eq!(media[0]["width"], 640);
-    assert!(media[0]["url"]
-        .as_str()
-        .unwrap()
-        .contains("X-Amz-Signature="));
+    let moment_url = media[0]["url"].as_str().unwrap();
+    assert!(moment_url.starts_with("http://localhost:8080/api/v1/media/"));
+    assert!(moment_url.contains("/content?token="));
+    assert!(media[0]["url_expires_at"].is_null());
     assert_eq!(media[1]["position"], 1);
     // Default visibility is friends.
     let default_vis = post_moment(&app, &alice.token, json!({"content": "default vis"})).await;

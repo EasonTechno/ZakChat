@@ -102,7 +102,11 @@ pub async fn build_message_views(
                 by_message.get(&m.id).cloned().unwrap_or_default()
             },
             reply_to_message_id: m.reply_to_message_id,
-            mentions: m.mention_user_ids.clone(),
+            mentions: if deleted {
+                Vec::new()
+            } else {
+                m.mention_user_ids.clone()
+            },
             meta: if deleted {
                 serde_json::json!({})
             } else {
@@ -111,6 +115,8 @@ pub async fn build_message_views(
             edited_at: m.edited_at,
             deleted,
             deleted_at: m.deleted_at,
+            delete_kind: m.delete_kind.clone(),
+            deleted_by: m.deleted_by,
             created_at: m.created_at,
         });
     }
@@ -280,6 +286,8 @@ pub async fn persist_outgoing(
         meta: input.meta,
         edited_at: None,
         deleted_at: None,
+        delete_kind: None,
+        deleted_by: None,
         created_at: input.now,
     };
     let attachment_ids: Vec<Uuid> = attachments.iter().map(|a| a.id).collect();
@@ -717,22 +725,134 @@ pub async fn recall_message(
             "只有发送者（或虚拟联系人创建者）可以撤回该消息",
         ));
     }
-    let Some(recalled) = state.repos.messages.recall_message(message.id, now).await? else {
+    tombstone_and_publish(state, caller, conversation_id, message, "recall", now).await
+}
+
+/// Deletes a message (any time, unlike the time-limited recall):
+/// - the sender can delete their own message;
+/// - the virtual contact's creator can delete messages sent by that contact;
+/// - group owners/admins can delete any non-system message in their group.
+///
+/// The message becomes a tombstone visible to both sides and all devices via
+/// `message.deleted` sync events (payload includes `action: "delete"`).
+pub async fn delete_message(
+    state: &AppState,
+    caller: &User,
+    conversation_id: Uuid,
+    message_id: Uuid,
+) -> AppResult<MessageView> {
+    let Some(conversation) = state
+        .repos
+        .conversations
+        .find_conversation(conversation_id)
+        .await?
+    else {
         return Err(AppError::not_found());
     };
-    let view = build_message_view(state, &recalled).await?;
+    let Some(member) = state
+        .repos
+        .conversations
+        .find_member(conversation_id, caller.id)
+        .await?
+    else {
+        return Err(AppError::forbidden("not_in_conversation", "不是该会话成员"));
+    };
+    if member.left_at.is_some() {
+        return Err(AppError::forbidden("not_in_conversation", "不是该会话成员"));
+    }
+    let Some(message) = state
+        .repos
+        .messages
+        .find_message(message_id)
+        .await?
+        .filter(|m| m.conversation_id == conversation_id)
+    else {
+        return Err(AppError::not_found());
+    };
+    if message.deleted_at.is_some() {
+        return build_message_view(state, &message).await;
+    }
+    if message.source == MessageSource::System {
+        return Err(AppError::forbidden("forbidden", "系统消息不能删除"));
+    }
+    let mut allowed = message.sender_id == Some(caller.id);
+    if !allowed {
+        if let Some(sender_id) = message.sender_id {
+            if matches!(
+                message.source,
+                MessageSource::Impersonation | MessageSource::Ai
+            ) {
+                if let Some((vuser, _vc)) = state
+                    .repos
+                    .virtual_contacts
+                    .find_virtual_contact(sender_id)
+                    .await?
+                {
+                    if vuser.owner_id == Some(caller.id) {
+                        allowed = true;
+                    }
+                }
+            }
+        }
+    }
+    if !allowed && conversation.conversation_type == ConversationType::Group {
+        if let Some(group_id) = conversation.group_id {
+            if let Some(gm) = state.repos.groups.find_member(group_id, caller.id).await? {
+                if gm.left_at.is_none()
+                    && matches!(
+                        gm.role,
+                        crate::models::group::GroupRole::Owner
+                            | crate::models::group::GroupRole::Admin
+                    )
+                {
+                    allowed = true;
+                }
+            }
+        }
+    }
+    if !allowed {
+        return Err(AppError::forbidden(
+            "forbidden",
+            "只有发送者、群主/管理员或虚拟联系人创建者可以删除该消息",
+        ));
+    }
+    let now = Utc::now();
+    tombstone_and_publish(state, caller, conversation_id, message, "delete", now).await
+}
+
+async fn tombstone_and_publish(
+    state: &AppState,
+    caller: &User,
+    conversation_id: Uuid,
+    message: Message,
+    kind: &'static str,
+    now: DateTime<Utc>,
+) -> AppResult<MessageView> {
+    let Some(tombstoned) = state
+        .repos
+        .messages
+        .recall_message(message.id, kind, caller.id, now)
+        .await?
+    else {
+        return Err(AppError::not_found());
+    };
+    let view = build_message_view(state, &tombstoned).await?;
     let active_members = state
         .repos
         .conversations
         .list_members(conversation_id, true)
         .await?;
     let recipients: Vec<Uuid> = active_members.iter().map(|m| m.user_id).collect();
-    let payload = serde_json::json!({ "message": view });
+    let payload = serde_json::json!({
+        "message": view,
+        "action": kind,
+        "actor_id": caller.id,
+    });
     let event = make_sync_event(
         recipients.clone(),
         "message.deleted",
         "message",
-        Some(recalled.id),
+        Some(tombstoned.id),
         Some(conversation_id),
         payload.clone(),
     );

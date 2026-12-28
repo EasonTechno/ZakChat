@@ -293,8 +293,16 @@ pub trait MessageRepo: Send + Sync {
         after_seq: i64,
         limit: i64,
     ) -> AppResult<Vec<Message>>;
-    /// Soft recall: sets deleted_at, clears content, removes attachment links.
-    async fn recall_message(&self, id: Uuid, now: DateTime<Utc>) -> AppResult<Option<Message>>;
+    /// Soft tombstone for recall/delete: sets `deleted_at`, `delete_kind`
+    /// (`recall` | `delete`), `deleted_by`, clears content and removes
+    /// attachment links. Idempotent (first tombstone wins).
+    async fn recall_message(
+        &self,
+        id: Uuid,
+        delete_kind: &str,
+        deleted_by: Uuid,
+        now: DateTime<Utc>,
+    ) -> AppResult<Option<Message>>;
     async fn list_message_attachments(
         &self,
         message_ids: &[Uuid],
@@ -330,6 +338,11 @@ pub trait AttachmentRepo: Send + Sync {
     ) -> AppResult<Option<Attachment>>;
     async fn mark_deleted(&self, id: Uuid, now: DateTime<Utc>) -> AppResult<Option<Attachment>>;
     async fn is_linked(&self, id: Uuid) -> AppResult<bool>;
+    /// Whether `user_id` may read this attachment's bytes through the media
+    /// content proxy: uploader, avatar (any signed-in user), an active member
+    /// of a conversation containing it, or a viewer allowed to see the moment
+    /// that references it.
+    async fn is_visible_to_user(&self, attachment_id: Uuid, user_id: Uuid) -> AppResult<bool>;
 }
 
 #[async_trait]

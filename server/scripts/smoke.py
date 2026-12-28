@@ -61,7 +61,12 @@ hist=req_json('GET',f'/api/v1/conversations/{cid}/messages?limit=2',bt,None,200)
 hist2=req_json('GET',f'/api/v1/conversations/{cid}/messages?limit=2&before_seq={hist["next_before_seq"]}',bt,None,200); expect(hist2['items'][0]['seq']==2,'pagination page2',hist2)
 rd=req_json('POST',f'/api/v1/conversations/{cid}/read',bt,{'seq':4},200); expect(any(m['user_id']==bob['user']['id'] and m['last_read_seq']==4 for m in rd['members']),'read state',rd)
 # recall
-rec=req_json('DELETE',f'/api/v1/conversations/{cid}/messages/{m1["id"]}',at,None,200); expect(rec['deleted'] and rec['content'] is None,'recall',rec)
+rec=req_json('DELETE',f'/api/v1/conversations/{cid}/messages/{m1["id"]}',at,None,200); expect(rec['deleted'] and rec['content'] is None and rec.get('delete_kind')=='recall' and rec.get('deleted_by')==alice['user']['id'],'recall',rec)
+# delete (new, any time; sender only)
+m5=req_json('POST',f'/api/v1/conversations/{cid}/messages',at,{'client_msg_id':str(uuid.uuid4()),'content_type':'text','content':'to delete'},201)
+s,b,_=call('POST',f'/api/v1/conversations/{cid}/messages/{m5["id"]}/delete',bt); expect(s==403,'peer cannot delete',(s,b))
+m5d=req_json('POST',f'/api/v1/conversations/{cid}/messages/{m5["id"]}/delete',at,None,200); expect(m5d['deleted'] and m5d['content'] is None and m5d.get('delete_kind')=='delete' and m5d.get('deleted_by')==alice['user']['id'],'delete',m5d)
+m5d2=req_json('POST',f'/api/v1/conversations/{cid}/messages/{m5["id"]}/delete',at,None,200); expect(m5d2['deleted_at']==m5d['deleted_at'],'delete idempotent',m5d2)
 # media upload -> PUT to MinIO -> complete -> send image
 up=req_json('POST','/api/v1/media/uploads',at,{'purpose':'chat_image','filename':'cat.png','mime_type':'image/png','size_bytes':11},201)
 put_req=urllib.request.Request(up['upload_url'], data=b'hello-minio', headers={'Content-Type':'image/png'}, method='PUT')
@@ -70,9 +75,17 @@ with urllib.request.urlopen(put_req, timeout=15) as r:
 comp=req_json('POST',f'/api/v1/media/uploads/{up["attachment_id"]}/complete',at,{'width':10,'height':10},200); expect(comp['status']=='ready' and comp['url'],'complete upload',comp)
 img_msg=req_json('POST',f'/api/v1/conversations/{cid}/messages',at,{'client_msg_id':str(uuid.uuid4()),'content_type':'image','attachment_ids':[up['attachment_id']]},201)
 url=img_msg['attachments'][0]['url']
-with urllib.request.urlopen(url, timeout=15) as r:
-    data=r.read(); expect(data==b'hello-minio','minio GET content',data)
-print('PASS media presign PUT/GET via MinIO')
+expect(url.startswith(BASE+'/api/v1/media/') and '/content?token=' in url,'stable content url',url)
+for _ in range(2):
+    with urllib.request.urlopen(url, timeout=15) as r:
+        data=r.read(); expect(data==b'hello-minio','minio GET content',data)
+# anonymous without token denied
+try:
+    urllib.request.urlopen(BASE+f'/api/v1/media/{up["attachment_id"]}/content', timeout=15)
+    expect(False,'anonymous content must be denied')
+except urllib.error.HTTPError as e:
+    expect(e.code==401,'anonymous content 401',e.code)
+print('PASS media presign PUT + stable content proxy via MinIO')
 # moments
 mi=req_json('POST','/api/v1/media/uploads',at,{'purpose':'moment_image','filename':'m.png','mime_type':'image/png','size_bytes':5},201); req_json('POST',f'/api/v1/media/uploads/{mi["attachment_id"]}/complete',at,{},200)
 mo=req_json('POST','/api/v1/moments',at,{'content':'pg moment','visibility':'friends','media':[{'attachment_id':mi['attachment_id'],'width':5,'height':5}]},201)

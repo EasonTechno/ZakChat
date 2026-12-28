@@ -130,6 +130,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/conversations/{conversation_id}/messages/{message_id}",
             get(handlers::get_message).delete(handlers::recall_message),
         )
+        .route(
+            "/conversations/{conversation_id}/messages/{message_id}/delete",
+            post(handlers::delete_message),
+        )
         // Sync
         .route("/sync/bootstrap", get(handlers::sync_bootstrap))
         .route("/sync/events", get(handlers::sync_events))
@@ -186,6 +190,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/media/{attachment_id}",
             get(handlers::get_attachment).delete(handlers::delete_attachment),
         )
+        .route(
+            "/media/{attachment_id}/content",
+            get(handlers::get_attachment_content),
+        )
+        // In-app update metadata (anonymous; served by Nginx /downloads/zakchat/latest.apk)
+        .route("/app/latest", get(handlers::latest_app_release))
         // Virtual contacts (control plane: owner only)
         .route("/virtual-contacts", post(handlers::create_virtual_contact))
         .route(

@@ -374,6 +374,8 @@ mod tests {
             meta: serde_json::json!({}),
             edited_at: None,
             deleted_at: None,
+            delete_kind: None,
+            deleted_by: None,
             created_at: now,
         };
         let out = ExtractivePersonaDistiller.distill(&DistillInput {

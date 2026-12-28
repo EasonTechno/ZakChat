@@ -1058,13 +1058,21 @@ impl MessageRepo for MemoryMessageRepo {
             Ok(items)
         })
     }
-    async fn recall_message(&self, id: Uuid, now: DateTime<Utc>) -> AppResult<Option<Message>> {
+    async fn recall_message(
+        &self,
+        id: Uuid,
+        delete_kind: &str,
+        deleted_by: Uuid,
+        now: DateTime<Utc>,
+    ) -> AppResult<Option<Message>> {
         self.0.with(|db| {
             let Some(m) = db.messages.iter_mut().find(|m| m.id == id) else {
                 return Ok(None);
             };
             if m.deleted_at.is_none() {
                 m.deleted_at = Some(now);
+                m.delete_kind = Some(delete_kind.to_string());
+                m.deleted_by = Some(deleted_by);
                 m.content = None;
                 db.message_attachments.retain(|(mid, _, _)| *mid != id);
             }
@@ -1250,6 +1258,55 @@ impl AttachmentRepo for MemoryAttachmentRepo {
         self.0.with(|db| {
             Ok(db.message_attachments.iter().any(|(_, aid, _)| *aid == id)
                 || db.moments_media.iter().any(|m| m.attachment_id == id))
+        })
+    }
+    async fn is_visible_to_user(&self, attachment_id: Uuid, user_id: Uuid) -> AppResult<bool> {
+        self.0.with(|db| {
+            use crate::models::attachment::AttachmentStatus;
+            let Some(att) = db.attachments.iter().find(|a| a.id == attachment_id) else {
+                return Ok(false);
+            };
+            if att.status != AttachmentStatus::Ready {
+                return Ok(false);
+            }
+            if att.uploader_id == user_id
+                || att.purpose == crate::models::attachment::AttachmentPurpose::Avatar
+            {
+                return Ok(true);
+            }
+            let in_conversation = db.message_attachments.iter().any(|(mid, aid, _)| {
+                *aid == attachment_id
+                    && db.messages.iter().any(|m| {
+                        m.id == *mid && {
+                            db.conversation_members.iter().any(|cm| {
+                                cm.conversation_id == m.conversation_id
+                                    && cm.user_id == user_id
+                                    && cm.left_at.is_none()
+                            })
+                        }
+                    })
+            });
+            if in_conversation {
+                return Ok(true);
+            }
+            let in_moment = db.moments_media.iter().any(|mm| {
+                mm.attachment_id == attachment_id
+                    && db.moments.iter().any(|mo| {
+                        mo.id == mm.moment_id
+                            && mo.deleted_at.is_none()
+                            && (mo.author_id == user_id
+                                || mo.visibility == MomentVisibility::Public
+                                || (mo.visibility == MomentVisibility::Friends
+                                    && db.friendships.iter().any(|f| {
+                                        f.status == FriendshipStatus::Accepted
+                                            && ((f.requester_id == mo.author_id
+                                                && f.addressee_id == user_id)
+                                                || (f.addressee_id == mo.author_id
+                                                    && f.requester_id == user_id))
+                                    })))
+                    })
+            });
+            Ok(in_moment)
         })
     }
 }

@@ -67,6 +67,7 @@ async fn build_preview(state: &AppState, message: &Message) -> AppResult<LastMes
         source: message.source,
         content_preview: preview,
         deleted,
+        delete_kind: message.delete_kind.clone(),
         created_at: message.created_at,
     })
 }

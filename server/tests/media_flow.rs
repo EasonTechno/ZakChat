@@ -107,11 +107,10 @@ async fn upload_lifecycle_permissions_and_limits() {
     assert_eq!(complete.body["status"], "ready");
     assert_eq!(complete.body["width"], 640);
     assert_eq!(complete.body["height"], 480);
-    assert!(complete.body["url"]
-        .as_str()
-        .unwrap()
-        .contains("X-Amz-Signature="));
-    assert!(complete.body["url_expires_at"].is_string());
+    let content_url = complete.body["url"].as_str().unwrap();
+    assert!(content_url.starts_with("http://localhost:8080/api/v1/media/"));
+    assert!(content_url.contains("/content?token="));
+    assert!(complete.body["url_expires_at"].is_null());
     let complete_again = app
         .post(
             &format!("/api/v1/media/uploads/{attachment_id}/complete"),

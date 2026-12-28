@@ -1,6 +1,7 @@
 //! Business services and shared helpers.
 
 pub mod ai;
+pub mod app_release;
 pub mod auth;
 pub mod conversation;
 pub mod email_code;
@@ -111,6 +112,46 @@ pub fn default_policy_values(policies: &[VirtualContactPolicy]) -> PolicyValues 
     }
 }
 
+/// Stable (non-expiring) capability token for `/api/v1/media/{id}/content`.
+/// Derived from `MEDIA_SIGNING_SECRET` (or a domain-separated `JWT_SECRET`
+/// fallback), so the URL can be cached in sync payloads and client databases
+/// without ever expiring.
+pub fn media_content_token(state: &AppState, attachment_id: Uuid) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = HmacSha256::new_from_slice(state.config.media_signing_secret.as_bytes())
+        .expect("HMAC accepts any key length");
+    mac.update(format!("zakchat-media-content:v1:{attachment_id}").as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+pub fn verify_media_content_token(state: &AppState, attachment_id: Uuid, token: &str) -> bool {
+    let expected = media_content_token(state, attachment_id);
+    let a = expected.as_bytes();
+    let b = token.trim().as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn media_content_url(state: &AppState, attachment_id: Uuid) -> String {
+    let token = media_content_token(state, attachment_id);
+    format!(
+        "{}/api/v1/media/{}/content?token={}",
+        state.config.public_base_url.trim_end_matches('/'),
+        attachment_id,
+        token
+    )
+}
+
+/// Attachment DTO URL: a stable same-origin content URL proxied by the API.
+/// `url_expires_at` is always `None` (kept in the contract for compatibility).
 pub fn sign_attachment(
     state: &AppState,
     attachment: &Attachment,
@@ -118,20 +159,7 @@ pub fn sign_attachment(
     if attachment.status != AttachmentStatus::Ready {
         return (None, None);
     }
-    match state.storage.presign_get(
-        &attachment.bucket,
-        &attachment.object_key,
-        state.config.s3.signed_url_ttl_secs,
-    ) {
-        Ok(req) => (
-            Some(req.url),
-            Some(Utc::now() + chrono::Duration::seconds(req.expires_in_secs as i64)),
-        ),
-        Err(err) => {
-            tracing::warn!(error = %err, attachment_id = %attachment.id, "failed to sign attachment url");
-            (None, None)
-        }
-    }
+    (Some(media_content_url(state, attachment.id)), None)
 }
 
 pub async fn user_summaries(

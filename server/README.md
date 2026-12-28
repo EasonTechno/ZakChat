@@ -16,13 +16,34 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
 - `migrations/20261226000004_email_codes.sql`：邮箱验证码表 `email_codes` + `email_code_purpose` ENUM（`register` / `reset_password`）与查询/限流索引；只存 SHA-256，无明文验证码
 - `migrations/20261226000005_zak_id_and_vc_auto_accept.sql`（0.1.2）：`users.rain_id`→`users.zak_id`（列/约束/索引重命名，DO 块兼容已有库）；`virtual_contact_policies.auto_accept_friends boolean`（default 行默认 false）与 CHECK 约束
 - `migrations/20261227000001_ai_byok_and_persona.sql`（0.1.3）：`user_ai_settings`（用户级 BYOK，AES-256-GCM 密文 key）、`persona_distillations` 扩展（`trigger_source/provider/model/attempt_count`）、`vc_persona_distill_jobs`（自动重蒸馏 15s 去抖队列）
+- `migrations/20261228000001_message_delete_metadata.sql`（0.1.5）：`messages.delete_kind`（`recall`/`delete`）与 `messages.deleted_by`（操作者）及索引；历史已撤回行回填 `delete_kind='recall'`
 - `models/`、`repos/`（`traits.rs` + `pg.rs` + `memory.rs`：生产 PostgreSQL，测试同构内存实现）
 - `services/`：auth/user/friend/conversation/message/group/moment/media/virtual_contact/sync/reply/pi/pi_cli/sandbox/sandbox_docker/sandbox_proxy/sandbox_token/vc_queue/mail（Resend）/email_code（验证码/找回密码）/**ai（BYOK 加密配置 + 统一 LLM 客户端 + 智能建议 + BYOK 回复引擎）**/**persona（immortal-skill 七维人格蒸馏与去抖调度）**
 - `gateway/`：宿主 `sandbox-gateway`（`mod.rs` HTTP 端点 + `proxy.rs` 白名单正向代理）
 - `realtime/`：`RealtimeTransport`（`HubTransport` WS 开发通道；`SidecarTransport` MobileIMSDK `/internal/push` + `/internal/kick`）
 - `workers/`：`ReplyWorker`（防抖合并/串行/幂等/策略复查/退避重试/工具记忆）、`DistillationWorker`（异步人格蒸馏）、空闲沙箱回收
 - `storage/`：S3 SigV4 预签名（MinIO / S3，PUT 直传 + GET 短时签名）
-- `routes/`：OpenAPI 全部 104 个 operation 路由（含 `/users/by-rain-id/{zak_id}` 与虚拟联系人 POV/审批兼容别名）+ `/healthz` `/readyz` `/metrics`
+- `routes/`：OpenAPI 全部 110 个 operation 路由（含 `/users/by-rain-id/{zak_id}` 与虚拟联系人 POV/审批兼容别名）+ `/healthz` `/readyz` `/metrics`
+
+## 0.1.5（消息撤回/删除修复 + 稳定媒体 URL + 客户端内更新）
+
+- **消息撤回/删除**（线上反馈“无法撤回和删除”修复）：
+  - 撤回（保持原端点）：`DELETE /api/v1/conversations/{cid}/messages/{mid}` — 发送者须在 `MESSAGE_RECALL_WINDOW_SECS`（默认 120 秒）内；虚拟联系人创建者可随时撤回其 `ai`/`impersonation` 消息；其他用户 403 `forbidden`。
+  - 删除（新增）：`POST /api/v1/conversations/{cid}/messages/{mid}/delete` — 发送者可随时删除自己的消息（不受 120 秒限制）；虚拟联系人创建者同权；群聊中**群主/管理员**可删除群内任意非系统消息（审核）；系统消息、他人消息（非管理员）403 `forbidden`，非成员 403 `not_in_conversation`。
+  - 两者都写软墓碑并同步：`deleted=true`, `deleted_at`, `delete_kind`（`recall`|`delete`，首次墓碑保留）, `deleted_by`, `content=null`, `attachments=[]`, `mentions=[]`, `meta={}`；向会话活跃成员写 `message.deleted` sync 事件（`payload={message, action, actor_id}`）并实时唤醒；会话预览 `last_message.deleted=true`, `content_preview=null`, `delete_kind` 同步更新；重复撤回/删除幂等返回 200 既有墓碑；引用已撤回/删除消息发送返回 422。
+  - 原因说明：服务端原撤回逻辑本身可用，但旧 Android 客户端“删除”仅本地删除（下次同步又回来），且撤回超 120 秒静默失败；新增无时限删除端点 + 明确墓碑字段/同步事件后，客户端可统一接入。
+- **稳定媒体内容 URL（修复朋友圈/聊天图片/头像过一段时间打不开）**：
+  - 根因：附件 DTO 与 `sync_events.payload`、客户端本地库缓存的是 1 小时 TTL 的 MinIO 预签名 GET URL，过期后 Nginx `/zakchat-media/` 校验签名失败 403。
+  - 修复：`url` 改为**不过期**的同源地址 `{PUBLIC_BASE_URL}/api/v1/media/{attachment_id}/content?token={HMAC-SHA256(MEDIA_SIGNING_SECRET,"zakchat-media-content:v1:{id}")}`，`url_expires_at=null`；新增 `GET /api/v1/media/{attachment_id}/content` 由 API 经内部端点（`S3_INTERNAL_ENDPOINT`，生产 `http://minio:9000`）从 MinIO 流式代理字节。
+  - 鉴权：`token` 稳定能力签名（图片加载器无需自定义 header）；或 `Authorization: Bearer` 按原有权限模型校验（上传者本人；任意登录用户可读 `avatar`；消息附件要求对应会话活跃成员；动态图片按 `visibility`：作者/好友/public 任意登录用户）。无凭据 401，签名无效/无权限 403，附件不存在/未完成/已删除 404。
+  - 响应头：`Content-Type`、`Content-Length`、`Content-Disposition`（图片/音视频 `inline`，其他 `attachment`）、`Cache-Control: private, max-age=604800, immutable`、`ETag`、`X-Content-Type-Options: nosniff`，支持 `If-None-Match`→304 与 `HEAD`。上传仍走预签名 PUT（10 分钟），`ATTACHMENT_SIGNED_URL_TTL_SECONDS` 保留兼容但不再用于 DTO。
+  - 客户端契约：字段名不变（`url` / `url_expires_at`），现有同源加载即可直接工作；Android 端无需再处理 URL 过期，URL 可安全落本地库/同步事件。
+- **软件内更新服务端**：
+  - `GET /api/v1/app/latest`（匿名）：返回 `{versionName, versionCode, apk_url, sha256, size, notes, published_at}`；`Cache-Control: public, max-age=300` + `ETag: "<sha256>"`（支持 `If-None-Match`→304）；未发布 404，元数据与 APK 不一致 500。
+  - `apk_url = {PUBLIC_BASE_URL}/downloads/zakchat/latest.apk`（同 IP HTTPS，Nginx 直接提供 `Content-Type: application/vnd.android.package-archive`、`Content-Length`、`HEAD`/`Range`）。
+  - 服务端只保留最新包：`APP_RELEASES_DIR`（默认 `/opt/zakchat/releases`）仅含 `ZakChat-latest.apk` + `latest.json`；`infra/scripts/install-apk.sh` 校验 sha256/size 后原子替换并删除其他 `*.apk`；`infra/scripts/publish-apk.sh` 从本地产物读取版本、上传、安装并公网校验元数据与下载包 sha256/size（回滚=重新发布旧 APK）。
+- **新增环境变量**：`PUBLIC_BASE_URL`（生产 `https://82.156.99.214`）、`MEDIA_SIGNING_SECRET`（可选，默认由 `JWT_SECRET` 派生）、`S3_INTERNAL_ENDPOINT`（生产 `http://minio:9000`）、`APP_RELEASES_DIR`（默认 `/opt/zakchat/releases`）。
+- **测试**：`message_delete_flow.rs`（撤回/删除权限、群主管理员、系统消息、同步事件、预览、幂等、超时窗口）、`media_content_flow.rs`（稳定 token、Bearer 权限模型、401/403/404、缓存头/ETag/304、重复拉取仍 200、删除后 404）、`app_release_flow.rs`（元数据/缓存/304/更新/404/损坏）；`route_parity.rs` 覆盖 3 个新操作。
 
 ## 0.1.3（用户级 BYOK + immortal-skill 七维人格蒸馏）
 
@@ -257,6 +278,9 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
 | `MAIL_FROM` | 发件人，默认 `ZakChat <no-reply@send.imnzak.cn>`（已验证域名 `send.imnzak.cn`） |
 | `RESEND_API_URL` | 可选，默认 `https://api.resend.com/emails`；测试可指向本地 mock |
 | `AI_CONFIG_SECRET`（≥32；生产私有 env 注入） / `AI_REQUEST_TIMEOUT_MS`（20000） / `AI_SUGGESTIONS_CACHE_SECS`（120） | 用户级 BYOK API Key 的 AES-256-GCM 主密钥与统一 LLM 超时/建议缓存；缺失时保存 key 返回 503 `ai_config_secret_not_configured` |
+| `PUBLIC_BASE_URL`（生产 `https://82.156.99.214`） / `MEDIA_SIGNING_SECRET`（≥32，可选） | 稳定媒体内容 URL 与 `apk_url` 的公网 origin；媒体 token HMAC 密钥（缺省由 `JWT_SECRET` 域分离派生） |
+| `S3_INTERNAL_ENDPOINT`（生产 `http://minio:9000`） | API 流式代理附件时访问的内部对象存储端点（缺省同 `S3_ENDPOINT`） |
+| `APP_RELEASES_DIR`（默认 `/opt/zakchat/releases`） | 仅保留最新 APK（`ZakChat-latest.apk` + `latest.json`）的目录；`GET /api/v1/app/latest` 读取 |
 | `REPLY_ENGINE`（`auto`/`byok`/`pi`/`stub`） | 虚拟联系人回复引擎；`auto` = `SANDBOX_RUNNER=stub` 走宿主 BYOK，其余走 Pi；`byok` 时密钥不进入沙箱 |
 | `DISTILL_DEBOUNCE_MS`（15000） / `DISTILL_MAX_ATTEMPTS`（2） | 新消息自动重蒸馏去抖窗口 / 单任务脏输出重试上限 |
 | `IM_JWT_SECRET`（≥32） / `IM_HOST` / `IM_TCP_PORT` / `IM_USE_TLS` | 设备级 `im_user_id` + `typ=im` JWT 24h |

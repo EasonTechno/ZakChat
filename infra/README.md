@@ -323,6 +323,14 @@ infra/scripts/publish-apk.sh ~/orca-artifacts/zakchat-release/ZakChat-0.1.6-rele
 
 ### 8.4 0.1.5 部署与备份步骤（沿用 §7.2–7.5）
 
+公网冒烟脚本（注册→撤回/删除→稳定媒体/权限/缓存头→朋友圈/头像→app/latest+APK 下载/Range/sha256；测试账号与 MinIO 对象用后清理）：
+
+```sh
+# 预置两个测试邮箱的 email_codes（同 smoke_hands_prod.py），再执行：
+SMOKE_SUFFIX=<suffix> API_BASE=https://82.156.99.214 python3 server/scripts/smoke_prod_015.py
+```
+
+
 ```sh
 TS=$(date -u +%Y%m%dT%H%M%SZ); D=/opt/zakchat/backup/pre-015-$TS
 sudo install -d -m 700 -o root -g root "$D"
@@ -334,6 +342,8 @@ sudo docker load -i /tmp/zakchat-local-0.1.5-fix.tar.gz
 # 更新 compose 中 api/worker/sandbox-gateway image 为 zakchat-local:0.1.5-fix
 # 更新 api.env（§8.1）、compose 挂载 releases（§8.1）、Nginx（§8.2）
 sudo mkdir -p /opt/zakchat/releases && sudo chmod 755 /opt/zakchat/releases
+# Nginx worker (www-data) must traverse /opt/zakchat to read the APK: execute-only (no listing)
+sudo chmod 711 /opt/zakchat
 sudo sh -c 'cd /opt/zakchat && docker compose up -d --pull never --remove-orphans'
 sudo sh -c 'cd /opt/zakchat && docker compose ps && docker compose logs --tail=50 api'
 curl -fsS https://82.156.99.214/healthz && curl -fsS https://82.156.99.214/readyz

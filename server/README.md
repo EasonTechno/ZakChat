@@ -42,7 +42,7 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
   - AI 回复自动记忆与 `memory_save` 工具写入 `memories(source='ai')`；与 `impersonation` 清楚区分。
   - 回复 prompt 注入记忆带 `[manual|impersonation|ai]` 来源标注并明确提示「`ai` 记忆不是创建者本人人格/原话，仅作参考」；`memory_search` 返回 `source`。
   - 人格蒸馏只读 `memories.source='impersonation'`（迁移回填历史代发消息；`manual` 笔记不是说话样本、`ai` 记忆/回复绝不读取），保证防自我蒸馏失真；记忆接口保持返回 `source` 并支持按来源筛选/清空，仅创建者可访问（非创建者 403 `not_virtual_owner`）。
-  - 新迁移 `20261229000001_vc_memory_source_backfill.sql`；测试 `vc_memory_sources_flow.rs`（代发全局/去重/切块/无 key、AI 回复 source=ai、蒸馏忽略 ai、仅创建者权限、清空后样本清零）、`media_content_flow.rs`（头像公开读取/缓存/匿名 200、全 DTO URL 一致、旧预签名 avatar_url 升级）、`ai_byok_persona_flow.rs`（Base URL 形态归一化/各 provider/假 key→`invalid_api_key`/上游 400→`provider_http_400`）。
+  - 公网冒烟脚本 `scripts/smoke_prod_017.py`（BYOK base_url 形态/假 key→`invalid_api_key`/OpenCode 不再 400、头像公开 200 与 public 缓存头、代发→`source=impersonation` 记忆与仅创建者权限）；测试 `vc_memory_sources_flow.rs`（代发全局/去重/切块/无 key、AI 回复 source=ai、蒸馏忽略 ai、仅创建者权限、清空后样本清零）、`media_content_flow.rs`（头像公开读取/缓存/匿名 200、全 DTO URL 一致、旧预签名 avatar_url 升级）、`ai_byok_persona_flow.rs`（Base URL 形态归一化/各 provider/假 key→`invalid_api_key`/上游 400→`provider_http_400`）。
 
 ## 0.1.5（消息撤回/删除修复 + 稳定媒体 URL + 客户端内更新）
 

@@ -3,8 +3,9 @@
 //! Security baseline (docs/architecture.md ADR-007 + spec §9.7):
 //! - one container per virtual contact: `zakchat-vc-{contact_id}`
 //! - resource limits: `--cpus=1.0 --memory=512m --pids-limit=128 --read-only`
-//! - writable paths: tmpfs `/tmp` (`rw,noexec,nosuid,size=64m`) + named volume
-//!   `vc-workspace-{contact_id}` mounted at `/workspace`
+//! - writable paths: tmpfs `/tmp` (`rw,noexec,nosuid,size=64m`) + host
+//!   directory `{WORKSPACE_ROOT}/{contact_id}` bind-mounted at `/workspace`
+//!   (the host-side workspace tool layer owns the same directory)
 //! - `--cap-drop=ALL --security-opt no-new-privileges --user 10001:10001`
 //! - network `zakchat_sandbox` (compose `internal: true`), only the host
 //!   `sandbox-gateway` is reachable; docker socket is NEVER mounted
@@ -42,6 +43,7 @@ pub const SANDBOX_LOG_CHUNK_BYTES: usize = 8 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxMountKind {
     Volume,
+    Bind,
     Tmpfs,
 }
 
@@ -77,6 +79,17 @@ impl SandboxContainerSpec {
     pub fn workspace_volume(contact_id: Uuid) -> String {
         format!("vc-workspace-{contact_id}")
     }
+
+    /// Host directory bind-mounted at `/workspace` (persistent across
+    /// container recreate; owned by the host-side workspace tool layer).
+    pub fn workspace_dir(workspace_root: &str, contact_id: Uuid) -> String {
+        let root = workspace_root.trim_end_matches('/');
+        if root.is_empty() {
+            format!("/{}", contact_id)
+        } else {
+            format!("{root}/{contact_id}")
+        }
+    }
 }
 
 /// Runtime subset of [`Config`] needed by the orchestrator.
@@ -89,6 +102,9 @@ pub struct SandboxRuntimeConfig {
     pub exec_max_output_bytes: usize,
     pub idle_timeout_secs: i64,
     pub max_active: usize,
+    /// Host path (also visible at the same path in the worker) for per-contact
+    /// workspace directories.
+    pub workspace_root: String,
 }
 
 impl SandboxRuntimeConfig {
@@ -101,6 +117,7 @@ impl SandboxRuntimeConfig {
             exec_max_output_bytes: config.sandbox_exec_max_output_bytes,
             idle_timeout_secs: config.sandbox_idle_timeout_secs,
             max_active: config.sandbox_max_active,
+            workspace_root: config.workspace_root.clone(),
         }
     }
 }
@@ -133,8 +150,8 @@ pub fn build_container_spec(
         readonly_rootfs: true,
         tmpfs: vec![("/tmp".to_string(), "rw,noexec,nosuid,size=64m".to_string())],
         mounts: vec![SandboxMount {
-            kind: SandboxMountKind::Volume,
-            source: SandboxContainerSpec::workspace_volume(contact_id),
+            kind: SandboxMountKind::Bind,
+            source: SandboxContainerSpec::workspace_dir(&config.workspace_root, contact_id),
             target: "/workspace".to_string(),
         }],
         user: SANDBOX_USER.to_string(),
@@ -248,6 +265,7 @@ impl DockerBackend for BollardDockerBackend {
                 source: Some(m.source.clone()),
                 typ: Some(match m.kind {
                     SandboxMountKind::Volume => MountTypeEnum::VOLUME,
+                    SandboxMountKind::Bind => MountTypeEnum::BIND,
                     SandboxMountKind::Tmpfs => MountTypeEnum::TMPFS,
                 }),
                 read_only: Some(false),
@@ -861,6 +879,11 @@ impl DockerSandboxOrchestrator {
                 .virtual_contacts
                 .create_sandbox_session(session.clone())
                 .await?;
+            let workspace_dir =
+                SandboxContainerSpec::workspace_dir(&self.runtime.workspace_root, contact_id);
+            if let Err(err) = std::fs::create_dir_all(&workspace_dir) {
+                tracing::warn!(error = %err, contact_id = %contact_id, dir = %workspace_dir, "failed to ensure sandbox workspace directory");
+            }
             let spec = build_container_spec(&self.runtime, contact_id, Some(image));
             let container_id = match self.backend.inspect(&name).await {
                 Ok(Some(ContainerState::Running)) => {
@@ -1081,7 +1104,7 @@ impl SandboxOrchestrator for DockerSandboxOrchestrator {
             .await?
         {
             // Rebuild the container (stop + remove) while preserving the
-            // `/workspace` named volume.
+            // `/workspace` host directory.
             let _ = self.backend.stop(&name, 5).await;
             let _ = self.backend.remove(&name, false).await;
             if session.status != SandboxSessionStatus::Removed {
@@ -1097,7 +1120,7 @@ impl SandboxOrchestrator for DockerSandboxOrchestrator {
                     contact_id,
                     Some(session.id),
                     SandboxLogStream::System,
-                    "sandbox restarting (workspace volume preserved)".into(),
+                    "sandbox restarting (workspace directory preserved)".into(),
                     None,
                     None,
                     now,
@@ -1294,9 +1317,16 @@ impl SandboxOrchestrator for DockerSandboxOrchestrator {
             tracing::warn!(error = %err, contact_id = %contact_id, "failed to remove sandbox container");
             ok = false;
         }
+        // Legacy named-volume cleanup (containers created before the host
+        // directory bind mount) + host workspace directory removal.
         let volume = SandboxContainerSpec::workspace_volume(contact_id);
         if let Err(err) = self.backend.remove_volume(&volume).await {
-            tracing::warn!(error = %err, contact_id = %contact_id, volume = %volume, "failed to remove sandbox workspace volume");
+            tracing::warn!(error = %err, contact_id = %contact_id, volume = %volume, "failed to remove legacy sandbox workspace volume");
+        }
+        let workspace_dir =
+            SandboxContainerSpec::workspace_dir(&self.runtime.workspace_root, contact_id);
+        if let Err(err) = remove_workspace_dir(&workspace_dir) {
+            tracing::warn!(error = %err, contact_id = %contact_id, dir = %workspace_dir, "failed to remove sandbox workspace directory");
             ok = false;
         }
         if let Some(mut session) = self
@@ -1392,6 +1422,16 @@ impl DockerSandboxOrchestrator {
         )
         .await;
         Self::unavailable(format!("sandbox start failed: {message}"))
+    }
+}
+
+fn remove_workspace_dir(dir: &str) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::remove_file(dir),
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(dir),
+        Ok(_) => std::fs::remove_file(dir),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
@@ -1543,8 +1583,12 @@ mod tests {
             .tmpfs
             .contains(&("/tmp".to_string(), "rw,noexec,nosuid,size=64m".to_string())));
         assert_eq!(spec.mounts.len(), 1);
-        assert_eq!(spec.mounts[0].kind, SandboxMountKind::Volume);
-        assert_eq!(spec.mounts[0].source, format!("vc-workspace-{contact}"));
+        assert_eq!(spec.mounts[0].kind, SandboxMountKind::Bind);
+        assert_eq!(
+            spec.mounts[0].source,
+            SandboxContainerSpec::workspace_dir(&runtime.workspace_root, contact)
+        );
+        assert!(spec.mounts[0].source.ends_with(&contact.to_string()));
         assert_eq!(spec.mounts[0].target, "/workspace");
         assert_eq!(spec.working_dir, "/workspace");
         // Only non-secret runtime wiring in container env.
@@ -1712,16 +1756,22 @@ mod tests {
             .unwrap();
         assert_eq!(backend.stopped().len(), stop_calls);
 
-        // restart rebuilds container (keeps volume) with a new session row
+        // restart rebuilds container (keeps workspace dir) with a new session row
         let new_session_id = orchestrator
             .restart(contact_id, "zakchat/sandbox-pi:dev")
             .await
             .unwrap();
         assert_ne!(new_session_id, session_id);
         assert_eq!(backend.specs().len(), 2);
+        assert!(
+            backend.specs()[1].spec.mounts[0]
+                .source
+                .ends_with(&format!("/{contact_id}")),
+            "restart must keep the same workspace directory mount"
+        );
         assert_eq!(
             backend.specs()[1].spec.mounts[0].source,
-            format!("vc-workspace-{contact_id}")
+            backend.specs()[0].spec.mounts[0].source
         );
         assert_eq!(backend.removed(), vec![(name.clone(), false)]);
         let new_session = repos

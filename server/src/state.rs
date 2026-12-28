@@ -8,11 +8,13 @@ use crate::auth::JwtService;
 use crate::config::Config;
 use crate::realtime::{RealtimeTransport, WsHub};
 use crate::repos::Repos;
+use crate::services::ai::AiService;
 use crate::services::mail::EmailSender;
 use crate::services::reply::{ReplyEngine, ToolRegistry};
 use crate::services::sandbox::SandboxOrchestrator;
 use crate::services::sandbox_token::SandboxJwtService;
 use crate::services::vc_queue::{ContactLock, VcQueue};
+use crate::services::workspace::WorkspaceStore;
 use crate::storage::ObjectStorage;
 
 pub struct AppState {
@@ -33,8 +35,12 @@ pub struct AppState {
     pub contact_lock: Arc<dyn ContactLock>,
     /// Short-lived `SANDBOX_TOKEN` issuer (shared secret with `sandbox-gateway`).
     pub sandbox_jwt: SandboxJwtService,
+    /// Per-contact persistent workspaces + host-side `workspace_*` tool layer.
+    pub workspace: Arc<WorkspaceStore>,
     /// Transactional email sender (Resend in production; fake in tests).
     pub email_sender: Arc<dyn EmailSender>,
+    /// User-level BYOK AI service (encrypted keys, LLM client, suggestions).
+    pub ai: Arc<AiService>,
 }
 
 impl AppState {
@@ -59,6 +65,8 @@ impl AppState {
             &config.im_jwt_secret,
             config.access_token_ttl_secs,
         );
+        let workspace = Arc::new(WorkspaceStore::from_config(&config));
+        let ai = Arc::new(AiService::from_config(&config, repos.clone()));
         Self {
             config,
             repos,
@@ -73,7 +81,9 @@ impl AppState {
             vc_queue,
             contact_lock,
             sandbox_jwt,
+            workspace,
             email_sender,
+            ai,
         }
     }
 }

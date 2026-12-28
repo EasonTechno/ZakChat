@@ -193,6 +193,8 @@ pub async fn create_group(
         meta: serde_json::json!({"event": "group_created", "group_id": group_id, "name": name}),
         edited_at: None,
         deleted_at: None,
+        delete_kind: None,
+        deleted_by: None,
         created_at: now,
     };
     let group_view = GroupView {
@@ -228,6 +230,8 @@ pub async fn create_group(
         edited_at: None,
         deleted: false,
         deleted_at: None,
+        delete_kind: None,
+        deleted_by: None,
         created_at: now,
     };
     let member_ids_for_events: Vec<Uuid> = members.iter().map(|m| m.user_id).collect();

@@ -7,6 +7,7 @@ use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
+use crate::models::ai::UserAiSetting;
 use crate::models::attachment::Attachment;
 use crate::models::conversation::{Conversation, ConversationMember};
 use crate::models::email_code::{EmailCode, EmailCodePurpose};
@@ -29,7 +30,7 @@ const G_COLS: &str = "id, name, avatar_attachment_id, owner_id, announcement, ma
 const GM_COLS: &str = "group_id, user_id, role, group_nickname, invited_by, joined_at, left_at, muted_until, updated_at";
 const C_COLS: &str = "id, type AS conversation_type, group_id, direct_key, last_seq, last_message_id, last_message_at, created_at, updated_at";
 const CM_COLS: &str = "conversation_id, user_id, role, last_read_seq, cleared_before_seq, is_pinned, is_muted, joined_at, left_at, updated_at";
-const M_COLS: &str = "id, conversation_id, group_id, seq, client_msg_id, sender_id, source, actor_id, content_type, content, reply_to_message_id, mention_user_ids, meta, edited_at, deleted_at, created_at";
+const M_COLS: &str = "id, conversation_id, group_id, seq, client_msg_id, sender_id, source, actor_id, content_type, content, reply_to_message_id, mention_user_ids, meta, edited_at, deleted_at, delete_kind, deleted_by, created_at";
 const A_COLS: &str = "id, uploader_id, purpose, bucket, object_key, original_filename, mime_type, size_bytes, width, height, sha256, status, created_at, completed_at, deleted_at";
 const MO_COLS: &str = "id, author_id, content, visibility, media_count, like_count, comment_count, created_at, updated_at, deleted_at";
 const MM_COLS: &str = "id, moment_id, attachment_id, position, width, height, created_at";
@@ -39,7 +40,9 @@ const MC_COLS: &str =
 const VC_COLS: &str = "user_id, persona, distilled_persona, tagline, greeting, group_reply_mode, sandbox_image, network_allowlist, created_at, updated_at";
 const POL_COLS: &str = "id, contact_id, scope, friend_user_id, auto_reply, allow_tools, auto_accept_friends, updated_by, created_at, updated_at";
 const MEM_COLS: &str = "id, contact_id, content, content_hash, source, importance, source_message_id, source_conversation_id, source_group_id, created_by, created_at, updated_at";
-const DIS_COLS: &str = "id, contact_id, requested_by, mode, status, message_count, sample_hash, result_persona, error_code, applied_at, applied_by, created_at, started_at, finished_at";
+const DIS_COLS: &str = "id, contact_id, requested_by, mode, status, message_count, sample_hash, result_persona, error_code, applied_at, applied_by, created_at, started_at, finished_at, trigger_source, provider, model, attempt_count";
+const AI_SETTING_COLS: &str = "user_id, provider, base_url, model, api_key_encrypted, api_key_last4, key_version, created_at, updated_at";
+const DISTILL_JOB_COLS: &str = "contact_id, owner_id, due_at, created_at, updated_at";
 const RUN_COLS: &str = "id, contact_id, conversation_id, group_id, trigger_message_ids, status, allow_tools_snapshot, auto_reply_snapshot, group_reply_mode_snapshot, model, prompt_tokens, completion_tokens, output_message_id, error_code, error_message, created_at, started_at, finished_at";
 const TRG_COLS: &str = "id, contact_id, conversation_id, group_id, trigger_message_id, sender_id, status, skip_reason, run_id, attempt, error_code, available_at, created_at, updated_at";
 const EV_COLS: &str = "run_id, seq, kind, payload, created_at";
@@ -98,6 +101,7 @@ pub struct PgRepos {
     pub sync: PgSyncRepo,
     pub groups: PgGroupRepo,
     pub email_codes: PgEmailCodeRepo,
+    pub ai_settings: PgAiSettingsRepo,
 }
 
 impl PgRepos {
@@ -113,6 +117,7 @@ impl PgRepos {
             virtual_contacts: PgVirtualContactRepo { pool: pool.clone() },
             sync: PgSyncRepo { pool: pool.clone() },
             groups: PgGroupRepo { pool: pool.clone() },
+            ai_settings: PgAiSettingsRepo { pool: pool.clone() },
             email_codes: PgEmailCodeRepo { pool },
         }
     }
@@ -157,6 +162,46 @@ pub struct PgGroupRepo {
 #[derive(Clone)]
 pub struct PgEmailCodeRepo {
     pool: PgPool,
+}
+#[derive(Clone)]
+pub struct PgAiSettingsRepo {
+    pool: PgPool,
+}
+
+#[async_trait]
+impl UserAiSettingsRepo for PgAiSettingsRepo {
+    async fn find_ai_setting(&self, user_id: Uuid) -> AppResult<Option<UserAiSetting>> {
+        Ok(sqlx::query_as::<_, UserAiSetting>(&format!(
+            "SELECT {AI_SETTING_COLS} FROM user_ai_settings WHERE user_id=$1"
+        ))
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+    async fn upsert_ai_setting(&self, setting: UserAiSetting) -> AppResult<UserAiSetting> {
+        let sql = format!(
+            "INSERT INTO user_ai_settings ({AI_SETTING_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)              ON CONFLICT (user_id) DO UPDATE SET provider=EXCLUDED.provider, base_url=EXCLUDED.base_url, model=EXCLUDED.model,              api_key_encrypted=EXCLUDED.api_key_encrypted, api_key_last4=EXCLUDED.api_key_last4, key_version=EXCLUDED.key_version,              updated_at=EXCLUDED.updated_at RETURNING {AI_SETTING_COLS}"
+        );
+        Ok(sqlx::query_as::<_, UserAiSetting>(&sql)
+            .bind(setting.user_id)
+            .bind(&setting.provider)
+            .bind(&setting.base_url)
+            .bind(&setting.model)
+            .bind(&setting.api_key_encrypted)
+            .bind(&setting.api_key_last4)
+            .bind(setting.key_version)
+            .bind(setting.created_at)
+            .bind(setting.updated_at)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+    async fn delete_ai_setting(&self, user_id: Uuid) -> AppResult<bool> {
+        let res = sqlx::query("DELETE FROM user_ai_settings WHERE user_id=$1")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
 }
 
 #[async_trait]
@@ -925,12 +970,20 @@ impl MessageRepo for PgMessageRepo {
             .fetch_all(&self.pool)
             .await?)
     }
-    async fn recall_message(&self, id: Uuid, now: DateTime<Utc>) -> AppResult<Option<Message>> {
+    async fn recall_message(
+        &self,
+        id: Uuid,
+        delete_kind: &str,
+        deleted_by: Uuid,
+        now: DateTime<Utc>,
+    ) -> AppResult<Option<Message>> {
         let mut tx = self.pool.begin().await?;
-        let sql = format!("UPDATE messages SET deleted_at=COALESCE(deleted_at,$2), content=NULL WHERE id=$1 RETURNING {M_COLS}");
+        let sql = format!("UPDATE messages SET deleted_at=COALESCE(deleted_at,$2), delete_kind=COALESCE(delete_kind,$3), deleted_by=COALESCE(deleted_by,$4), content=NULL WHERE id=$1 RETURNING {M_COLS}");
         let row = sqlx::query_as::<_, Message>(&sql)
             .bind(id)
             .bind(now)
+            .bind(delete_kind)
+            .bind(deleted_by)
             .fetch_optional(&mut *tx)
             .await?;
         if row.is_some() {
@@ -1103,6 +1156,38 @@ impl AttachmentRepo for PgAttachmentRepo {
     }
     async fn is_linked(&self, id: Uuid) -> AppResult<bool> {
         Ok(sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM message_attachments WHERE attachment_id=$1) OR EXISTS(SELECT 1 FROM moments_media WHERE attachment_id=$1)").bind(id).fetch_one(&self.pool).await?)
+    }
+    async fn is_visible_to_user(&self, attachment_id: Uuid, user_id: Uuid) -> AppResult<bool> {
+        let visible: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM attachments a
+                WHERE a.id=$1 AND a.status='ready' AND (a.uploader_id=$2 OR a.purpose='avatar')
+             ) OR EXISTS(
+                SELECT 1 FROM message_attachments ma
+                JOIN messages m ON m.id=ma.message_id
+                JOIN conversation_members cm ON cm.conversation_id=m.conversation_id
+                WHERE ma.attachment_id=$1 AND cm.user_id=$2 AND cm.left_at IS NULL
+             ) OR EXISTS(
+                SELECT 1 FROM moments_media mm
+                JOIN moments mo ON mo.id=mm.moment_id
+                WHERE mm.attachment_id=$1 AND mo.deleted_at IS NULL AND (
+                    mo.author_id=$2 OR mo.visibility='public' OR (
+                        mo.visibility='friends' AND EXISTS (
+                            SELECT 1 FROM friendships f
+                            WHERE f.status='accepted' AND (
+                                (f.requester_id=mo.author_id AND f.addressee_id=$2)
+                                OR (f.addressee_id=mo.author_id AND f.requester_id=$2)
+                            )
+                        )
+                    )
+                )
+             )",
+        )
+        .bind(attachment_id)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(visible)
     }
 }
 
@@ -1654,10 +1739,41 @@ impl VirtualContactRepo for PgVirtualContactRepo {
         contact_id: Uuid,
         limit: i64,
     ) -> AppResult<Vec<Memory>> {
-        Ok(sqlx::query_as::<_, Memory>(&format!("SELECT {MEM_COLS} FROM memories WHERE contact_id=$1 ORDER BY importance DESC, created_at DESC, id DESC LIMIT $2")).bind(contact_id).bind(limit).fetch_all(&self.pool).await?)
+        // Creator-authored/manual memories first; AI-generated memories are
+        // still included but never crowd out creator memories (and are
+        // source-labelled in prompts).
+        Ok(sqlx::query_as::<_, Memory>(&format!("SELECT {MEM_COLS} FROM memories WHERE contact_id=$1 ORDER BY (source = 'ai') ASC, importance DESC, created_at DESC, id DESC LIMIT $2")).bind(contact_id).bind(limit).fetch_all(&self.pool).await?)
+    }
+    async fn list_impersonation_memories(&self, contact_id: Uuid) -> AppResult<Vec<Memory>> {
+        Ok(sqlx::query_as::<_, Memory>(&format!(
+            "SELECT {MEM_COLS} FROM memories WHERE contact_id=$1 AND source='impersonation' ORDER BY created_at ASC, id ASC"
+        ))
+        .bind(contact_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+    async fn prune_memories(
+        &self,
+        contact_id: Uuid,
+        source: MemorySource,
+        keep: i64,
+    ) -> AppResult<u64> {
+        let keep = keep.max(1);
+        let r = sqlx::query(
+            "DELETE FROM memories WHERE contact_id=$1 AND source=$2 AND id NOT IN (
+                SELECT id FROM memories WHERE contact_id=$1 AND source=$2
+                ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT $3
+            )",
+        )
+        .bind(contact_id)
+        .bind(source)
+        .bind(keep)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected())
     }
     async fn create_distillation(&self, d: PersonaDistillation) -> AppResult<PersonaDistillation> {
-        let sql = format!("INSERT INTO persona_distillations ({DIS_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING {DIS_COLS}");
+        let sql = format!("INSERT INTO persona_distillations ({DIS_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING {DIS_COLS}");
         Ok(sqlx::query_as::<_, PersonaDistillation>(&sql)
             .bind(d.id)
             .bind(d.contact_id)
@@ -1673,6 +1789,10 @@ impl VirtualContactRepo for PgVirtualContactRepo {
             .bind(d.created_at)
             .bind(d.started_at)
             .bind(d.finished_at)
+            .bind(&d.trigger_source)
+            .bind(&d.provider)
+            .bind(&d.model)
+            .bind(d.attempt_count)
             .fetch_one(&self.pool)
             .await?)
     }
@@ -1764,7 +1884,7 @@ impl VirtualContactRepo for PgVirtualContactRepo {
         &self,
         d: PersonaDistillation,
     ) -> AppResult<Option<PersonaDistillation>> {
-        let sql = format!("UPDATE persona_distillations SET mode=$2, status=$3, message_count=$4, sample_hash=$5, result_persona=$6, error_code=$7, applied_at=$8, applied_by=$9, started_at=$10, finished_at=$11 WHERE id=$1 RETURNING {DIS_COLS}");
+        let sql = format!("UPDATE persona_distillations SET mode=$2, status=$3, message_count=$4, sample_hash=$5, result_persona=$6, error_code=$7, applied_at=$8, applied_by=$9, started_at=$10, finished_at=$11, trigger_source=$12, provider=$13, model=$14, attempt_count=$15 WHERE id=$1 RETURNING {DIS_COLS}");
         Ok(sqlx::query_as::<_, PersonaDistillation>(&sql)
             .bind(d.id)
             .bind(&d.mode)
@@ -1777,8 +1897,52 @@ impl VirtualContactRepo for PgVirtualContactRepo {
             .bind(d.applied_by)
             .bind(d.started_at)
             .bind(d.finished_at)
+            .bind(&d.trigger_source)
+            .bind(&d.provider)
+            .bind(&d.model)
+            .bind(d.attempt_count)
             .fetch_optional(&self.pool)
             .await?)
+    }
+    async fn upsert_distill_job(&self, job: PersonaDistillJob) -> AppResult<PersonaDistillJob> {
+        let sql = format!(
+            "INSERT INTO vc_persona_distill_jobs ({DISTILL_JOB_COLS}) VALUES ($1,$2,$3,$4,$5)              ON CONFLICT (contact_id) DO UPDATE SET owner_id=EXCLUDED.owner_id, due_at=EXCLUDED.due_at, updated_at=EXCLUDED.updated_at              RETURNING {DISTILL_JOB_COLS}"
+        );
+        Ok(sqlx::query_as::<_, PersonaDistillJob>(&sql)
+            .bind(job.contact_id)
+            .bind(job.owner_id)
+            .bind(job.due_at)
+            .bind(job.created_at)
+            .bind(job.updated_at)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+    async fn claim_due_distill_jobs(
+        &self,
+        limit: i64,
+        now: DateTime<Utc>,
+    ) -> AppResult<Vec<PersonaDistillJob>> {
+        let returning = DISTILL_JOB_COLS
+            .split(", ")
+            .map(|c| format!("j.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "WITH due AS (SELECT contact_id FROM vc_persona_distill_jobs WHERE due_at <= $2              ORDER BY due_at ASC, contact_id ASC LIMIT $3 FOR UPDATE SKIP LOCKED)              DELETE FROM vc_persona_distill_jobs j USING due WHERE j.contact_id = due.contact_id RETURNING {returning}"
+        );
+        Ok(sqlx::query_as::<_, PersonaDistillJob>(&sql)
+            .bind(now)
+            .bind(now)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+    async fn delete_distill_job(&self, contact_id: Uuid) -> AppResult<bool> {
+        let res = sqlx::query("DELETE FROM vc_persona_distill_jobs WHERE contact_id=$1")
+            .bind(contact_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
     }
     async fn insert_trigger(&self, t: VcTrigger) -> AppResult<VcTrigger> {
         let sql = format!("INSERT INTO vc_triggers ({TRG_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (trigger_message_id, contact_id) DO NOTHING RETURNING {TRG_COLS}");

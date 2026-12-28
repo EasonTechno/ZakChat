@@ -1,4 +1,5 @@
-//! Media uploads: presigned PUT, completion, metadata/download-url, delete.
+//! Media uploads (presigned PUT), completion, metadata/stable content URL,
+//! server-side streaming proxy, delete.
 
 use chrono::Utc;
 use uuid::Uuid;
@@ -9,8 +10,9 @@ use crate::models::attachment::{
     CreateUploadRequest, CreateUploadResponse, UploadHeader,
 };
 use crate::models::user::User;
-use crate::services::sign_attachment;
+use crate::services::{sign_attachment, verify_media_content_token};
 use crate::state::AppState;
+use crate::storage::ObjectBody;
 use crate::validation::{
     sanitize_file_name, validate_filename, validate_mime_type, validate_sha256,
 };
@@ -186,6 +188,97 @@ pub async fn delete_attachment(
         .await?
         .ok_or_else(AppError::not_found)?;
     Ok(())
+}
+
+/// Result of resolving a content-proxy request.
+pub struct MediaContent {
+    pub attachment: Attachment,
+    pub etag: String,
+    pub not_modified: bool,
+    pub body: Option<ObjectBody>,
+}
+
+fn etag_for(attachment: &Attachment) -> String {
+    match attachment.sha256.as_deref() {
+        Some(sha) if !sha.trim().is_empty() => format!("\"{}\"", sha.trim()),
+        _ => format!("\"{}\"", attachment.id),
+    }
+}
+
+fn if_none_match_matches(header: &str, etag: &str) -> bool {
+    header.split(',').any(|candidate| {
+        let value = candidate.trim().trim_start_matches("W/").trim();
+        value == "*" || value == etag
+    })
+}
+
+/// Serves attachment bytes through the API.
+///
+/// Access is granted either by a valid stable media token (embedded in DTO
+/// URLs, usable by image loaders that cannot send headers) or by an
+/// authenticated caller allowed to view the attachment (uploader, avatar,
+/// conversation member, or allowed moment viewer).
+pub async fn get_content(
+    state: &AppState,
+    caller: Option<&User>,
+    attachment_id: Uuid,
+    token: Option<&str>,
+    if_none_match: Option<&str>,
+) -> AppResult<MediaContent> {
+    let token_ok = token
+        .map(|t| verify_media_content_token(state, attachment_id, t))
+        .unwrap_or(false);
+    if token.is_some_and(|t| !t.trim().is_empty()) && !token_ok {
+        return Err(AppError::forbidden("forbidden", "媒体访问签名无效或已过期"));
+    }
+    let Some(att) = state.repos.attachments.find(attachment_id).await? else {
+        if caller.is_none() && !token_ok {
+            return Err(AppError::unauthorized());
+        }
+        return Err(AppError::not_found());
+    };
+    if att.status != AttachmentStatus::Ready || att.deleted_at.is_some() {
+        return Err(AppError::not_found());
+    }
+    // Avatars are public profile images: any signed-in or anonymous viewer may
+    // load them (many image loaders cannot send Authorization headers, and
+    // avatars are surfaced across friends/groups/moments). Non-avatar media
+    // still requires the stable token or the visibility permission check.
+    let public_avatar = att.purpose == AttachmentPurpose::Avatar;
+    if !token_ok && !public_avatar {
+        let Some(user) = caller else {
+            return Err(AppError::unauthorized());
+        };
+        if !state
+            .repos
+            .attachments
+            .is_visible_to_user(attachment_id, user.id)
+            .await?
+        {
+            return Err(AppError::forbidden("forbidden", "无权访问该附件"));
+        }
+    }
+    let etag = etag_for(&att);
+    if let Some(inm) = if_none_match {
+        if if_none_match_matches(inm, &etag) {
+            return Ok(MediaContent {
+                attachment: att,
+                etag,
+                not_modified: true,
+                body: None,
+            });
+        }
+    }
+    let body = state
+        .storage
+        .get_object(&att.bucket, &att.object_key)
+        .await?;
+    Ok(MediaContent {
+        attachment: att,
+        etag,
+        not_modified: false,
+        body: Some(body),
+    })
 }
 
 #[allow(dead_code)]

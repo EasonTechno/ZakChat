@@ -1,13 +1,21 @@
 //! Object storage abstraction (S3 compatible, e.g. MinIO).
 //!
-//! The server never proxies file bytes: clients upload/download directly to
-//! object storage using the presigned URLs produced here.
+//! Uploads still go directly to object storage via presigned PUT. Downloads
+//! are served by the API through a stable capability URL
+//! (`/api/v1/media/{attachment_id}/content?token=...`) which streams bytes
+//! from the internal object store, so URLs never expire in client caches or
+//! sync payloads.
 
 pub mod s3;
 
 pub use s3::S3Presigner;
 
 use std::collections::BTreeMap;
+use std::pin::Pin;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures_util::Stream;
 
 use crate::error::AppResult;
 
@@ -21,6 +29,13 @@ pub struct PresignedRequest {
     pub expires_in_secs: u64,
 }
 
+/// Streaming object body returned by [`ObjectStorage::get_object`].
+pub struct ObjectBody {
+    pub content_length: Option<u64>,
+    pub stream: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>,
+}
+
+#[async_trait]
 pub trait ObjectStorage: Send + Sync {
     fn presign_put(
         &self,
@@ -34,4 +49,6 @@ pub trait ObjectStorage: Send + Sync {
         key: &str,
         expires_in_secs: u64,
     ) -> AppResult<PresignedRequest>;
+    /// Fetches an object through the internal endpoint (server-side proxy).
+    async fn get_object(&self, bucket: &str, key: &str) -> AppResult<ObjectBody>;
 }

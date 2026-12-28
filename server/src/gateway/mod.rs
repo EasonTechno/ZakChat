@@ -49,6 +49,8 @@ pub const MAX_FETCH_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_LLM_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_RPM_PER_CONTACT: u32 = 20;
 pub const DEFAULT_DAILY_TOKENS_PER_CONTACT: u64 = 200_000;
+/// Lifetime of a per-run creator BYOK credential registered by the worker.
+pub const RUN_KEY_TTL_SECS: u64 = 900;
 
 /// Gateway configuration (all secrets come from environment variables only;
 /// never persisted into sandbox containers).
@@ -68,6 +70,11 @@ pub struct GatewayConfig {
     pub llm_rpm_per_contact: u32,
     pub llm_daily_tokens_per_contact: u64,
     pub redis_url: Option<String>,
+    /// Worker internal tool-exec endpoint (`http://worker:8091`); when set,
+    /// sandbox `workspace_*` tool calls are forwarded there after token and
+    /// allow_tools/tool-whitelist validation.
+    pub sandbox_tool_url: Option<String>,
+    pub sandbox_tool_timeout_ms: u64,
     /// Test-only escape hatch for SSRF checks (default false; never read from env).
     pub allow_private_targets: bool,
     /// Test-only escape hatch allowing arbitrary proxy ports (default false; prod allows 80/443).
@@ -126,6 +133,9 @@ impl GatewayConfig {
                 DEFAULT_DAILY_TOKENS_PER_CONTACT,
             )?,
             redis_url: env_opt("REDIS_URL"),
+            sandbox_tool_url: env_opt("SANDBOX_TOOL_URL")
+                .map(|u| u.trim_end_matches('/').to_string()),
+            sandbox_tool_timeout_ms: env_parse("SANDBOX_TOOL_TIMEOUT_MS", 30_000u64)?,
             allow_private_targets: false,
             allow_any_proxy_port: false,
             audit_capacity: 1024,
@@ -148,6 +158,8 @@ impl GatewayConfig {
             llm_rpm_per_contact: 20,
             llm_daily_tokens_per_contact: 200_000,
             redis_url: None,
+            sandbox_tool_url: None,
+            sandbox_tool_timeout_ms: 30_000,
             allow_private_targets: false,
             allow_any_proxy_port: false,
             audit_capacity: 1024,
@@ -789,6 +801,110 @@ impl HostResolver for SystemResolver {
 // Gateway state + router
 // ---------------------------------------------------------------------------
 
+/// Request forwarded to the worker's host-side workspace tool executor. The
+/// identity fields come from the verified `SANDBOX_TOKEN`, never from the
+/// sandbox request body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolExecRequest {
+    pub contact_id: Uuid,
+    pub run_id: Uuid,
+    pub tool: String,
+    pub args: Value,
+}
+
+/// Host-side tool dispatcher (`workspace_*` tools are executed by the worker
+/// against the contact's persistent workspace directory).
+#[async_trait]
+pub trait ToolDispatcher: Send + Sync {
+    async fn execute(&self, request: ToolExecRequest) -> Result<Value, String>;
+}
+
+pub struct DisabledToolDispatcher;
+
+#[async_trait]
+impl ToolDispatcher for DisabledToolDispatcher {
+    async fn execute(&self, _request: ToolExecRequest) -> Result<Value, String> {
+        Err("tool backend is not configured (SANDBOX_TOOL_URL)".to_string())
+    }
+}
+
+pub struct HttpToolDispatcher {
+    base_url: String,
+    internal_token: String,
+    http: reqwest::Client,
+}
+
+impl HttpToolDispatcher {
+    pub fn new(
+        base_url: impl Into<String>,
+        internal_token: impl Into<String>,
+        timeout_ms: u64,
+    ) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(timeout_ms.max(1_000)))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            internal_token: internal_token.into(),
+            http,
+        }
+    }
+}
+
+#[async_trait]
+impl ToolDispatcher for HttpToolDispatcher {
+    async fn execute(&self, request: ToolExecRequest) -> Result<Value, String> {
+        let url = format!("{}/internal/sandbox/tools/exec", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .header("X-Internal-Token", &self.internal_token)
+            .json(&request)
+            .send()
+            .await
+            .map_err(|e| format!("tool backend request failed: {e}"))?;
+        let status = resp.status();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("tool backend response error: {e}"))?;
+        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if !status.is_success() {
+            let message = value
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("tool backend request failed")
+                .to_string();
+            return Err(message);
+        }
+        Ok(value)
+    }
+}
+
+/// Per-run creator BYOK credentials registered out-of-band by the worker
+/// (`POST /internal/sandbox/v1/run-key`). Only the host gateway holds them;
+/// the sandbox receives just the short-lived `SANDBOX_TOKEN` (run_id claim).
+#[derive(Clone)]
+pub struct RunKeyEntry {
+    pub contact_id: Uuid,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub expires_at: Instant,
+}
+
+impl std::fmt::Debug for RunKeyEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunKeyEntry")
+            .field("contact_id", &self.contact_id)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
+}
+
 pub struct GatewayState {
     pub config: GatewayConfig,
     pub sandbox_jwt: SandboxJwtService,
@@ -797,6 +913,9 @@ pub struct GatewayState {
     pub upstream: Arc<dyn LlmUpstream>,
     pub fetcher: Arc<dyn HttpFetcher>,
     pub resolver: Arc<dyn HostResolver>,
+    pub tools: Arc<dyn ToolDispatcher>,
+    /// `run_id -> creator BYOK credentials` (short TTL, host memory only).
+    pub run_keys: Mutex<HashMap<Uuid, RunKeyEntry>>,
 }
 
 impl GatewayState {
@@ -824,12 +943,21 @@ impl GatewayState {
                     config.llm_daily_tokens_per_contact,
                 )),
             };
-        Self::with_parts(
+        let tools: Arc<dyn ToolDispatcher> = match config.sandbox_tool_url.as_deref() {
+            Some(url) if !url.trim().is_empty() => Arc::new(HttpToolDispatcher::new(
+                url,
+                config.internal_token.clone(),
+                config.sandbox_tool_timeout_ms,
+            )),
+            _ => Arc::new(DisabledToolDispatcher),
+        };
+        Self::with_parts_and_tools(
             config,
             Arc::new(ReqwestFetcher),
             Arc::new(SystemResolver),
             upstream,
             quota,
+            tools,
         )
     }
 
@@ -839,6 +967,24 @@ impl GatewayState {
         resolver: Arc<dyn HostResolver>,
         upstream: Arc<dyn LlmUpstream>,
         quota: Arc<dyn QuotaTracker>,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::with_parts_and_tools(
+            config,
+            fetcher,
+            resolver,
+            upstream,
+            quota,
+            Arc::new(DisabledToolDispatcher),
+        )
+    }
+
+    pub fn with_parts_and_tools(
+        config: GatewayConfig,
+        fetcher: Arc<dyn HttpFetcher>,
+        resolver: Arc<dyn HostResolver>,
+        upstream: Arc<dyn LlmUpstream>,
+        quota: Arc<dyn QuotaTracker>,
+        tools: Arc<dyn ToolDispatcher>,
     ) -> anyhow::Result<Arc<Self>> {
         let sandbox_jwt = SandboxJwtService::new(&config.sandbox_jwt_secret, 900);
         let audit = Arc::new(AuditLog::new(config.audit_capacity));
@@ -850,7 +996,32 @@ impl GatewayState {
             upstream,
             fetcher,
             resolver,
+            tools,
+            run_keys: Mutex::new(HashMap::new()),
         }))
+    }
+
+    fn purge_run_keys(
+        &self,
+        now: Instant,
+    ) -> std::sync::MutexGuard<'_, HashMap<Uuid, RunKeyEntry>> {
+        let mut guard = self.run_keys.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| entry.expires_at > now);
+        guard
+    }
+
+    pub fn put_run_key(&self, run_id: Uuid, entry: RunKeyEntry) {
+        let mut guard = self.purge_run_keys(Instant::now());
+        guard.insert(run_id, entry);
+    }
+
+    pub fn get_run_key(&self, contact_id: Uuid, run_id: Uuid) -> Option<RunKeyEntry> {
+        let now = Instant::now();
+        let guard = self.purge_run_keys(now);
+        guard
+            .get(&run_id)
+            .filter(|entry| entry.contact_id == contact_id)
+            .cloned()
     }
 }
 
@@ -860,6 +1031,8 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/internal/sandbox/v1/healthz", get(healthz))
         .route("/internal/sandbox/v1/llm/chat", post(llm_chat))
         .route("/internal/sandbox/v1/http/fetch", post(http_fetch))
+        .route("/internal/sandbox/v1/tools/exec", post(tool_exec))
+        .route("/internal/sandbox/v1/run-key", post(register_run_key))
         .route("/internal/llm/complete", post(internal_complete))
         .route("/internal/llm/embed", post(internal_embed))
         .with_state(state)
@@ -1074,6 +1247,8 @@ fn clamp_max_tokens(body: &mut Map<String, Value>, cap: Option<u32>) {
 #[allow(clippy::too_many_arguments)]
 async fn forward_llm(
     state: &GatewayState,
+    upstream: &Arc<dyn LlmUpstream>,
+    api_key: &str,
     endpoint: &str,
     body: Map<String, Value>,
     action: &str,
@@ -1089,10 +1264,8 @@ async fn forward_llm(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let api_key = state.config.llm_api_key.clone().unwrap_or_default();
-    match state
-        .upstream
-        .request(endpoint, Value::Object(body), &api_key)
+    match upstream
+        .request(endpoint, Value::Object(body), api_key)
         .await
     {
         Ok(resp) => {
@@ -1271,7 +1444,12 @@ async fn llm_chat(
         return resp;
     }
     let tool_names = tool_names_from_body(obj).unwrap_or_default();
-    let model = inject_model(obj, &state.config.llm_model);
+    let run_key = state.get_run_key(claims.sub, claims.run_id);
+    let default_model = run_key
+        .as_ref()
+        .map(|key| key.model.as_str())
+        .unwrap_or(state.config.llm_model.as_str());
+    let model = inject_model(obj, default_model);
     if model.is_empty() {
         return gw_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1286,13 +1464,37 @@ async fn llm_chat(
     if let Err(err) = state.quota.check_daily_tokens(claims.sub).await {
         return gw_error(StatusCode::TOO_MANY_REQUESTS, err.code, err.message);
     }
-    let target = state
-        .config
-        .llm_base_url
-        .clone()
-        .unwrap_or_else(|| "llm-not-configured".to_string());
+    let (upstream, api_key, target): (Arc<dyn LlmUpstream>, String, String) = match run_key {
+        Some(entry) => {
+            let upstream: Arc<dyn LlmUpstream> = match ReqwestLlmUpstream::new(
+                Some(entry.base_url.clone()),
+                state.config.llm_timeout_ms,
+            ) {
+                Ok(upstream) => Arc::new(upstream),
+                Err(err) => {
+                    return gw_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        format!("invalid BYOK base URL: {err}"),
+                    );
+                }
+            };
+            (upstream, entry.api_key, entry.base_url)
+        }
+        None => (
+            state.upstream.clone(),
+            state.config.llm_api_key.clone().unwrap_or_default(),
+            state
+                .config
+                .llm_base_url
+                .clone()
+                .unwrap_or_else(|| "llm-not-configured".to_string()),
+        ),
+    };
     match forward_llm(
         &state,
+        &upstream,
+        &api_key,
         "chat/completions",
         obj.clone(),
         "llm_chat",
@@ -1543,6 +1745,198 @@ async fn http_fetch(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct RunKeyBody {
+    contact_id: Uuid,
+    run_id: Uuid,
+    base_url: String,
+    model: String,
+    api_key: String,
+}
+
+/// Registers per-run creator BYOK credentials from the worker (internal
+/// channel only: `X-Internal-Token` + `X-Service`). The key stays in gateway
+/// memory with a short TTL and is used only for the matching contact+run
+/// `SANDBOX_TOKEN`; it is never logged or returned.
+async fn register_run_key(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(body): Json<RunKeyBody>,
+) -> Response {
+    if let Err(resp) = auth_internal(&state, &headers) {
+        return resp;
+    }
+    if body.contact_id.is_nil() || body.run_id.is_nil() {
+        return gw_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_error",
+            "contact_id and run_id are required",
+        );
+    }
+    let base_url = body.base_url.trim().trim_end_matches('/').to_string();
+    match Url::parse(&base_url) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() => {}
+        _ => {
+            return gw_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation_error",
+                "base_url must be an http(s) URL",
+            );
+        }
+    }
+    let model = body.model.trim().to_string();
+    if model.is_empty() || model.len() > 200 {
+        return gw_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_error",
+            "model is required",
+        );
+    }
+    let api_key = body.api_key.trim().to_string();
+    if api_key.is_empty() || api_key.chars().count() > 512 || api_key.contains(['\r', '\n']) {
+        return gw_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_error",
+            "api_key is invalid",
+        );
+    }
+    let host = Url::parse(&base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    state.put_run_key(
+        body.run_id,
+        RunKeyEntry {
+            contact_id: body.contact_id,
+            base_url,
+            model,
+            api_key,
+            expires_at: Instant::now() + Duration::from_secs(RUN_KEY_TTL_SECS),
+        },
+    );
+    state.audit.record(
+        "run_key_register",
+        Some(body.contact_id),
+        Some(body.run_id),
+        &host,
+        "ok",
+        json!({"model": body.model}),
+    );
+    (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolExecBody {
+    tool: String,
+    #[serde(default)]
+    args: Value,
+}
+
+/// Host-side workspace tool execution for sandbox CLIs: verifies the
+/// short-lived `SANDBOX_TOKEN`, enforces `allow_tools` and the token's tool
+/// whitelist (double enforcement with the worker), then forwards to the
+/// worker's internal tool endpoint with the verified contact/run identity.
+async fn tool_exec(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let claims = match auth_sandbox(&state, &headers) {
+        Ok(claims) => claims,
+        Err(resp) => return resp,
+    };
+    let parsed: ToolExecBody = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return gw_error(StatusCode::BAD_REQUEST, "bad_request", "invalid JSON body");
+        }
+    };
+    let tool = parsed.tool.trim().to_string();
+    if tool.is_empty() {
+        return gw_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_error",
+            "tool name is required",
+        );
+    }
+    if !claims.allow_tools {
+        state.audit.record(
+            "tool_exec",
+            Some(claims.sub),
+            Some(claims.run_id),
+            &tool,
+            "denied",
+            json!({"reason": "tool_not_allowed"}),
+        );
+        return gw_error(
+            StatusCode::FORBIDDEN,
+            "tool_not_allowed",
+            "tools are disabled for this run (allow_tools=false)",
+        );
+    }
+    let allowed: HashSet<&str> = claims.tools.iter().map(|t| t.as_str()).collect();
+    if !allowed.contains(tool.as_str()) {
+        state.audit.record(
+            "tool_exec",
+            Some(claims.sub),
+            Some(claims.run_id),
+            &tool,
+            "denied",
+            json!({"reason": "tool_not_allowed"}),
+        );
+        return gw_error_details(
+            StatusCode::FORBIDDEN,
+            "tool_not_allowed",
+            format!("tool `{tool}` is not allowed for this run"),
+            json!({"tool": tool}),
+        );
+    }
+    if !crate::services::workspace::WORKSPACE_TOOL_NAMES.contains(&tool.as_str()) {
+        return gw_error_details(
+            StatusCode::FORBIDDEN,
+            "tool_not_allowed",
+            format!("tool `{tool}` is not handled by the workspace tool endpoint"),
+            json!({"tool": tool}),
+        );
+    }
+    let args = if parsed.args.is_null() {
+        json!({})
+    } else {
+        parsed.args
+    };
+    let request = ToolExecRequest {
+        contact_id: claims.sub,
+        run_id: claims.run_id,
+        tool: tool.clone(),
+        args,
+    };
+    match state.tools.execute(request).await {
+        Ok(value) => {
+            let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            state.audit.record(
+                "tool_exec",
+                Some(claims.sub),
+                Some(claims.run_id),
+                &tool,
+                if ok { "ok" } else { "tool_error" },
+                json!({"ok": ok}),
+            );
+            (StatusCode::OK, Json(value)).into_response()
+        }
+        Err(message) => {
+            state.audit.record(
+                "tool_exec",
+                Some(claims.sub),
+                Some(claims.run_id),
+                &tool,
+                "backend_error",
+                json!({"error": message}),
+            );
+            gw_error(StatusCode::BAD_GATEWAY, "tool_execution_failed", message)
+        }
+    }
+}
+
 fn url_authority(url: &Url) -> String {
     match url.port() {
         Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
@@ -1596,6 +1990,8 @@ async fn internal_complete(
     let action = format!("llm_complete_internal:{service}");
     match forward_llm(
         &state,
+        &state.upstream,
+        state.config.llm_api_key.as_deref().unwrap_or(""),
         "chat/completions",
         obj.clone(),
         &action,
@@ -1649,6 +2045,8 @@ async fn internal_embed(
     let action = format!("llm_embed_internal:{service}");
     match forward_llm(
         &state,
+        &state.upstream,
+        state.config.llm_api_key.as_deref().unwrap_or(""),
         "embeddings",
         obj.clone(),
         &action,
@@ -2389,6 +2787,56 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(450));
     }
 
+    #[tokio::test]
+    async fn run_key_registration_requires_internal_token_and_binds_contact_run() {
+        let state = default_state(StubUpstream::returning(200, json!({})));
+        let router = build_router(state.clone());
+        let contact = Uuid::new_v4();
+        let run = Uuid::new_v4();
+        let body = json!({
+            "contact_id": contact,
+            "run_id": run,
+            "base_url": "https://api.example.com/v1",
+            "model": "byok-model",
+            "api_key": "byok-secret-123"
+        });
+        let (status, _) = send(
+            &router,
+            Method::POST,
+            "/internal/sandbox/v1/run-key",
+            vec![],
+            body.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let headers = vec![
+            (
+                HeaderName::from_static("x-internal-token"),
+                "test-internal-token".to_string(),
+            ),
+            (HeaderName::from_static("x-service"), "worker".to_string()),
+        ];
+        let (status, resp) = send(
+            &router,
+            Method::POST,
+            "/internal/sandbox/v1/run-key",
+            headers,
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        let entry = state.get_run_key(contact, run).expect("run key stored");
+        assert_eq!(entry.base_url, "https://api.example.com/v1");
+        assert_eq!(entry.model, "byok-model");
+        assert_eq!(entry.api_key, "byok-secret-123");
+        assert!(state.get_run_key(Uuid::new_v4(), run).is_none());
+        let audit = serde_json::to_string(&state.audit.entries()).unwrap();
+        assert!(
+            !audit.contains("byok-secret-123"),
+            "audit leaked key: {audit}"
+        );
+    }
+
     #[test]
     fn host_allowlist_and_proxy_token_parsing() {
         let config = GatewayConfig::for_tests();
@@ -2428,5 +2876,149 @@ mod tests {
         assert_eq!(parse_proxy_token("Digest foo"), None);
         assert!(config.is_ip_allowed("93.184.216.34".parse().unwrap()));
         assert!(!config.is_ip_allowed("127.0.0.1".parse().unwrap()));
+    }
+
+    #[derive(Default)]
+    struct RecordingTools {
+        calls: Mutex<Vec<ToolExecRequest>>,
+        response: Value,
+    }
+
+    #[async_trait]
+    impl ToolDispatcher for RecordingTools {
+        async fn execute(&self, request: ToolExecRequest) -> Result<Value, String> {
+            self.calls.lock().unwrap().push(request);
+            Ok(self.response.clone())
+        }
+    }
+
+    fn state_with_tools(tools: Arc<RecordingTools>) -> Arc<GatewayState> {
+        let config = GatewayConfig::for_tests();
+        let quota = Arc::new(MemoryQuotaTracker::new(
+            config.llm_rpm_per_contact,
+            config.llm_daily_tokens_per_contact,
+        ));
+        GatewayState::with_parts_and_tools(
+            config,
+            StubFetcher::new(200, "fetched"),
+            Arc::new(StubResolver { ips: vec![] }),
+            StubUpstream::returning(200, json!({})),
+            quota,
+            tools,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn tools_exec_enforces_allowlist_token_and_forwards_verified_identity() {
+        let tools = Arc::new(RecordingTools {
+            calls: Mutex::new(Vec::new()),
+            response: json!({"ok": true, "output": {"path": "a.txt", "content": "hi"}}),
+        });
+        let state = state_with_tools(tools.clone());
+        let router = build_router(state.clone());
+        let jwt = SandboxJwtService::new(&state.config.sandbox_jwt_secret, 900);
+        let contact_id = Uuid::new_v4();
+        let run_id = Uuid::new_v4();
+
+        // Missing token -> 401.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/internal/sandbox/v1/tools/exec",
+            vec![],
+            json!({"tool": "workspace_read", "args": {"path": "a.txt"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"]["code"], "invalid_token");
+
+        // allow_tools=false -> 403 tool_not_allowed, dispatcher untouched.
+        let (token_off, _) = jwt
+            .issue(
+                contact_id,
+                run_id,
+                false,
+                vec!["memory_search".into(), "reply".into()],
+                vec![],
+                Utc::now(),
+            )
+            .unwrap();
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/internal/sandbox/v1/tools/exec",
+            auth_header(&token_off),
+            json!({"tool": "workspace_read", "args": {"path": "a.txt"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "tool_not_allowed");
+        assert!(tools.calls.lock().unwrap().is_empty());
+
+        // allow_tools=true with only workspace_read in claims.
+        let (token_on, _) = jwt
+            .issue(
+                contact_id,
+                run_id,
+                true,
+                vec!["workspace_read".into(), "workspace_list".into()],
+                vec![],
+                Utc::now(),
+            )
+            .unwrap();
+        // Tool outside claims whitelist -> 403.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/internal/sandbox/v1/tools/exec",
+            auth_header(&token_on),
+            json!({"tool": "workspace_write", "args": {"path": "b", "content": "x"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "tool_not_allowed");
+        assert_eq!(body["error"]["details"]["tool"], "workspace_write");
+        // Non-workspace tool on this endpoint -> 403.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/internal/sandbox/v1/tools/exec",
+            auth_header(&token_on),
+            json!({"tool": "bash", "args": {"command": "id"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "tool_not_allowed");
+        assert!(tools.calls.lock().unwrap().is_empty());
+
+        // Allowed call: identity comes from the token, not the body.
+        let (status, body) = send(
+            &router,
+            Method::POST,
+            "/internal/sandbox/v1/tools/exec",
+            auth_header(&token_on),
+            json!({
+                "tool": "workspace_read",
+                "args": {"path": "a.txt"},
+                "contact_id": Uuid::new_v4(),
+                "run_id": Uuid::new_v4()
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["output"]["content"], "hi");
+        let calls = tools.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].contact_id, contact_id);
+        assert_eq!(calls[0].run_id, run_id);
+        assert_eq!(calls[0].tool, "workspace_read");
+        assert_eq!(calls[0].args, json!({"path": "a.txt"}));
+        assert!(state
+            .audit
+            .entries()
+            .iter()
+            .any(|e| e.action == "tool_exec" && e.outcome == "ok"));
     }
 }

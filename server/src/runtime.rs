@@ -13,6 +13,7 @@ use anyhow::Result;
 
 use crate::config::Config;
 use crate::repos::Repos;
+use crate::services::ai::{AiService, ByokReplyEngine};
 use crate::services::pi::PiReplyEngine;
 use crate::services::pi_cli::{
     AgentCliPiAdapter, DockerExecPiExecutor, LocalPiCliExecutor, PiCliSpec,
@@ -64,42 +65,61 @@ pub fn build_execution_runtime_with(
         None => Arc::new(UnimplementedSandboxOrchestrator),
     };
 
-    let reply_engine: Arc<dyn ReplyEngine> = match config.sandbox_runner.as_str() {
-        "docker" => {
-            let executor =
-                DockerExecPiExecutor::new(orchestrator.clone(), config.sandbox_image.clone());
-            let adapter = AgentCliPiAdapter::new(
-                Arc::new(executor),
-                cli,
-                sandbox_jwt.clone(),
-                config.sandbox_gateway_url.clone(),
-            )
-            .with_proxy_url(Some(config.sandbox_proxy_url.clone()));
-            Arc::new(PiReplyEngine::with_options(
-                Arc::new(adapter),
-                config.pi_timeout_ms,
-                Vec::new(),
-            ))
-        }
-        "local" => {
-            let adapter = AgentCliPiAdapter::new(
-                Arc::new(LocalPiCliExecutor),
-                cli,
-                sandbox_jwt.clone(),
-                config.sandbox_gateway_url.clone(),
-            );
-            Arc::new(PiReplyEngine::with_options(
-                Arc::new(adapter),
-                config.pi_timeout_ms,
-                Vec::new(),
-            ))
-        }
-        // Bubble up config validation errors (already rejected by Config::from_env).
-        other => {
-            if other != "stub" {
-                anyhow::bail!("unsupported SANDBOX_RUNNER: {other}");
+    let ai_service = Arc::new(AiService::from_config(config, repos.clone()));
+    let engine_mode: &str = match config.reply_engine.as_str() {
+        "auto" => {
+            if config.sandbox_runner == "stub" {
+                "byok"
+            } else {
+                "pi"
             }
-            Arc::new(StubReplyEngine)
+        }
+        other => other,
+    };
+    let reply_engine: Arc<dyn ReplyEngine> = if engine_mode == "byok" {
+        Arc::new(ByokReplyEngine::new(ai_service.clone()))
+    } else if engine_mode == "stub" {
+        Arc::new(StubReplyEngine)
+    } else {
+        match config.sandbox_runner.as_str() {
+            "docker" => {
+                let executor =
+                    DockerExecPiExecutor::new(orchestrator.clone(), config.sandbox_image.clone());
+                let adapter = AgentCliPiAdapter::new(
+                    Arc::new(executor),
+                    cli,
+                    sandbox_jwt.clone(),
+                    config.sandbox_gateway_url.clone(),
+                )
+                .with_proxy_url(Some(config.sandbox_proxy_url.clone()))
+                .with_internal_token(config.internal_token.clone());
+                Arc::new(PiReplyEngine::with_options(
+                    Arc::new(adapter),
+                    config.pi_timeout_ms,
+                    Vec::new(),
+                ))
+            }
+            "local" => {
+                let adapter = AgentCliPiAdapter::new(
+                    Arc::new(LocalPiCliExecutor),
+                    cli,
+                    sandbox_jwt.clone(),
+                    config.sandbox_gateway_url.clone(),
+                )
+                .with_internal_token(config.internal_token.clone());
+                Arc::new(PiReplyEngine::with_options(
+                    Arc::new(adapter),
+                    config.pi_timeout_ms,
+                    Vec::new(),
+                ))
+            }
+            // Bubble up config validation errors (already rejected by Config::from_env).
+            other => {
+                if other != "stub" {
+                    anyhow::bail!("unsupported SANDBOX_RUNNER: {other}");
+                }
+                Arc::new(StubReplyEngine)
+            }
         }
     };
 

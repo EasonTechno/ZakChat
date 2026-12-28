@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
+use crate::models::ai::UserAiSetting;
 use crate::models::attachment::Attachment;
 use crate::models::conversation::{Conversation, ConversationMember, ConversationType};
 use crate::models::email_code::{EmailCode, EmailCodePurpose};
@@ -54,6 +55,8 @@ struct MemoryData {
     sync_events: Vec<SyncEvent>,
     next_sync_event_id: i64,
     email_codes: Vec<EmailCode>,
+    ai_settings: Vec<UserAiSetting>,
+    distill_jobs: Vec<PersonaDistillJob>,
 }
 
 impl MemoryData {
@@ -115,7 +118,8 @@ pub fn memory_repos() -> Repos {
         virtual_contacts: Arc::new(MemoryVirtualContactRepo(store.clone())),
         sync: Arc::new(MemorySyncRepo(store.clone())),
         groups: Arc::new(MemoryGroupRepo(store.clone())),
-        email_codes: Arc::new(MemoryEmailCodeRepo(store)),
+        email_codes: Arc::new(MemoryEmailCodeRepo(store.clone())),
+        ai_settings: Arc::new(MemoryAiSettingsRepo(store)),
     }
 }
 
@@ -129,6 +133,41 @@ pub struct MemoryVirtualContactRepo(MemoryStore);
 pub struct MemorySyncRepo(MemoryStore);
 pub struct MemoryGroupRepo(MemoryStore);
 pub struct MemoryEmailCodeRepo(MemoryStore);
+pub struct MemoryAiSettingsRepo(MemoryStore);
+
+#[async_trait]
+impl UserAiSettingsRepo for MemoryAiSettingsRepo {
+    async fn find_ai_setting(&self, user_id: Uuid) -> AppResult<Option<UserAiSetting>> {
+        self.0.with(|db| {
+            Ok(db
+                .ai_settings
+                .iter()
+                .find(|s| s.user_id == user_id)
+                .cloned())
+        })
+    }
+    async fn upsert_ai_setting(&self, setting: UserAiSetting) -> AppResult<UserAiSetting> {
+        self.0.with(|db| {
+            if let Some(existing) = db
+                .ai_settings
+                .iter_mut()
+                .find(|s| s.user_id == setting.user_id)
+            {
+                *existing = setting.clone();
+            } else {
+                db.ai_settings.push(setting.clone());
+            }
+            Ok(setting)
+        })
+    }
+    async fn delete_ai_setting(&self, user_id: Uuid) -> AppResult<bool> {
+        self.0.with(|db| {
+            let before = db.ai_settings.len();
+            db.ai_settings.retain(|s| s.user_id != user_id);
+            Ok(db.ai_settings.len() < before)
+        })
+    }
+}
 
 #[async_trait]
 impl UserRepo for MemoryUserRepo {
@@ -1019,13 +1058,21 @@ impl MessageRepo for MemoryMessageRepo {
             Ok(items)
         })
     }
-    async fn recall_message(&self, id: Uuid, now: DateTime<Utc>) -> AppResult<Option<Message>> {
+    async fn recall_message(
+        &self,
+        id: Uuid,
+        delete_kind: &str,
+        deleted_by: Uuid,
+        now: DateTime<Utc>,
+    ) -> AppResult<Option<Message>> {
         self.0.with(|db| {
             let Some(m) = db.messages.iter_mut().find(|m| m.id == id) else {
                 return Ok(None);
             };
             if m.deleted_at.is_none() {
                 m.deleted_at = Some(now);
+                m.delete_kind = Some(delete_kind.to_string());
+                m.deleted_by = Some(deleted_by);
                 m.content = None;
                 db.message_attachments.retain(|(mid, _, _)| *mid != id);
             }
@@ -1211,6 +1258,55 @@ impl AttachmentRepo for MemoryAttachmentRepo {
         self.0.with(|db| {
             Ok(db.message_attachments.iter().any(|(_, aid, _)| *aid == id)
                 || db.moments_media.iter().any(|m| m.attachment_id == id))
+        })
+    }
+    async fn is_visible_to_user(&self, attachment_id: Uuid, user_id: Uuid) -> AppResult<bool> {
+        self.0.with(|db| {
+            use crate::models::attachment::AttachmentStatus;
+            let Some(att) = db.attachments.iter().find(|a| a.id == attachment_id) else {
+                return Ok(false);
+            };
+            if att.status != AttachmentStatus::Ready {
+                return Ok(false);
+            }
+            if att.uploader_id == user_id
+                || att.purpose == crate::models::attachment::AttachmentPurpose::Avatar
+            {
+                return Ok(true);
+            }
+            let in_conversation = db.message_attachments.iter().any(|(mid, aid, _)| {
+                *aid == attachment_id
+                    && db.messages.iter().any(|m| {
+                        m.id == *mid && {
+                            db.conversation_members.iter().any(|cm| {
+                                cm.conversation_id == m.conversation_id
+                                    && cm.user_id == user_id
+                                    && cm.left_at.is_none()
+                            })
+                        }
+                    })
+            });
+            if in_conversation {
+                return Ok(true);
+            }
+            let in_moment = db.moments_media.iter().any(|mm| {
+                mm.attachment_id == attachment_id
+                    && db.moments.iter().any(|mo| {
+                        mo.id == mm.moment_id
+                            && mo.deleted_at.is_none()
+                            && (mo.author_id == user_id
+                                || mo.visibility == MomentVisibility::Public
+                                || (mo.visibility == MomentVisibility::Friends
+                                    && db.friendships.iter().any(|f| {
+                                        f.status == FriendshipStatus::Accepted
+                                            && ((f.requester_id == mo.author_id
+                                                && f.addressee_id == user_id)
+                                                || (f.addressee_id == mo.author_id
+                                                    && f.requester_id == user_id))
+                                    })))
+                    })
+            });
+            Ok(in_moment)
         })
     }
 }
@@ -1746,8 +1842,10 @@ impl VirtualContactRepo for MemoryVirtualContactRepo {
                 .cloned()
                 .collect();
             items.sort_by(|a, b| {
-                b.importance
-                    .cmp(&a.importance)
+                let a_ai = matches!(a.source, MemorySource::Ai);
+                let b_ai = matches!(b.source, MemorySource::Ai);
+                a_ai.cmp(&b_ai)
+                    .then(b.importance.cmp(&a.importance))
                     .then(b.created_at.cmp(&a.created_at))
                     .then(b.id.cmp(&a.id))
             });
@@ -1756,6 +1854,48 @@ impl VirtualContactRepo for MemoryVirtualContactRepo {
                 let _ = items.split_off(limit);
             }
             Ok(items)
+        })
+    }
+    async fn list_impersonation_memories(&self, contact_id: Uuid) -> AppResult<Vec<Memory>> {
+        self.0.with(|db| {
+            let mut items: Vec<Memory> = db
+                .memories
+                .iter()
+                .filter(|m| m.contact_id == contact_id && m.source == MemorySource::Impersonation)
+                .cloned()
+                .collect();
+            items.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+            Ok(items)
+        })
+    }
+    async fn prune_memories(
+        &self,
+        contact_id: Uuid,
+        source: MemorySource,
+        keep: i64,
+    ) -> AppResult<u64> {
+        self.0.with(|db| {
+            let mut matching: Vec<Memory> = db
+                .memories
+                .iter()
+                .filter(|m| m.contact_id == contact_id && m.source == source)
+                .cloned()
+                .collect();
+            matching.sort_by(|a, b| {
+                b.updated_at
+                    .cmp(&a.updated_at)
+                    .then(b.created_at.cmp(&a.created_at))
+                    .then(b.id.cmp(&a.id))
+            });
+            let keep = keep.max(1) as usize;
+            if matching.len() <= keep {
+                return Ok(0);
+            }
+            let remove_ids: std::collections::HashSet<Uuid> =
+                matching.into_iter().skip(keep).map(|m| m.id).collect();
+            let before = db.memories.len();
+            db.memories.retain(|m| !remove_ids.contains(&m.id));
+            Ok((before - db.memories.len()) as u64)
         })
     }
     async fn create_distillation(
@@ -1893,6 +2033,55 @@ impl VirtualContactRepo for MemoryVirtualContactRepo {
             };
             *existing = distillation;
             Ok(Some(existing.clone()))
+        })
+    }
+    async fn upsert_distill_job(&self, job: PersonaDistillJob) -> AppResult<PersonaDistillJob> {
+        self.0.with(|db| {
+            if let Some(existing) = db
+                .distill_jobs
+                .iter_mut()
+                .find(|j| j.contact_id == job.contact_id)
+            {
+                *existing = job.clone();
+            } else {
+                db.distill_jobs.push(job.clone());
+            }
+            Ok(job)
+        })
+    }
+    async fn claim_due_distill_jobs(
+        &self,
+        limit: i64,
+        now: DateTime<Utc>,
+    ) -> AppResult<Vec<PersonaDistillJob>> {
+        self.0.with(|db| {
+            let mut indices: Vec<usize> = db
+                .distill_jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| j.due_at <= now)
+                .map(|(i, _)| i)
+                .collect();
+            indices.sort_by_key(|i| (db.distill_jobs[*i].due_at, db.distill_jobs[*i].contact_id));
+            let limit = limit.max(0) as usize;
+            if indices.len() > limit {
+                let _ = indices.split_off(limit);
+            }
+            let mut claimed = Vec::new();
+            let mut removed = Vec::new();
+            for i in indices {
+                removed.push(db.distill_jobs[i].contact_id);
+                claimed.push(db.distill_jobs[i].clone());
+            }
+            db.distill_jobs.retain(|j| !removed.contains(&j.contact_id));
+            Ok(claimed)
+        })
+    }
+    async fn delete_distill_job(&self, contact_id: Uuid) -> AppResult<bool> {
+        self.0.with(|db| {
+            let before = db.distill_jobs.len();
+            db.distill_jobs.retain(|j| j.contact_id != contact_id);
+            Ok(db.distill_jobs.len() < before)
         })
     }
     async fn insert_trigger(&self, trigger: VcTrigger) -> AppResult<VcTrigger> {

@@ -43,6 +43,10 @@ pub struct Message {
     pub meta: serde_json::Value,
     pub edited_at: Option<DateTime<Utc>>,
     pub deleted_at: Option<DateTime<Utc>>,
+    /// `recall` (time-limited sender/creator recall) or `delete` (sender/group
+    /// owner/admin delete). `None` while not deleted (and for legacy rows).
+    pub delete_kind: Option<String>,
+    pub deleted_by: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -66,6 +70,8 @@ pub struct MessageView {
     pub edited_at: Option<DateTime<Utc>>,
     pub deleted: bool,
     pub deleted_at: Option<DateTime<Utc>>,
+    pub delete_kind: Option<String>,
+    pub deleted_by: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
 

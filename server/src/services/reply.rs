@@ -23,8 +23,15 @@ pub const BASELINE_TOOL_NAMES: &[&str] = &["memory_search", "reply"];
 pub const CAPABILITY_TOOL_NAMES: &[&str] = &[
     "bash",
     "http_fetch",
+    "workspace_list",
     "workspace_read",
     "workspace_write",
+    "workspace_edit",
+    "workspace_mkdir",
+    "workspace_move",
+    "workspace_delete",
+    "workspace_search",
+    "workspace_stat",
     "memory_save",
 ];
 
@@ -90,15 +97,82 @@ fn default_tool_schema(name: &str) -> serde_json::Value {
             "properties": { "url": { "type": "string" }, "method": { "type": "string" } },
             "required": ["url"]
         }),
+        "workspace_list" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "relative directory path (empty = workspace root)" },
+                "recursive": { "type": "boolean" }
+            }
+        }),
         "workspace_read" => serde_json::json!({
             "type": "object",
-            "properties": { "path": { "type": "string" } },
+            "properties": {
+                "path": { "type": "string" },
+                "offset": { "type": "integer", "minimum": 0 },
+                "length": { "type": "integer", "minimum": 0 },
+                "range": {
+                    "type": "object",
+                    "properties": {
+                        "offset": { "type": "integer", "minimum": 0 },
+                        "length": { "type": "integer", "minimum": 0 }
+                    }
+                }
+            },
             "required": ["path"]
         }),
         "workspace_write" => serde_json::json!({
             "type": "object",
-            "properties": { "path": { "type": "string" }, "content": { "type": "string" } },
+            "properties": {
+                "path": { "type": "string" },
+                "content": { "type": "string" },
+                "append": { "type": "boolean" }
+            },
             "required": ["path", "content"]
+        }),
+        "workspace_edit" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "old": { "type": "string" },
+                "new": { "type": "string" },
+                "replace_all": { "type": "boolean" }
+            },
+            "required": ["path", "old", "new"]
+        }),
+        "workspace_mkdir" => serde_json::json!({
+            "type": "object",
+            "properties": { "path": { "type": "string" } },
+            "required": ["path"]
+        }),
+        "workspace_move" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "from": { "type": "string" },
+                "to": { "type": "string" },
+                "overwrite": { "type": "boolean" }
+            },
+            "required": ["from", "to"]
+        }),
+        "workspace_delete" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "permanent": { "type": "boolean", "description": "false (default) moves the file to .trash" }
+            },
+            "required": ["path"]
+        }),
+        "workspace_search" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string" },
+                "glob": { "type": "string", "description": "optional path glob such as **/*.md" }
+            },
+            "required": ["query"]
+        }),
+        "workspace_stat" => serde_json::json!({
+            "type": "object",
+            "properties": { "path": { "type": "string" } },
+            "required": ["path"]
         }),
         "memory_save" => serde_json::json!({
             "type": "object",
@@ -126,6 +200,27 @@ impl Default for ToolRegistry {
     }
 }
 
+/// Per-run creator BYOK credentials resolved by the worker. They are carried
+/// only in host memory and registered with the host gateway for the run
+/// (`POST /internal/sandbox/v1/run-key`); they are never serialized into the
+/// sandbox request or logs. `Debug` redacts the key.
+#[derive(Clone)]
+pub struct ByokRunConfig {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+}
+
+impl std::fmt::Debug for ByokRunConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ByokRunConfig")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ReplyContext {
     /// Pre-allocated `vc_runs.id`; used as the AI message `client_msg_id`.
@@ -134,6 +229,8 @@ pub struct ReplyContext {
     pub progress: Option<tokio::sync::mpsc::Sender<ReplyProgressEvent>>,
     pub trigger_id: Uuid,
     pub virtual_contact_id: Uuid,
+    /// Virtual contact display name (used by BYOK/prompt construction).
+    pub virtual_contact_name: String,
     pub owner_id: Uuid,
     pub requester_id: Uuid,
     pub conversation_id: Uuid,
@@ -149,6 +246,9 @@ pub struct ReplyContext {
     /// Per-contact `virtual_contacts.network_allowlist` (merged into the
     /// short-lived SANDBOX_TOKEN claims).
     pub network_allowlist: Vec<String>,
+    /// Creator's BYOK config for this run (host-only; registered with the
+    /// gateway out-of-band, never sent into the sandbox).
+    pub byok: Option<ByokRunConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,6 +374,8 @@ mod tests {
             meta: serde_json::json!({}),
             edited_at: None,
             deleted_at: None,
+            delete_kind: None,
+            deleted_by: None,
             created_at: now,
         };
         let out = ExtractivePersonaDistiller.distill(&DistillInput {

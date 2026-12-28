@@ -219,7 +219,11 @@ async fn profile_password_and_device_management() {
     assert!(updated.body["avatar_url"]
         .as_str()
         .unwrap()
-        .contains("X-Amz-Signature="));
+        .contains("/api/v1/media/"));
+    assert!(updated.body["avatar_url"]
+        .as_str()
+        .unwrap()
+        .contains("/content?token="));
     let cleared = app
         .patch(
             "/api/v1/me",

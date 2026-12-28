@@ -1,3 +1,5 @@
+pub mod ai;
+pub mod app_release;
 pub mod attachment;
 pub mod conversation;
 pub mod email_code;
@@ -5,6 +7,7 @@ pub mod friend;
 pub mod group;
 pub mod message;
 pub mod moment;
+pub mod persona;
 pub mod sync;
 pub mod user;
 pub mod virtual_contact;

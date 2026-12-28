@@ -2,15 +2,18 @@
 //! (MinIO, AWS S3, ...). No network I/O happens here: URLs are signed locally.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures_util::TryStreamExt;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::config::S3Config;
 use crate::error::{AppError, AppResult};
-use crate::storage::{ObjectStorage, PresignedRequest};
+use crate::storage::{ObjectBody, ObjectStorage, PresignedRequest};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -18,6 +21,9 @@ const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 const SERVICE: &str = "s3";
 const TERMINATOR: &str = "aws4_request";
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
+
+/// TTL used for server-side internal GETs when streaming attachment content.
+const INTERNAL_GET_TTL_SECS: u64 = 300;
 
 /// Parameters for a single presigned URL. Exposed so unit tests can verify the
 /// signer against AWS' published test vector.
@@ -133,14 +139,25 @@ pub fn presign_v4(params: &PresignParams<'_>) -> PresignOutput {
 #[derive(Clone)]
 pub struct S3Presigner {
     config: S3Config,
+    client: reqwest::Client,
 }
 
 impl S3Presigner {
     pub fn from_config(config: &S3Config) -> AppResult<Self> {
         Url::parse(&config.endpoint)
             .map_err(|e| AppError::internal(anyhow::anyhow!("invalid S3_ENDPOINT: {e}")))?;
+        if let Some(internal) = &config.internal_endpoint {
+            Url::parse(internal).map_err(|e| {
+                AppError::internal(anyhow::anyhow!("invalid S3_INTERNAL_ENDPOINT: {e}"))
+            })?;
+        }
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| AppError::internal(anyhow::anyhow!("build storage http client: {e}")))?;
         Ok(Self {
             config: config.clone(),
+            client,
         })
     }
 
@@ -169,7 +186,31 @@ impl S3Presigner {
         expires_in_secs: u64,
         now: DateTime<Utc>,
     ) -> AppResult<PresignedRequest> {
-        self.presign("GET", bucket, key, expires_in_secs, now)
+        self.presign_with_endpoint(
+            &self.config.endpoint,
+            "GET",
+            bucket,
+            key,
+            expires_in_secs,
+            now,
+        )
+    }
+
+    /// Presigns a GET against the internal endpoint (`S3_INTERNAL_ENDPOINT`
+    /// when configured, otherwise `S3_ENDPOINT`). Used by the content proxy.
+    pub fn presign_get_internal_at(
+        &self,
+        bucket: &str,
+        key: &str,
+        expires_in_secs: u64,
+        now: DateTime<Utc>,
+    ) -> AppResult<PresignedRequest> {
+        let endpoint = self
+            .config
+            .internal_endpoint
+            .as_deref()
+            .unwrap_or(&self.config.endpoint);
+        self.presign_with_endpoint(endpoint, "GET", bucket, key, expires_in_secs, now)
     }
 
     fn presign(
@@ -180,8 +221,27 @@ impl S3Presigner {
         expires_in_secs: u64,
         now: DateTime<Utc>,
     ) -> AppResult<PresignedRequest> {
-        let endpoint = Url::parse(&self.config.endpoint)
-            .map_err(|e| AppError::internal(anyhow::anyhow!("invalid S3_ENDPOINT: {e}")))?;
+        self.presign_with_endpoint(
+            &self.config.endpoint,
+            method,
+            bucket,
+            key,
+            expires_in_secs,
+            now,
+        )
+    }
+
+    fn presign_with_endpoint(
+        &self,
+        endpoint_url: &str,
+        method: &str,
+        bucket: &str,
+        key: &str,
+        expires_in_secs: u64,
+        now: DateTime<Utc>,
+    ) -> AppResult<PresignedRequest> {
+        let endpoint = Url::parse(endpoint_url)
+            .map_err(|e| AppError::internal(anyhow::anyhow!("invalid S3 endpoint: {e}")))?;
         let scheme = endpoint.scheme();
         let host_name = endpoint
             .host_str()
@@ -227,6 +287,7 @@ impl S3Presigner {
     }
 }
 
+#[async_trait]
 impl ObjectStorage for S3Presigner {
     fn presign_put(
         &self,
@@ -245,6 +306,40 @@ impl ObjectStorage for S3Presigner {
     ) -> AppResult<PresignedRequest> {
         self.presign_get_at(bucket, key, expires_in_secs, Utc::now())
     }
+
+    async fn get_object(&self, bucket: &str, key: &str) -> AppResult<ObjectBody> {
+        let req = self.presign_get_internal_at(bucket, key, INTERNAL_GET_TTL_SECS, Utc::now())?;
+        let resp = self
+            .client
+            .get(&req.url)
+            .send()
+            .await
+            .map_err(|e| AppError::Unavailable {
+                code: "storage_unavailable",
+                message: format!("对象存储暂时不可用: {e}"),
+            })?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(AppError::not_found());
+        }
+        if !status.is_success() {
+            return Err(AppError::internal(anyhow::anyhow!(
+                "object storage returned HTTP {status} for {bucket}/{key}"
+            )));
+        }
+        let content_length = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        let stream = resp
+            .bytes_stream()
+            .map_err(|e| std::io::Error::other(format!("object stream error: {e}")));
+        Ok(ObjectBody {
+            content_length,
+            stream: Box::pin(stream),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -262,6 +357,7 @@ mod tests {
             force_path_style: true,
             upload_presign_ttl_secs: 600,
             signed_url_ttl_secs: 3600,
+            internal_endpoint: None,
         }
     }
 
@@ -316,6 +412,32 @@ mod tests {
             .presign_put_at("zakchat", "attachments/message_image/u/a b.png", 900, now)
             .unwrap();
         assert_eq!(put.url, put_again.url);
+    }
+
+    #[test]
+    fn internal_endpoint_is_used_for_server_side_gets_only() {
+        let mut cfg = config();
+        cfg.internal_endpoint = Some("http://minio:9000".to_string());
+        let presigner = S3Presigner::from_config(&cfg).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+        let put = presigner
+            .presign_put_at("zakchat", "u/1/a.png", 600, now)
+            .unwrap();
+        assert!(put
+            .url
+            .starts_with("http://localhost:9000/zakchat/u/1/a.png?"));
+        let internal = presigner
+            .presign_get_internal_at("zakchat", "u/1/a.png", 300, now)
+            .unwrap();
+        assert!(internal
+            .url
+            .starts_with("http://minio:9000/zakchat/u/1/a.png?"));
+        let public_get = presigner
+            .presign_get_at("zakchat", "u/1/a.png", 300, now)
+            .unwrap();
+        assert!(public_get
+            .url
+            .starts_with("http://localhost:9000/zakchat/u/1/a.png?"));
     }
 
     #[test]

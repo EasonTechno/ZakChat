@@ -659,12 +659,30 @@ async fn impersonation_memories_and_distillation() {
     .await;
     assert_eq!(friend_msg.status, StatusCode::CREATED);
 
-    // Memories: empty initially; manual add; duplicate conflict; filters.
-    let empty = app
+    // Memories: impersonation text messages are auto-recorded with
+    // source=impersonation (global per contact, deduplicated; image captions
+    // are not text samples). Manual add / duplicate conflict / filters below.
+    let seeded = app
         .get(&format!("{base}/memories"), Some(&owner.token))
         .await;
-    assert_eq!(empty.status, StatusCode::OK);
-    assert!(empty.arr("items").is_empty());
+    assert_eq!(seeded.status, StatusCode::OK);
+    let imp_mems: Vec<&Value> = seeded
+        .arr("items")
+        .iter()
+        .filter(|m| m["source"] == "impersonation")
+        .collect();
+    assert_eq!(imp_mems.len(), 2, "{}", seeded.body);
+    assert!(imp_mems
+        .iter()
+        .any(|m| m["content"] == "I love jasmine tea"));
+    assert!(imp_mems
+        .iter()
+        .any(|m| m["content"] == "hello from the owner chat"));
+    assert!(seeded
+        .arr("items")
+        .iter()
+        .all(|m| m["content"] != "my snack"));
+    assert!(seeded.arr("items").iter().all(|m| m["source"] != "ai"));
     let manual = app
         .post(
             &format!("{base}/memories"),
@@ -745,6 +763,22 @@ async fn impersonation_memories_and_distillation() {
         "client_msg_id": Uuid::new_v4().to_string(), "conversation_id": group_conv, "content_type": "text", "content": "speaks quietly and warmly"
     }))).await;
     assert_eq!(imp3.status, StatusCode::CREATED);
+
+    // BYOK config + mock LLM returning the 7-dimension persona JSON.
+    let mock = MockLlm::start(vec![mock_persona_response(
+        "I love jasmine tea；hello from the owner chat；speaks quietly and warmly",
+    )])
+    .await;
+    let cfg = configure_byok(
+        &app,
+        &owner.token,
+        &mock.base_url,
+        "openai",
+        "mock-model",
+        "sk-owner-distill-key",
+    )
+    .await;
+    assert_eq!(cfg.status, StatusCode::OK, "{}", cfg.body);
 
     let distill = app
         .post(
@@ -850,6 +884,23 @@ async fn impersonation_memories_and_distillation() {
     );
     assert_eq!(cleared_manual.body["deleted_count"], 1);
     assert_eq!(cleared_manual.body["source"], "manual");
+    // Manual cleared; impersonation memories remain and are all source=impersonation.
+    let after_manual = app
+        .get(&format!("{base}/memories"), Some(&owner.token))
+        .await;
+    assert_eq!(after_manual.arr("items").len(), 3, "{}", after_manual.body);
+    assert!(after_manual
+        .arr("items")
+        .iter()
+        .all(|m| m["source"] == "impersonation"));
+    let cleared_imp = app
+        .delete(
+            &format!("{base}/memories?source=impersonation"),
+            Some(&owner.token),
+        )
+        .await;
+    assert_eq!(cleared_imp.status, StatusCode::OK, "{}", cleared_imp.body);
+    assert_eq!(cleared_imp.body["deleted_count"], 3);
     assert!(app
         .get(&format!("{base}/memories"), Some(&owner.token))
         .await

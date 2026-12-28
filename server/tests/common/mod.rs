@@ -597,3 +597,245 @@ pub fn assert_error(res: &TestResponse, status: StatusCode, code: &str) {
         assert_eq!(header.to_str().unwrap(), res.request_id());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Mock LLM HTTP server (for BYOK / suggestions / persona distillation tests)
+// ---------------------------------------------------------------------------
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+
+use axum::extract::State as AxumState;
+use axum::http::{
+    HeaderMap as AxumHeaderMap, Method as AxumMethod, StatusCode as AxumStatusCode, Uri as AxumUri,
+};
+use axum::response::{IntoResponse as _, Response as AxumResponse};
+use axum::Router as AxumRouter;
+
+#[derive(Debug, Clone)]
+pub struct MockLlmRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: HashMap<String, String>,
+    pub body: Value,
+}
+
+impl MockLlmRequest {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(|s| s.as_str())
+    }
+    /// Concatenated text of all message contents in the request body.
+    pub fn all_text(&self) -> String {
+        let mut out = String::new();
+        if let Some(msgs) = self.body.get("messages").and_then(|m| m.as_array()) {
+            for m in msgs {
+                if let Some(content) = m.get("content").and_then(|c| c.as_str()) {
+                    out.push_str(content);
+                    out.push('\n');
+                }
+            }
+        }
+        if let Some(system) = self.body.get("system").and_then(|s| s.as_str()) {
+            out.push_str(system);
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MockLlmResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+impl MockLlmResponse {
+    pub fn raw(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: body.into(),
+        }
+    }
+    pub fn json(status: u16, value: Value) -> Self {
+        Self::raw(status, value.to_string())
+    }
+    pub fn openai_text(text: &str) -> Self {
+        Self::json(
+            200,
+            json!({
+                "id": "chatcmpl-mock",
+                "model": "mock-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18}
+            }),
+        )
+    }
+    pub fn anthropic_text(text: &str) -> Self {
+        Self::json(
+            200,
+            json!({
+                "id": "msg_mock",
+                "type": "message",
+                "role": "assistant",
+                "model": "mock-anthropic",
+                "content": [{"type": "text", "text": text}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 11, "output_tokens": 7}
+            }),
+        )
+    }
+}
+
+struct MockLlmState {
+    responses: Mutex<VecDeque<MockLlmResponse>>,
+    last: Mutex<Option<MockLlmResponse>>,
+    requests: Mutex<Vec<MockLlmRequest>>,
+}
+
+async fn mock_llm_handler(
+    AxumState(state): AxumState<Arc<MockLlmState>>,
+    method: AxumMethod,
+    uri: AxumUri,
+    headers: AxumHeaderMap,
+    body: axum::body::Bytes,
+) -> AxumResponse {
+    let parsed_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let header_map: HashMap<String, String> = headers
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|s| (k.as_str().to_ascii_lowercase(), s.to_string()))
+        })
+        .collect();
+    state.requests.lock().unwrap().push(MockLlmRequest {
+        method: method.as_str().to_string(),
+        path: uri.path().to_string(),
+        headers: header_map,
+        body: parsed_body,
+    });
+    let response: Option<MockLlmResponse> = {
+        let mut queue = state.responses.lock().unwrap();
+        if queue.len() > 1 {
+            queue.pop_front()
+        } else if let Some(only) = queue.front().cloned() {
+            Some(only)
+        } else {
+            state.last.lock().unwrap().clone()
+        }
+    };
+    let response = match response {
+        Some(resp) => {
+            *state.last.lock().unwrap() = Some(resp.clone());
+            resp
+        }
+        None => MockLlmResponse::raw(
+            500,
+            "{\"error\":{\"message\":\"no mock response configured\"}}",
+        ),
+    };
+    let status = AxumStatusCode::from_u16(response.status).unwrap_or(AxumStatusCode::OK);
+    (
+        status,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        response.body,
+    )
+        .into_response()
+}
+
+pub struct MockLlm {
+    pub base_url: String,
+    state: Arc<MockLlmState>,
+}
+
+impl MockLlm {
+    pub async fn start(responses: Vec<MockLlmResponse>) -> Self {
+        let state = Arc::new(MockLlmState {
+            responses: Mutex::new(responses.into_iter().collect()),
+            last: Mutex::new(None),
+            requests: Mutex::new(Vec::new()),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock llm");
+        let addr = listener.local_addr().expect("mock llm addr");
+        let router = AxumRouter::new()
+            .fallback(mock_llm_handler)
+            .with_state(state.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Self {
+            base_url: format!("http://{addr}/v1"),
+            state,
+        }
+    }
+
+    pub fn push(&self, response: MockLlmResponse) {
+        self.state.responses.lock().unwrap().push_back(response);
+    }
+
+    pub fn requests(&self) -> Vec<MockLlmRequest> {
+        self.state.requests.lock().unwrap().clone()
+    }
+
+    pub fn requests_for(&self, path_suffix: &str) -> Vec<MockLlmRequest> {
+        self.requests()
+            .into_iter()
+            .filter(|r| r.path.ends_with(path_suffix))
+            .collect()
+    }
+
+    pub fn clear_requests(&self) {
+        self.state.requests.lock().unwrap().clear();
+    }
+}
+
+/// Standard 7-dimension persona JSON response for the mock model.
+pub fn mock_persona_json(summary: &str) -> Value {
+    json!({
+        "name": "Mochi",
+        "tone": "轻松直接",
+        "rhythm": "短句快回",
+        "catchphrases": ["好呀", "嗯嗯"],
+        "summary": summary,
+        "topics": ["茶", "猫"],
+        "quirks": ["爱用句号", "偶尔加波浪号"],
+        "dims": {
+            "closeness": 0.82,
+            "initiative": 0.61,
+            "stability": 0.74,
+            "expressiveness": 0.55,
+            "humor": 0.43,
+            "boundaries": 0.58,
+            "routine": 0.66
+        }
+    })
+}
+
+pub fn mock_persona_response(summary: &str) -> MockLlmResponse {
+    MockLlmResponse::openai_text(&mock_persona_json(summary).to_string())
+}
+
+/// Saves a BYOK AI config for a user via the public API (mock provider).
+pub async fn configure_byok(
+    app: &TestApp,
+    token: &str,
+    base_url: &str,
+    provider: &str,
+    model: &str,
+    api_key: &str,
+) -> TestResponse {
+    app.put(
+        "/api/v1/me/ai-config",
+        Some(token),
+        json!({
+            "provider": provider,
+            "base_url": base_url,
+            "model": model,
+            "api_key": api_key
+        }),
+    )
+    .await
+}

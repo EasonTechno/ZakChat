@@ -1,5 +1,7 @@
 //! Business services and shared helpers.
 
+pub mod ai;
+pub mod app_release;
 pub mod auth;
 pub mod conversation;
 pub mod email_code;
@@ -7,8 +9,10 @@ pub mod friend;
 pub mod group;
 pub mod mail;
 pub mod media;
+pub mod memory;
 pub mod message;
 pub mod moment;
+pub mod persona;
 pub mod pi;
 pub mod pi_cli;
 pub mod reply;
@@ -20,6 +24,7 @@ pub mod sync;
 pub mod user;
 pub mod vc_queue;
 pub mod virtual_contact;
+pub mod workspace;
 
 use std::collections::HashMap;
 
@@ -108,6 +113,46 @@ pub fn default_policy_values(policies: &[VirtualContactPolicy]) -> PolicyValues 
     }
 }
 
+/// Stable (non-expiring) capability token for `/api/v1/media/{id}/content`.
+/// Derived from `MEDIA_SIGNING_SECRET` (or a domain-separated `JWT_SECRET`
+/// fallback), so the URL can be cached in sync payloads and client databases
+/// without ever expiring.
+pub fn media_content_token(state: &AppState, attachment_id: Uuid) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = HmacSha256::new_from_slice(state.config.media_signing_secret.as_bytes())
+        .expect("HMAC accepts any key length");
+    mac.update(format!("zakchat-media-content:v1:{attachment_id}").as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+pub fn verify_media_content_token(state: &AppState, attachment_id: Uuid, token: &str) -> bool {
+    let expected = media_content_token(state, attachment_id);
+    let a = expected.as_bytes();
+    let b = token.trim().as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn media_content_url(state: &AppState, attachment_id: Uuid) -> String {
+    let token = media_content_token(state, attachment_id);
+    format!(
+        "{}/api/v1/media/{}/content?token={}",
+        state.config.public_base_url.trim_end_matches('/'),
+        attachment_id,
+        token
+    )
+}
+
+/// Attachment DTO URL: a stable same-origin content URL proxied by the API.
+/// `url_expires_at` is always `None` (kept in the contract for compatibility).
 pub fn sign_attachment(
     state: &AppState,
     attachment: &Attachment,
@@ -115,20 +160,24 @@ pub fn sign_attachment(
     if attachment.status != AttachmentStatus::Ready {
         return (None, None);
     }
-    match state.storage.presign_get(
-        &attachment.bucket,
-        &attachment.object_key,
-        state.config.s3.signed_url_ttl_secs,
-    ) {
-        Ok(req) => (
-            Some(req.url),
-            Some(Utc::now() + chrono::Duration::seconds(req.expires_in_secs as i64)),
-        ),
-        Err(err) => {
-            tracing::warn!(error = %err, attachment_id = %attachment.id, "failed to sign attachment url");
-            (None, None)
+    (Some(media_content_url(state, attachment.id)), None)
+}
+
+/// Extracts an attachment id from legacy avatar URLs that embedded the
+/// object key (`.../u/{uploader}/avatar/{attachment_id}/{filename}...`, e.g.
+/// previously cached presigned URLs). Lets older stored `users.avatar_url`
+/// rows be upgraded on read to the stable content URL.
+pub fn legacy_avatar_attachment_id(raw: &str) -> Option<Uuid> {
+    let parsed = url::Url::parse(raw).ok()?;
+    let segments: Vec<&str> = parsed.path_segments()?.collect();
+    for pair in segments.windows(2) {
+        if pair[0] == "avatar" {
+            if let Ok(id) = Uuid::parse_str(pair[1]) {
+                return Some(id);
+            }
         }
     }
+    None
 }
 
 pub async fn user_summaries(
@@ -150,6 +199,8 @@ pub async fn user_summaries(
             .map(|a| sign_attachment(state, a))
             .unwrap_or((None, None));
         // Fallback to a directly configured avatar URL (PATCH /me avatar_url).
+        // Legacy presigned avatar URLs are upgraded on read when the path
+        // embeds a ready avatar attachment id.
         if signed.0.is_none() {
             if let Some(url) = user
                 .avatar_url
@@ -157,7 +208,16 @@ pub async fn user_summaries(
                 .map(str::trim)
                 .filter(|u| !u.is_empty())
             {
-                signed = (Some(url.to_string()), None);
+                let mut upgraded = None;
+                if let Some(legacy_id) = legacy_avatar_attachment_id(url) {
+                    if let Some(att) = state.repos.attachments.find(legacy_id).await? {
+                        let signed_legacy = sign_attachment(state, &att);
+                        if signed_legacy.0.is_some() {
+                            upgraded = Some(signed_legacy);
+                        }
+                    }
+                }
+                signed = upgraded.unwrap_or_else(|| (Some(url.to_string()), None));
             }
         }
         map.insert(

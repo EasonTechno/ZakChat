@@ -13,7 +13,8 @@
 # then configure worker: PI_CLI_FORMAT=claude_stream_json PI_CLI_COMMAND=claude
 # (defaults: PI_CLI_COMMAND=pi-cli PI_CLI_FORMAT=pi_ndjson, where pi-cli is any
 # CLI accepting a PiRunRequest JSON on stdin and emitting PiRunEvent NDJSON).
-FROM debian:bookworm-slim
+ARG BASE_IMAGE=debian:bookworm-slim
+FROM ${BASE_IMAGE}
 # Optional APT mirror override for restricted networks, e.g.
 #   --build-arg APT_MIRROR=mirrors.aliyun.com
 ARG APT_MIRROR=""
@@ -29,7 +30,9 @@ RUN if [ -n "$APT_MIRROR" ]; then         sed -i "s|http://deb.debian.org|http:/
     && mkdir -p /workspace /opt/pi \
     && chown -R 10001:10001 /workspace /opt/pi /home/pi
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod 0755 /usr/local/bin/entrypoint.sh
+COPY pi_cli.py /usr/local/bin/pi-cli
+COPY smoke_agent_cli.py /opt/pi/smoke-agent-cli
+RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/pi-cli /opt/pi/smoke-agent-cli
 USER 10001:10001
 ENV GATEWAY_URL=http://sandbox-gateway:8090 \
     WORKSPACE=/workspace \

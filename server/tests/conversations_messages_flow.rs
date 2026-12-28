@@ -359,10 +359,10 @@ async fn message_validation_attachments_reply_and_mentions() {
     assert_eq!(image_msg.body["content_type"], "image");
     assert_eq!(image_msg.body["attachments"][0]["id"], img);
     assert_eq!(image_msg.body["attachments"][0]["purpose"], "chat_image");
-    assert!(image_msg.body["attachments"][0]["url"]
-        .as_str()
-        .unwrap()
-        .contains("X-Amz-Signature="));
+    let image_url = image_msg.body["attachments"][0]["url"].as_str().unwrap();
+    assert!(image_url.starts_with("http://localhost:8080/api/v1/media/"));
+    assert!(image_url.contains("/content?token="));
+    assert!(image_msg.body["attachments"][0]["url_expires_at"].is_null());
 
     let file_msg = app.post(&format!("/api/v1/conversations/{conv_id}/messages"), Some(&alice.token), Some(json!({
         "client_msg_id": Uuid::new_v4().to_string(), "content_type": "file", "attachment_ids": [file]

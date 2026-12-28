@@ -60,6 +60,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/me", get(handlers::get_me).patch(handlers::update_me))
         .route("/me/password", put(handlers::change_password))
         .route(
+            "/me/ai-config",
+            get(handlers::get_ai_config)
+                .put(handlers::put_ai_config)
+                .delete(handlers::delete_ai_config),
+        )
+        .route("/me/ai-config/test", post(handlers::test_ai_config))
+        .route("/ai/suggestions", post(handlers::ai_suggestions))
+        .route(
             "/me/devices/{device_id}",
             put(handlers::update_device).delete(handlers::delete_device),
         )
@@ -122,6 +130,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/conversations/{conversation_id}/messages/{message_id}",
             get(handlers::get_message).delete(handlers::recall_message),
         )
+        .route(
+            "/conversations/{conversation_id}/messages/{message_id}/delete",
+            post(handlers::delete_message),
+        )
         // Sync
         .route("/sync/bootstrap", get(handlers::sync_bootstrap))
         .route("/sync/events", get(handlers::sync_events))
@@ -178,6 +190,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/media/{attachment_id}",
             get(handlers::get_attachment).delete(handlers::delete_attachment),
         )
+        .route(
+            "/media/{attachment_id}/content",
+            get(handlers::get_attachment_content),
+        )
+        // In-app update metadata (anonymous; served by Nginx /downloads/zakchat/latest.apk)
+        .route("/app/latest", get(handlers::latest_app_release))
         // Virtual contacts (control plane: owner only)
         .route("/virtual-contacts", post(handlers::create_virtual_contact))
         .route(
@@ -292,6 +310,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/virtual-contacts/{contact_id}/sandbox/exec",
             post(handlers::sandbox_exec),
+        )
+        .route(
+            "/virtual-contacts/{contact_id}/workspace",
+            get(handlers::workspace_list).delete(handlers::workspace_delete),
+        )
+        .route(
+            "/virtual-contacts/{contact_id}/workspace/file",
+            get(handlers::workspace_download),
         )
         // Dev WebSocket channel (not part of OpenAPI; retained for local dev & tests)
         .route("/realtime/ws", get(crate::realtime::ws_handler))

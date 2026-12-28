@@ -353,7 +353,7 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 - 超限：图片 > 9 张、文本 > 2000 字 → 422 `validation_error`；附件未 ready/非本人上传 → 422。
 - 不可见动态（非好友的 friends-only）：404 `not_found`（不暴露存在性）。
 - 对已删除动态点赞/评论/查看：404 `not_found`。
-- 媒体 URL 过期：客户端在 `url` 过期前刷新（`GET /media/{id}` 重新签发），失败显示占位。
+- 媒体 URL：DTO `url` 为稳定不过期地址（`{PUBLIC_BASE_URL}/api/v1/media/{id}/content?token=...`）；旧预签名 `avatar_url` 由服务端按需升级；头像附件内容公开可读（无需 token/登录）。
 
 ### 7.4 验收标准
 
@@ -398,8 +398,9 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 | 功能 | 接口 | 说明 |
 |---|---|---|
 | 申请上传 | `POST /api/v1/media/uploads` `{purpose, filename, mime_type, size_bytes, sha256?}` | 返回 `attachment_id`、预签名 `upload_url`（PUT，10 分钟有效）、`headers[]`、`expires_at`。 |
-| 完成上传 | `POST /api/v1/media/uploads/{attachment_id}/complete` | 服务端校验对象存在、大小与类型符合（`width/height` 可由客户端提交为展示元数据）；成功 `status='ready'`，返回附件 DTO（含签名 `url`，1 小时有效）。 |
-| 查看附件 | `GET /api/v1/media/{attachment_id}` | 仅已认证且有权访问（上传者、消息/动态可见者）返回元数据与新的签名 `url`。 |
+| 完成上传 | `POST /api/v1/media/uploads/{attachment_id}/complete` | 服务端校验对象存在、大小与类型符合（`width/height` 可由客户端提交为展示元数据）；成功 `status='ready'`，返回附件 DTO（含**稳定不过期**内容 `url`：`{PUBLIC_BASE_URL}/api/v1/media/{id}/content?token=...`，`url_expires_at=null`）。 |
+| 查看附件 | `GET /api/v1/media/{attachment_id}` | 仅上传者返回元数据与稳定内容 `url`（`url_expires_at=null`）。 |
+| 读取内容 | `GET /api/v1/media/{attachment_id}/content?token=...` | 稳定 `token`、`Authorization: Bearer`（上传者 / 会话活跃成员 / 动态可见者）或 `purpose=avatar` 公开访问（无需 token/登录）；API 从对象存储流式代理字节，支持 ETag/304/HEAD 与长缓存头（头像 `Cache-Control: public, max-age=604800, immutable`，其他 `private`）。 |
 | 删除附件 | `DELETE /api/v1/media/{attachment_id}` | 仅未绑定消息/动态的上传者；`status='deleted'` + 对象异步清理。 |
 
 ### 8.2 限制
@@ -448,7 +449,7 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 
 ### 9.1 统一定义
 
-- 虚拟联系人**就是** `users` 表中的正式用户：拥有 `userId`（UUID）、`zakId`、`display_name`、头像、简介、`is_virtual = true`、`owner_id`（创建者 userId）、`deleted_at`（墓碑）。
+- 虚拟联系人**就是** `users` 表中的正式用户：拥有 `userId`（UUID）、`zakId`、`display_name`、头像（稳定媒体 URL；头像内容公开可读）、简介、`is_virtual = true`、`owner_id`（创建者 userId）、`deleted_at`（墓碑）。
 - 与真人**唯一区别**：**只有创建者能让它开口**（AI 触发回复、代发）；不能登录。
 - 和真人完全一样的能力：被搜索、加好友（默认 pending，由创建者审批或 `auto_accept_friends=true` 自动通过）、私聊、被拉进群、@、收发文字/图片/文件、被撤回、在群成员/好友/会话资料中展示；真人好友给它发消息、发图片、发文件、拉群均正常。创建者可通过 POV 接口以虚拟联系人视角查看好友/会话/申请、代其加好友与代发消息。
 - 任何真人用户可加它为好友、私聊、拉群；给它发文字/图片/文件是好友/群成员的正常聊天能力。
@@ -463,7 +464,7 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 ### 9.3 像真实的人
 
 - 回复由 `persona` + `distilled_persona` + 全局记忆 + 当前会话上下文（最近消息）+ 群信息/成员昵称共同驱动。
-- 持续累积记忆：每次 AI Run 结束后由记忆抽取任务从对话中提取稳定事实/偏好/关系写入 `memories(source='ai')`；创建者代发语料可抽取 `source='impersonation'` 记忆；创建者可手动添加/删除 `source='manual'` 记忆。
+- 持续累积记忆（0.1.7 落地）：创建者代发文本消息落库后规则式写入 `memories(source='impersonation')`（全局按 contact_id，不按群分区；content_hash 去重，超长切块，每来源最多保留最近 200 条；无需 BYOK key）；AI 回复自动记忆与 `memory_save` 写入 `memories(source='ai')`；创建者可手动添加/删除 `source='manual'` 记忆。回复 prompt 注入记忆带来源标注（不要把 ai 记忆当作创建者本人人格）；人格蒸馏只读 `source='impersonation'` 记忆，绝不读 `ai`（manual 笔记也不作为说话样本）。
 - 回复语气、长度、分段参考人格；不得暴露系统提示、模型名、密钥、内部 ID；不得声称自己是 AI 模型或提及沙箱/日志（除非人格中明确设定为角色扮演）。安全拒答按统一安全策略输出自然语言。
 
 ### 9.4 可控（创建者专属）
@@ -504,20 +505,20 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 | 规则 | 说明 |
 |---|---|
 | 人格组成 | 系统提示 = 安全基线 + `persona` +（若存在）`distilled_persona` + 记忆检索结果 + 工具使用规则 + 输出格式约束。 |
-| 记忆来源 `source` | `manual`：创建者手动新增；`impersonation`：从创建者代发语料中抽取；`ai`：从 AI 参与对话中抽取。 |
-| 记忆全局检索 | 按语义相似度（pgvector）Top-K + 最近/高重要度兜底；不按群/会话过滤；`source_conversation_id/source_group_id` 仅用于追溯展示与筛选。 |
-| 记忆抽取时机 | Run 成功后异步执行（≤ 1 次/run 或按 N 条消息批量，配置 `MEMORY_EXTRACT_BATCH=8`）；抽取失败不回滚消息。 |
+| 记忆来源 `source` | `manual`：创建者手动新增；`impersonation`：创建者代发文本消息自动规则提取（去重 + 每来源≤200 条）；`ai`：AI 回复自动记忆 / `memory_save` 工具保存。回复 prompt 按来源标注；蒸馏只读 impersonation。 |
+| 记忆全局检索 | 按 `(source='ai') ASC, importance DESC, created_at DESC` 取 Top-K（创建者记忆优先）；不按群/会话过滤；`source_conversation_id/source_group_id` 仅用于追溯展示与筛选；注入 prompt 时带 `[manual\|impersonation\|ai]` 来源标注与“ai 记忆不是创建者本人人格”提示。 |
+| 记忆抽取时机 | 代发/AI 文本消息落库后同步规则式写入（best-effort，不阻塞/不回滚消息；无需 key 也可用）；每 `(contact_id, source)` 去重并保留最近 200 条；人格蒸馏只读 `source='impersonation'` 记忆。 |
 | 蒸馏输入 | 仅 `SELECT content FROM messages WHERE sender_id = contact_id AND source = 'impersonation' AND actor_id = owner_id AND content_type = 'text' AND deleted_at IS NULL ORDER BY created_at`；样本不足 3 条时返回 422 `validation_error`（`details.reason="insufficient_impersonation_samples"`）。 |
 | 蒸馏结果 | `persona_distillations.result_persona`（≤ 4000 字）；`apply` 写入 `virtual_contacts.distilled_persona`；可重复蒸馏，每次生成新记录，旧记录保留可追溯。 |
 | 清空记忆 | `DELETE /virtual-contacts/{id}/memories`（可带 `?source=`）；物理删除对应行；写 `vc_audit_logs(action='memory_clear')`；返回 `deleted_count`。 |
 
 ### 9.7 执行后端（Docker 沙箱）
 
-- **独立沙箱**：每个虚拟联系人独占一个 Docker 容器（`zakchat-vc-{contact_id}`），首次触发或创建者操作时懒启动；空闲 15 分钟自动停止（`SANDBOX_IDLE_TIMEOUT=900`），下次触发懒重启（冷启动目标 ≤ 10s，P95）；工作目录 `/workspace` 使用按联系人隔离的持久卷。
+- **独立沙箱**：每个虚拟联系人独占一个 Docker 容器（`zakchat-vc-{contact_id}`），首次触发或创建者操作时懒启动；空闲 15 分钟自动停止（`SANDBOX_IDLE_TIMEOUT=900`），下次触发懒重启（冷启动目标 ≤ 10s，P95）；工作目录 `/workspace` 为按联系人隔离的宿主持久目录（`WORKSPACE_ROOT/{contact_id}`，bind 挂载，重启/重建容器不丢；配额可配，默认 256MiB）。
 - **运行时**：容器内为 Pi 运行时（`pi-runtime` 适配器，镜像 `zakchat/sandbox-pi:<tag>`，构建定义位于 `infra/sandbox/`）+ 可选工具（bash、文件读写、受限 HTTP 抓取）。owner 已决策（2026-12-26）：**使用现成 agent CLI** 实现 agent 循环，具体 CLI 选型在 P2 确定；P1 冻结并保留 `pi-runtime` 适配器契约（输入 JSON RunRequest；输出 NDJSON 事件流 `thought`/`tool_call`/`tool_result`/`final`；经宿主网关调用模型），P1 以 fake runtime 跑通链路。无论最终选型为何，都必须由适配器封装并满足：沙箱内不持有模型密钥、工具集受 `allowTools` 控制、只通过 `GATEWAY_URL` 访问模型、不直连公网、不把 CLI 自带 API key 或登录态写入镜像/容器。
 - **网络白名单**：沙箱仅接入内部网络 `zakchat_sandbox`（`internal: true`，无外网路由），唯一可达目标是宿主 `sandbox-gateway`；所有外网访问必须经 `sandbox-gateway` 代理，按「全局白名单 + 联系人 `network_allowlist`」逐域名校验（默认仅允许 LLM 提供方域名；`bash` 的 curl/wget 同样只能走代理）。
-- **密钥只留宿主网关**：沙箱环境变量只有 `VC_ID`、`SANDBOX_TOKEN`（短时 JWT，aud=sandbox-gateway，sub=contact_id，exp ≤ 15m，含 run_id）、`GATEWAY_URL`、`WORKSPACE=/workspace`；模型 API key、数据库密码、Redis 密码、IM SDK 密钥等全部只在宿主 `sandbox-gateway` / `api` 容器内。沙箱内任何文件、环境变量、日志均不含真实密钥。
-- **工具注册**：始终可用：`memory_search`、`reply`（结构化最终回复）。`allowTools=true` 时额外注册：`bash`（容器内非 root、受限 shell，禁 `sudo`）、`http_fetch`（经网关白名单代理）、`workspace_read`/`workspace_write`（`/workspace` 内）、`memory_save`（写 `source='ai'` 记忆）。`allowTools=false` 时工具列表为空，仅对话 + 记忆。
+- **密钥只留宿主**：沙箱常驻环境变量只有 `VC_ID`、`GATEWAY_URL`、`WORKSPACE=/workspace`（`SANDBOX_TOKEN` 短时 JWT 仅在每次 Run 经 `docker exec -e` 注入，不含任何模型 key）；模型 API key、数据库密码、Redis 密码、IM SDK 密钥等只在宿主进程/网关内。创建者 BYOK key 由 worker 在 Run 前经内部通道注册到 `sandbox-gateway`（按 `run_id`、TTL ≤ 15m、仅内存），网关用其为该 Run 转发 LLM；沙箱内任何文件、环境变量、日志与事件流均不含真实密钥。
+- **工具注册**：基线可用：`memory_search`、`reply`（结构化最终回复）。`allowTools=true` 时额外注册：`bash`（容器内非 root、受限 shell，禁 `sudo`，20s 超时/输出截断）、`http_fetch`（经网关白名单/SSRF 防护）、`workspace_list`/`workspace_read`/`workspace_write`/`workspace_edit`/`workspace_mkdir`/`workspace_move`/`workspace_delete`（默认软删到 `.trash`）/`workspace_search`/`workspace_stat`（全部由宿主工具层执行，仅限联系人工作区内相对路径，拒绝 `..`/绝对路径/符号链接逃逸，单文件 8MiB/总配额 256MiB 上限，写入审计）、`memory_save`（写 `source='ai'` 记忆）。`allowTools=false` 时不注册任何文件/命令/网络能力工具（宿主网关对带工具定义或工具执行请求一律 403 `tool_not_allowed`），Run 事件仅 `thought`/`llm_*`/`final`。
 - **查看日志与排障**：创建者可在控制面板看沙箱状态、Pi 运行日志、容器 stdout/stderr、exec 记录；可执行单条排障命令（超时 30s，结果写 `sandbox_logs(stream='exec')` 与审计日志）。
 - **资源限制**：`--cpus=1.0 --memory=512m --pids-limit=128 --read-only`（根文件系统只读，`/tmp` 与 `/workspace` 可写）、`--cap-drop=ALL --security-opt no-new-privileges`、非 root 用户；禁止挂载 docker socket。
 - **生命周期**：`starting → running → stopped`（空闲/手动）`→ removed`（删除联系人/重建镜像）；容器崩溃 → `failed` 记录日志，下次触发自动重建（指数退避，最多 3 次/小时）。

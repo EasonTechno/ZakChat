@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::error::AppResult;
+use crate::models::ai::UserAiSetting;
 use crate::models::attachment::Attachment;
 use crate::models::conversation::{Conversation, ConversationMember};
 use crate::models::email_code::{EmailCode, EmailCodePurpose};
@@ -16,9 +17,9 @@ use crate::models::moment::{Moment, MomentComment, MomentMedia};
 use crate::models::sync::{NewSyncEvent, SyncEvent};
 use crate::models::user::{Device, Session, User};
 use crate::models::virtual_contact::{
-    Memory, MemorySource, PersonaDistillation, SandboxLog, SandboxLogStream, SandboxSession, VcRun,
-    VcRunEvent, VcRunEventKind, VcRunStatus, VcTrigger, VcTriggerStatus, VirtualContact,
-    VirtualContactPolicy,
+    Memory, MemorySource, PersonaDistillJob, PersonaDistillation, SandboxLog, SandboxLogStream,
+    SandboxSession, VcRun, VcRunEvent, VcRunEventKind, VcRunStatus, VcTrigger, VcTriggerStatus,
+    VirtualContact, VirtualContactPolicy,
 };
 
 #[derive(Debug, Clone)]
@@ -159,6 +160,14 @@ pub trait UserRepo: Send + Sync {
     ) -> AppResult<u64>;
 }
 
+/// User-level BYOK AI settings (`user_ai_settings`).
+#[async_trait]
+pub trait UserAiSettingsRepo: Send + Sync {
+    async fn find_ai_setting(&self, user_id: Uuid) -> AppResult<Option<UserAiSetting>>;
+    async fn upsert_ai_setting(&self, setting: UserAiSetting) -> AppResult<UserAiSetting>;
+    async fn delete_ai_setting(&self, user_id: Uuid) -> AppResult<bool>;
+}
+
 #[async_trait]
 pub trait EmailCodeRepo: Send + Sync {
     async fn create_code(&self, code: EmailCode) -> AppResult<EmailCode>;
@@ -284,8 +293,16 @@ pub trait MessageRepo: Send + Sync {
         after_seq: i64,
         limit: i64,
     ) -> AppResult<Vec<Message>>;
-    /// Soft recall: sets deleted_at, clears content, removes attachment links.
-    async fn recall_message(&self, id: Uuid, now: DateTime<Utc>) -> AppResult<Option<Message>>;
+    /// Soft tombstone for recall/delete: sets `deleted_at`, `delete_kind`
+    /// (`recall` | `delete`), `deleted_by`, clears content and removes
+    /// attachment links. Idempotent (first tombstone wins).
+    async fn recall_message(
+        &self,
+        id: Uuid,
+        delete_kind: &str,
+        deleted_by: Uuid,
+        now: DateTime<Utc>,
+    ) -> AppResult<Option<Message>>;
     async fn list_message_attachments(
         &self,
         message_ids: &[Uuid],
@@ -321,6 +338,11 @@ pub trait AttachmentRepo: Send + Sync {
     ) -> AppResult<Option<Attachment>>;
     async fn mark_deleted(&self, id: Uuid, now: DateTime<Utc>) -> AppResult<Option<Attachment>>;
     async fn is_linked(&self, id: Uuid) -> AppResult<bool>;
+    /// Whether `user_id` may read this attachment's bytes through the media
+    /// content proxy: uploader, avatar (any signed-in user), an active member
+    /// of a conversation containing it, or a viewer allowed to see the moment
+    /// that references it.
+    async fn is_visible_to_user(&self, attachment_id: Uuid, user_id: Uuid) -> AppResult<bool>;
 }
 
 #[async_trait]
@@ -435,6 +457,20 @@ pub trait VirtualContactRepo: Send + Sync {
         contact_id: Uuid,
         limit: i64,
     ) -> AppResult<Vec<Memory>>;
+    /// Chronological impersonation memories (creator-authored impersonation
+    /// content) used as persona distillation samples. AI-generated memories
+    /// are never returned here.
+    async fn list_impersonation_memories(&self, contact_id: Uuid) -> AppResult<Vec<Memory>>;
+    /// Keeps only the newest `keep` memories for `(contact_id, source)` and
+    /// deletes older ones. Returns the number of deleted rows. Used to bound
+    /// automatically recorded memories (impersonation/AI) so they never grow
+    /// without limit.
+    async fn prune_memories(
+        &self,
+        contact_id: Uuid,
+        source: MemorySource,
+        keep: i64,
+    ) -> AppResult<u64>;
 
     async fn create_distillation(
         &self,
@@ -471,6 +507,16 @@ pub trait VirtualContactRepo: Send + Sync {
         &self,
         distillation: PersonaDistillation,
     ) -> AppResult<Option<PersonaDistillation>>;
+
+    /// Debounced auto re-distillation queue: upsert with new `due_at`.
+    async fn upsert_distill_job(&self, job: PersonaDistillJob) -> AppResult<PersonaDistillJob>;
+    /// Atomically claims due jobs (`due_at <= now`), removing them from the queue.
+    async fn claim_due_distill_jobs(
+        &self,
+        limit: i64,
+        now: DateTime<Utc>,
+    ) -> AppResult<Vec<PersonaDistillJob>>;
+    async fn delete_distill_job(&self, contact_id: Uuid) -> AppResult<bool>;
 
     /// Idempotent by `(trigger_message_id, contact_id)`; returns existing row.
     async fn insert_trigger(&self, trigger: VcTrigger) -> AppResult<VcTrigger>;

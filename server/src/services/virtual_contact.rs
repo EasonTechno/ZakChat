@@ -134,6 +134,16 @@ pub async fn build_vc_view(
         } else {
             None
         },
+        distilled_persona_data: if is_owner {
+            vc.distilled_persona
+                .as_deref()
+                .and_then(|raw| {
+                    crate::models::persona::parse_stored_persona(raw, &user.display_name)
+                })
+                .map(|p| crate::models::persona::PersonaView::from(&p))
+        } else {
+            None
+        },
         tagline: vc.tagline.clone(),
         greeting: vc.greeting.clone(),
         group_reply_mode: vc.group_reply_mode,
@@ -470,6 +480,19 @@ pub async fn delete_virtual_contact(
     // volume (sessions are also marked removed by `soft_delete_virtual_contact`).
     if let Err(err) = state.sandbox_orchestrator.remove(contact_id).await {
         tracing::warn!(error = %err, contact_id = %contact_id, "sandbox remove on virtual contact delete failed");
+    }
+    // Host-side workspace directory cleanup (covers local/stub runners and any
+    // container cleanup failure; idempotent with the orchestrator's removal).
+    let workspace = state.workspace.clone();
+    match tokio::task::spawn_blocking(move || workspace.delete_contact_workspace(contact_id)).await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, contact_id = %contact_id, "workspace remove on virtual contact delete failed");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, contact_id = %contact_id, "workspace remove task failed");
+        }
     }
     audit(
         state,
@@ -1183,36 +1206,45 @@ pub async fn create_distillation(
             "已有进行中的蒸馏任务",
         ));
     }
-    let messages = state
+    // A manual distillation request supersedes any pending debounced auto job
+    // (the samples it would have used are already being distilled now);
+    // `force=true` is accepted for clients that want to explicitly force a
+    // fresh run with the latest samples.
+    let _force = req.force.unwrap_or(false);
+    let _ = state
         .repos
-        .messages
-        .list_impersonation_text_messages(contact_id, caller.id)
-        .await?;
-    if messages.len() < 3 {
+        .virtual_contacts
+        .delete_distill_job(contact_id)
+        .await;
+    let sample_texts =
+        crate::services::persona::load_distill_samples(&state.repos, contact_id, caller.id).await?;
+    if sample_texts.len() < 3 {
         let mut body = serde_json::Map::new();
         body.insert(
             "reason".into(),
             serde_json::json!("insufficient_impersonation_samples"),
         );
-        body.insert("sample_count".into(), serde_json::json!(messages.len()));
+        body.insert("sample_count".into(), serde_json::json!(sample_texts.len()));
         return Err(AppError::validation_details(
             "代发文本样本不足 3 条，无法蒸馏人格",
             body,
         ));
     }
     let now = Utc::now();
-    // P2: async state machine pending -> running -> succeeded/failed, executed
-    // by `DistillationWorker` (see workers/distillation_worker.rs). Samples are
-    // only `source='impersonation'` text messages sent by the owner as the
-    // virtual contact — AI replies and friend messages are never read.
+    let sample_hash = crate::services::persona::sample_hash(&sample_texts);
+    // Async state machine pending -> running -> succeeded/failed, executed by
+    // `DistillationWorker` (see workers/distillation_worker.rs) using the
+    // owner's BYOK key + immortal-skill 7-dimension JSON schema. Samples are
+    // only impersonation memories/messages (`source='impersonation'`); AI
+    // memories/replies and friend messages are never read.
     let distillation = PersonaDistillation {
         id: Uuid::new_v4(),
         contact_id,
         requested_by: caller.id,
         mode: mode.clone(),
         status: DistillationStatus::Pending,
-        message_count: messages.len() as i32,
-        sample_hash: None,
+        message_count: sample_texts.len() as i32,
+        sample_hash: Some(sample_hash),
         result_persona: None,
         error_code: None,
         applied_at: None,
@@ -1220,6 +1252,10 @@ pub async fn create_distillation(
         created_at: now,
         started_at: None,
         finished_at: None,
+        trigger_source: "manual".to_string(),
+        provider: None,
+        model: None,
+        attempt_count: 0,
     };
     let saved = state
         .repos

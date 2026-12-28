@@ -14,7 +14,13 @@ pub struct S3Config {
     pub secret_access_key: String,
     pub force_path_style: bool,
     pub upload_presign_ttl_secs: u64,
+    /// Retained for backward compatibility with older env files; attachment
+    /// DTOs now expose stable `/api/v1/media/{id}/content?token=...` URLs
+    /// instead of expiring presigned GET links.
     pub signed_url_ttl_secs: u64,
+    /// Optional internal MinIO/S3 endpoint used by the API to stream object
+    /// bytes (e.g. `http://minio:9000`); defaults to `endpoint`.
+    pub internal_endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +48,16 @@ pub struct Config {
 
     pub s3: S3Config,
 
+    /// Public origin of this API as seen by clients (e.g. `https://82.156.99.214`).
+    /// Used to build stable media content URLs and the APK download URL.
+    pub public_base_url: String,
+    /// HMAC key for stable media content URLs (defaults to a domain-separated
+    /// derivation of `JWT_SECRET` when `MEDIA_SIGNING_SECRET` is unset).
+    pub media_signing_secret: String,
+    /// Directory holding the single latest APK (`ZakChat-latest.apk`) and
+    /// `latest.json` served by `GET /api/v1/app/latest` (and Nginx).
+    pub app_releases_dir: String,
+
     /// Dev/P1 convenience: newly registered users become Elite so they can
     /// create virtual contacts. Production keeps this false.
     pub register_grants_elite: bool,
@@ -55,6 +71,17 @@ pub struct Config {
     pub mail_from: String,
     /// Resend API endpoint (`RESEND_API_URL`, override for mock tests).
     pub resend_api_url: String,
+
+    /// AES-256-GCM master secret for encrypting user BYOK API keys
+    /// (`AI_CONFIG_SECRET`, >=32 chars). Missing = saving a key is rejected.
+    pub ai_config_secret: Option<String>,
+    /// Timeout for unified LLM calls (suggestions / BYOK replies / distillation).
+    pub ai_request_timeout_ms: u64,
+    /// Short-lived in-memory cache for AI suggestions per user (0 = disabled).
+    pub ai_suggestions_cache_secs: u64,
+    /// Virtual contact reply engine: `auto` (byok for stub runner, pi otherwise),
+    /// `byok` (host-side BYOK LLM), `pi` (agent CLI sandbox) or `stub`.
+    pub reply_engine: String,
 
     /// Optional Redis for P2 execution queues (`zakchat:vc:trigger`, `zakchat:vc:distill`)
     /// and the per-contact distributed lock. Empty = process-local fallback.
@@ -80,6 +107,10 @@ pub struct Config {
     pub distill_poll_interval_ms: u64,
     pub distill_batch_size: i64,
     pub distill_lock_timeout_secs: i64,
+    /// Debounce window (ms) for auto re-distillation after new messages (~15s).
+    pub distill_debounce_ms: u64,
+    /// Max LLM attempts within one distillation task (invalid-output retry).
+    pub distill_max_attempts: u32,
 
     pub max_upload_size_bytes: i64,
     pub message_recall_window_secs: i64,
@@ -108,6 +139,14 @@ pub struct Config {
     pub pi_cli_args: Vec<String>,
     pub pi_cli_format: String,
     pub pi_timeout_ms: u64,
+    /// Host/worker-visible workspace root; each virtual contact gets
+    /// `{workspace_root}/{contact_id}` (bind-mounted at `/workspace` in Docker).
+    /// On Docker this path must be identical inside the worker and on the host.
+    pub workspace_root: String,
+    pub workspace_quota_bytes: u64,
+    pub workspace_max_file_bytes: u64,
+    pub workspace_max_read_bytes: usize,
+    pub workspace_trash_enabled: bool,
 
     pub sidecar_retry_attempts: u32,
     pub sidecar_retry_base_ms: u64,
@@ -171,10 +210,31 @@ impl Config {
             upload_presign_ttl_secs: parse_or(vars, "S3_UPLOAD_PRESIGN_TTL_SECS", 600u64)?,
             signed_url_ttl_secs: parse_or(vars, "ATTACHMENT_SIGNED_URL_TTL_SECONDS", 3600u64)?
                 .min(604_800),
+            internal_endpoint: opt(vars, "S3_INTERNAL_ENDPOINT"),
         };
         if s3.upload_presign_ttl_secs == 0 || s3.upload_presign_ttl_secs > 604_800 {
             bail!("S3_UPLOAD_PRESIGN_TTL_SECS must be between 1 and 604800");
         }
+        if let Some(internal) = &s3.internal_endpoint {
+            if !(internal.starts_with("http://") || internal.starts_with("https://")) {
+                bail!("S3_INTERNAL_ENDPOINT must be an http(s) URL");
+            }
+        }
+
+        let public_base_url = opt(vars, "PUBLIC_BASE_URL")
+            .unwrap_or_else(|| format!("http://localhost:{port}"))
+            .trim_end_matches('/')
+            .to_string();
+        if !(public_base_url.starts_with("http://") || public_base_url.starts_with("https://")) {
+            bail!("PUBLIC_BASE_URL must be an http(s) URL");
+        }
+        let media_signing_secret =
+            opt(vars, "MEDIA_SIGNING_SECRET").unwrap_or_else(|| format!("media-{jwt_secret}"));
+        if media_signing_secret.len() < 32 {
+            bail!("MEDIA_SIGNING_SECRET must be at least 32 characters long");
+        }
+        let app_releases_dir =
+            opt(vars, "APP_RELEASES_DIR").unwrap_or_else(|| "/opt/zakchat/releases".into());
 
         let redis_url = opt(vars, "REDIS_URL");
         let vc_trigger_stream =
@@ -212,6 +272,21 @@ impl Config {
         if !(resend_api_url.starts_with("http://") || resend_api_url.starts_with("https://")) {
             bail!("RESEND_API_URL must be an http(s) URL");
         }
+        let ai_config_secret = opt(vars, "AI_CONFIG_SECRET");
+        if let Some(secret) = &ai_config_secret {
+            if secret.len() < 32 {
+                bail!("AI_CONFIG_SECRET must be at least 32 characters long");
+            }
+        }
+        let ai_request_timeout_ms = parse_or(vars, "AI_REQUEST_TIMEOUT_MS", 20_000u64)?;
+        if !(1_000..=120_000).contains(&ai_request_timeout_ms) {
+            bail!("AI_REQUEST_TIMEOUT_MS must be between 1000 and 120000");
+        }
+        let ai_suggestions_cache_secs = parse_or(vars, "AI_SUGGESTIONS_CACHE_SECS", 120u64)?;
+        let reply_engine = opt(vars, "REPLY_ENGINE").unwrap_or_else(|| "auto".to_string());
+        if !matches!(reply_engine.as_str(), "auto" | "byok" | "pi" | "stub") {
+            bail!("REPLY_ENGINE must be auto, byok, pi or stub");
+        }
         let reply_worker_enabled = parse_bool_or(vars, "REPLY_WORKER_ENABLED", true)?;
         let reply_poll_interval_ms = parse_or(vars, "REPLY_POLL_INTERVAL_MS", 500u64)?;
         let reply_batch_size = parse_or(vars, "REPLY_BATCH_SIZE", 10i64)?;
@@ -228,6 +303,11 @@ impl Config {
         let distill_poll_interval_ms = parse_or(vars, "DISTILL_POLL_INTERVAL_MS", 500u64)?;
         let distill_batch_size = parse_or(vars, "DISTILL_BATCH_SIZE", 5i64)?;
         let distill_lock_timeout_secs = parse_or(vars, "DISTILL_LOCK_TIMEOUT_SECS", 120i64)?;
+        let distill_debounce_ms = parse_or(vars, "DISTILL_DEBOUNCE_MS", 15_000u64)?;
+        let distill_max_attempts = parse_or(vars, "DISTILL_MAX_ATTEMPTS", 2u32)?;
+        if !(1..=5).contains(&distill_max_attempts) {
+            bail!("DISTILL_MAX_ATTEMPTS must be between 1 and 5");
+        }
 
         let max_upload_size_bytes = parse_or(vars, "MAX_UPLOAD_SIZE_BYTES", 104_857_600i64)?;
         let message_recall_window_secs = parse_or(vars, "MESSAGE_RECALL_WINDOW_SECS", 120i64)?;
@@ -293,6 +373,22 @@ impl Config {
         if !(1_000..=600_000).contains(&pi_timeout_ms) {
             bail!("PI_RUN_TIMEOUT_MS must be between 1000 and 600000");
         }
+        let workspace_root = opt(vars, "WORKSPACE_ROOT")
+            .unwrap_or_else(|| "/var/lib/zakchat/workspaces".to_string());
+        let workspace_quota_bytes = parse_or(vars, "WORKSPACE_QUOTA_BYTES", 256u64 * 1024 * 1024)?;
+        if !(4096..=4u64 * 1024 * 1024 * 1024).contains(&workspace_quota_bytes) {
+            bail!("WORKSPACE_QUOTA_BYTES must be between 4096 and 4294967296 (4 GiB)");
+        }
+        let workspace_max_file_bytes =
+            parse_or(vars, "WORKSPACE_MAX_FILE_BYTES", 8u64 * 1024 * 1024)?;
+        if workspace_max_file_bytes < 1024 || workspace_max_file_bytes > workspace_quota_bytes {
+            bail!("WORKSPACE_MAX_FILE_BYTES must be >= 1024 and <= WORKSPACE_QUOTA_BYTES");
+        }
+        let workspace_max_read_bytes = parse_or(vars, "WORKSPACE_MAX_READ_BYTES", 262_144usize)?;
+        if !(1024..=16 * 1024 * 1024).contains(&workspace_max_read_bytes) {
+            bail!("WORKSPACE_MAX_READ_BYTES must be between 1024 and 16777216");
+        }
+        let workspace_trash_enabled = parse_bool_or(vars, "WORKSPACE_TRASH_ENABLED", true)?;
         let sidecar_retry_attempts = parse_or(vars, "SIDECAR_RETRY_ATTEMPTS", 3u32)?;
         let sidecar_retry_base_ms = parse_or(vars, "SIDECAR_RETRY_BASE_MS", 200u64)?;
 
@@ -315,6 +411,9 @@ impl Config {
             im_sidecar_url,
             internal_token,
             s3,
+            public_base_url,
+            media_signing_secret,
+            app_releases_dir,
             redis_url,
             vc_trigger_stream,
             vc_trigger_group,
@@ -326,6 +425,10 @@ impl Config {
             resend_api_key,
             mail_from,
             resend_api_url,
+            ai_config_secret,
+            ai_request_timeout_ms,
+            ai_suggestions_cache_secs,
+            reply_engine,
             reply_worker_enabled,
             reply_poll_interval_ms,
             reply_batch_size,
@@ -341,6 +444,8 @@ impl Config {
             distill_poll_interval_ms,
             distill_batch_size,
             distill_lock_timeout_secs,
+            distill_debounce_ms,
+            distill_max_attempts,
             max_upload_size_bytes,
             message_recall_window_secs,
             sync_events_retention_days,
@@ -363,6 +468,11 @@ impl Config {
             pi_cli_args,
             pi_cli_format,
             pi_timeout_ms,
+            workspace_root,
+            workspace_quota_bytes,
+            workspace_max_file_bytes,
+            workspace_max_read_bytes,
+            workspace_trash_enabled,
             sidecar_retry_attempts,
             sidecar_retry_base_ms,
             group_max_virtual_contacts,
@@ -407,6 +517,13 @@ impl Config {
         );
         vars.insert("REPLY_WORKER_ENABLED".to_string(), "false".to_string());
         vars.insert("DISTILL_WORKER_ENABLED".to_string(), "false".to_string());
+        vars.insert(
+            "WORKSPACE_ROOT".to_string(),
+            std::env::temp_dir()
+                .join(format!("zakchat-test-ws-{}", uuid::Uuid::new_v4()))
+                .to_string_lossy()
+                .to_string(),
+        );
         vars.insert("REPLY_DEBOUNCE_MS".to_string(), "0".to_string());
         vars.insert("REPLY_RETRY_BASE_MS".to_string(), "100".to_string());
         vars.insert("SANDBOX_RUNNER".to_string(), "stub".to_string());
@@ -415,6 +532,25 @@ impl Config {
             "zakchat-test-sandbox-secret-0123456789".to_string(),
         );
         vars.insert("MAIL_ENABLED".to_string(), "false".to_string());
+        vars.insert(
+            "PUBLIC_BASE_URL".to_string(),
+            "http://localhost:8080".to_string(),
+        );
+        vars.insert(
+            "MEDIA_SIGNING_SECRET".to_string(),
+            "zakchat-test-media-signing-secret-0123456789".to_string(),
+        );
+        vars.insert(
+            "APP_RELEASES_DIR".to_string(),
+            std::env::temp_dir()
+                .join(format!("zakchat-test-releases-{}", uuid::Uuid::new_v4()))
+                .to_string_lossy()
+                .to_string(),
+        );
+        vars.insert(
+            "AI_CONFIG_SECRET".to_string(),
+            "zakchat-test-ai-config-secret-0123456789abcdef".to_string(),
+        );
         vars.insert(
             "REGISTER_GRANTS_ELITE".to_string(),
             if register_grants_elite {
@@ -499,6 +635,10 @@ mod tests {
         assert_eq!(cfg.s3.signed_url_ttl_secs, 3600);
         assert_eq!(cfg.refresh_token_ttl_secs, 30 * 86_400);
         assert_eq!(cfg.message_recall_window_secs, 120);
+        assert_eq!(cfg.public_base_url, "http://localhost:8080");
+        assert_eq!(cfg.app_releases_dir, "/opt/zakchat/releases");
+        assert!(cfg.media_signing_secret.starts_with("media-"));
+        assert!(cfg.s3.internal_endpoint.is_none());
         assert!(!cfg.register_grants_elite);
     }
 

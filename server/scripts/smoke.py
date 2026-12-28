@@ -61,7 +61,12 @@ hist=req_json('GET',f'/api/v1/conversations/{cid}/messages?limit=2',bt,None,200)
 hist2=req_json('GET',f'/api/v1/conversations/{cid}/messages?limit=2&before_seq={hist["next_before_seq"]}',bt,None,200); expect(hist2['items'][0]['seq']==2,'pagination page2',hist2)
 rd=req_json('POST',f'/api/v1/conversations/{cid}/read',bt,{'seq':4},200); expect(any(m['user_id']==bob['user']['id'] and m['last_read_seq']==4 for m in rd['members']),'read state',rd)
 # recall
-rec=req_json('DELETE',f'/api/v1/conversations/{cid}/messages/{m1["id"]}',at,None,200); expect(rec['deleted'] and rec['content'] is None,'recall',rec)
+rec=req_json('DELETE',f'/api/v1/conversations/{cid}/messages/{m1["id"]}',at,None,200); expect(rec['deleted'] and rec['content'] is None and rec.get('delete_kind')=='recall' and rec.get('deleted_by')==alice['user']['id'],'recall',rec)
+# delete (new, any time; sender only)
+m5=req_json('POST',f'/api/v1/conversations/{cid}/messages',at,{'client_msg_id':str(uuid.uuid4()),'content_type':'text','content':'to delete'},201)
+s,b,_=call('POST',f'/api/v1/conversations/{cid}/messages/{m5["id"]}/delete',bt); expect(s==403,'peer cannot delete',(s,b))
+m5d=req_json('POST',f'/api/v1/conversations/{cid}/messages/{m5["id"]}/delete',at,None,200); expect(m5d['deleted'] and m5d['content'] is None and m5d.get('delete_kind')=='delete' and m5d.get('deleted_by')==alice['user']['id'],'delete',m5d)
+m5d2=req_json('POST',f'/api/v1/conversations/{cid}/messages/{m5["id"]}/delete',at,None,200); expect(m5d2['deleted_at']==m5d['deleted_at'],'delete idempotent',m5d2)
 # media upload -> PUT to MinIO -> complete -> send image
 up=req_json('POST','/api/v1/media/uploads',at,{'purpose':'chat_image','filename':'cat.png','mime_type':'image/png','size_bytes':11},201)
 put_req=urllib.request.Request(up['upload_url'], data=b'hello-minio', headers={'Content-Type':'image/png'}, method='PUT')
@@ -70,9 +75,17 @@ with urllib.request.urlopen(put_req, timeout=15) as r:
 comp=req_json('POST',f'/api/v1/media/uploads/{up["attachment_id"]}/complete',at,{'width':10,'height':10},200); expect(comp['status']=='ready' and comp['url'],'complete upload',comp)
 img_msg=req_json('POST',f'/api/v1/conversations/{cid}/messages',at,{'client_msg_id':str(uuid.uuid4()),'content_type':'image','attachment_ids':[up['attachment_id']]},201)
 url=img_msg['attachments'][0]['url']
-with urllib.request.urlopen(url, timeout=15) as r:
-    data=r.read(); expect(data==b'hello-minio','minio GET content',data)
-print('PASS media presign PUT/GET via MinIO')
+expect(url.startswith(BASE+'/api/v1/media/') and '/content?token=' in url,'stable content url',url)
+for _ in range(2):
+    with urllib.request.urlopen(url, timeout=15) as r:
+        data=r.read(); expect(data==b'hello-minio','minio GET content',data)
+# anonymous without token denied
+try:
+    urllib.request.urlopen(BASE+f'/api/v1/media/{up["attachment_id"]}/content', timeout=15)
+    expect(False,'anonymous content must be denied')
+except urllib.error.HTTPError as e:
+    expect(e.code==401,'anonymous content 401',e.code)
+print('PASS media presign PUT + stable content proxy via MinIO')
 # moments
 mi=req_json('POST','/api/v1/media/uploads',at,{'purpose':'moment_image','filename':'m.png','mime_type':'image/png','size_bytes':5},201); req_json('POST',f'/api/v1/media/uploads/{mi["attachment_id"]}/complete',at,{},200)
 mo=req_json('POST','/api/v1/moments',at,{'content':'pg moment','visibility':'friends','media':[{'attachment_id':mi['attachment_id'],'width':5,'height':5}]},201)
@@ -94,8 +107,19 @@ for _ in range(40):
     s,dis,_=call('GET',f'/api/v1/virtual-contacts/{vid}/persona/distillations/{dis["id"]}',at)
     if s==200 and dis.get('status') in ('succeeded','failed'): break
     time.sleep(0.25)
-expect(s==200 and dis['status']=='succeeded' and dis['message_count']==3 and 'jasmine tea' in dis['result_persona'],'async distill succeeded',(s,dis))
-applied=req_json('POST',f'/api/v1/virtual-contacts/{vid}/persona/distillations/{dis["id"]}/apply',at,{'mode':'replace'},200); expect(applied['distilled_persona']==dis['result_persona'],'apply distill',applied)
+# No BYOK key configured yet -> LLM distillation must fail explicitly (no fake persona).
+expect(s==200 and dis['status']=='failed' and dis['message_count']==3 and dis.get('error_code')=='ai_not_configured' and dis.get('result_persona') is None,'async distill fails without ai key',(s,dis))
+s,b,_=call('POST',f'/api/v1/virtual-contacts/{vid}/persona/distillations/{dis["id"]}/apply',at,{'mode':'replace'}); expect(s==409 and b['error']['code']=='distillation_not_ready','apply failed distill rejected',(s,b))
+# BYOK unified AI config smoke (no real paid model call).
+s,cfg,_=call('GET','/api/v1/me/ai-config',at); expect(s==200 and cfg['configured']==False and cfg['has_key']==False,'ai config empty',(s,cfg))
+s,sug,_=call('POST','/api/v1/ai/suggestions',at,{}); expect(s==200 and sug['status']=='ai_not_configured' and sug['degraded'] and sug['items']==[],'suggestions no key',(s,sug))
+s,c,_=call('PUT','/api/v1/me/ai-config',at,{'provider':'custom','base_url':'http://127.0.0.1:9/v1','model':'smoke-model','api_key':'sk-smoke-secret-abcd1234'}); expect(s==200 and c['has_key'] and c['api_key_last4']=='1234' and 'sk-smoke-secret' not in json.dumps(c) and 'api_key_encrypted' not in json.dumps(c),'ai config save masked',(s,c))
+s,c2,_=call('GET','/api/v1/me/ai-config',at); expect(s==200 and c2['configured'] and c2['api_key_last4']=='1234' and 'sk-smoke-secret' not in json.dumps(c2),'ai config get masked',(s,c2))
+s,t,_=call('POST','/api/v1/me/ai-config/test',at); expect(s==200 and t.get('ok')==False and t.get('code') and 'sk-smoke-secret' not in json.dumps(t),'ai config test friendly failure',(s,t))
+s,sug,_=call('POST','/api/v1/ai/suggestions',at,{'refresh':True}); expect(s==200 and sug['status']=='ai_error' and sug['degraded'] and sug['items']==[],'suggestions degraded on provider failure',(s,sug))
+s,_,_=call('DELETE','/api/v1/me/ai-config',at); expect(s==204,'ai config delete',s)
+s,sug,_=call('POST','/api/v1/ai/suggestions',at,{}); expect(s==200 and sug['status']=='ai_not_configured','suggestions no key after delete',(s,sug))
+print('PASS BYOK config/test/suggestions smoke')
 # non-owner 403 not_virtual_owner
 s,b,h=call('GET',f'/api/v1/virtual-contacts/{vid}/memories',bt); expect(s==403 and b['error']['code']=='not_virtual_owner' and b['error']['request_id'] and h.get('x-request-id')==b['error']['request_id'],'not_virtual_owner',(s,b))
 # trigger: bob sends to virtual (direct conv bob-virtual) -> queued then worker stub (running in server) marks skipped

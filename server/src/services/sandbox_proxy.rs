@@ -178,6 +178,7 @@ pub fn build_worker_sandbox_router(state: Arc<AppState>) -> Router {
         )
         .route("/internal/sandbox/{contact_id}/exec", post(handle_exec))
         .route("/internal/sandbox/{contact_id}/remove", post(handle_remove))
+        .route("/internal/sandbox/tools/exec", post(handle_tool_exec))
         .with_state(state)
 }
 
@@ -369,6 +370,50 @@ async fn handle_remove(
     }
     match state.sandbox_orchestrator.remove(contact_id).await {
         Ok(()) => (StatusCode::OK, Json(json!({"ok": true}))).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolExecBody {
+    contact_id: Uuid,
+    run_id: Uuid,
+    tool: String,
+    #[serde(default)]
+    args: Value,
+}
+
+async fn handle_tool_exec(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<ToolExecBody>,
+) -> Response {
+    if let Err(resp) = require_internal_token(&state, &headers) {
+        return resp;
+    }
+    if !crate::services::workspace::WORKSPACE_TOOL_NAMES.contains(&body.tool.as_str()) {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "tool_not_allowed",
+            "tool is not a workspace tool",
+        );
+    }
+    let args = if body.args.is_null() {
+        json!({})
+    } else {
+        body.args
+    };
+    match crate::services::workspace::execute_tool_audited(
+        &state,
+        body.contact_id,
+        Some(body.run_id),
+        &body.tool,
+        args,
+        None,
+    )
+    .await
+    {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
         Err(err) => err.into_response(),
     }
 }

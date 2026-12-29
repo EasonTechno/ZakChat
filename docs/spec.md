@@ -1,6 +1,6 @@
 # ZakChat 产品规格（P0）
 
-> 状态：Draft v1.0（2026-12-26）｜适用里程碑：P1–P3｜配套文档：[architecture.md](architecture.md)、[data-model.md](data-model.md)、[openapi.yaml](openapi.yaml)、[mochi-components.md](mochi-components.md)、[roadmap.md](roadmap.md)
+> 状态：Draft v1.1（2026-12-29，WP-6 按 0.1.7 实现与 gap 报告回写；0.1.8 服务端能力以 `server/README.md` 与 `EasonZhao/zakchat-rust-server` 分支为准）｜适用里程碑：P1–P3｜配套文档：[architecture.md](architecture.md)、[data-model.md](data-model.md)、[openapi.yaml](openapi.yaml)、[mochi-components.md](mochi-components.md)、[roadmap.md](roadmap.md)
 >
 > 本文档是 ZakChat 的功能与验收基线。字段名、枚举值、接口路径、错误码必须与 `openapi.yaml` 和 `data-model.md` 保持一致；如有冲突，以本文档的产品语义为准并同步修订其余文档。
 
@@ -39,7 +39,7 @@
 4. **虚拟联系人是一等用户**：不是特殊会话、不是 bot 字段，而是 `users` 表中的正式用户；对外表现与真人一致（头像、气泡、群成员、好友、朋友圈可见作者资料），除「只有创建者能让它开口、不能登录」外不设差异。
 5. **网络安全边界**：虚拟联系人的模型密钥只在宿主网关，沙箱内永远拿不到明文密钥。
 6. **默认液态玻璃（owner 2026-12-26）**：默认启用 mochi 液态玻璃材质（`mochiGlassMaterials`，按官方 demo 效果渲染 Tab 栏、工具栏、菜单、Sheet、Dialog 等浮层）；**仅当运行时检测到模拟器 SwiftShader（软件 GL）不可用时**在启动阶段回退为非玻璃材质，**真机始终保持液态玻璃**；页面/组件不得各自判断外观或玻璃，回退逻辑集中在 `core/ui` 一处并记录日志。
-7. **导航结构（owner 2026-12-26）**：底部 4 个 Tab —— **主页 / 消息 / 朋友圈 / 我的**。主页为 AI 建议卡片页（固定五卡，空态兜底，无演示数据，见 §7.5）；「消息」页合并聊天与联系人（顶部标题栏下方用 mochi 切换控件在 聊天/联系人 间切换，见 §5.1）；不再保留独立的「通讯录」底部 Tab。
+7. **导航结构（owner 2026-12-26；0.1.7 实现回写）**：底部 4 个 Tab —— **主页 / 消息 / 朋友圈 / 我的**。主页为 AI 卡片堆叠页（`HomeCardDeck`：顶卡 + 4 张后叠，可划动轮转/点开展开五张竖卡；默认顺序 智能日程/待处理消息/今日总结/智能建议/智能控制，用户可在右上角排序 Sheet 重排并持久化；空态兜底、无演示数据，见 §7.5）；「消息」页合并聊天与联系人（**标题栏右上角**放置紧凑 `MochiSegmentedControl` 在 聊天/联系人 间切换，见 §5.1）；不再保留独立的「通讯录」底部 Tab。
 
 ## 2. 账号与认证
 
@@ -178,12 +178,12 @@ none --发送申请(目标虚拟联系人且 auto_accept_friends=true)--> accept
 **「消息」页结构（owner 2026-12-26 新增：聊天 + 联系人合并）**：
 
 - 底部 Tab 固定为 **主页 / 消息 / 朋友圈 / 我的**（共 4 个，见 §1 原则 7；主页规格见 §7.5）。
-- 「消息」页（`main/messages`）顶部标题栏（`MochiLargeTitleScaffold(title = "消息")`）**下方**放置 mochi 切换控件：`MochiSegmentedControl(["聊天","联系人"])` 或 `MochiTabRow(["聊天","联系人"])`（二选一，优先 `SegmentedControl` 的 2 项形态，与官方 demo 对齐）。
-- 「聊天」子页：会话列表（下表全部功能、搜索、筛选 全部/未读/群）。
-- 「联系人」子页：好友列表、好友申请、群列表、添加好友入口（§4、§6、S10）。
-- 默认选中「聊天」；两子页各自保留滚动位置、搜索词与筛选状态（`rememberSaveable`/DataStore）；底部「消息」Tab 的未读角标 = 会话未读总数 + 待处理好友申请数，「联系人」切换项上单独显示申请数 `MochiBadge`。
+- 「消息」页（`main/messages`）标题栏（`MochiLazyCompactTitleScaffold(title = "消息")`）**右上角** `actions` 放置紧凑分段切换控件 `MochiSegmentedControl(["聊天","联系人"])`（`width=132dp`、高 30dp，`MessagesTab.kt:120-142`；0.1.7 实际实现；不再使用标题栏下方宽 segmented）。标题栏副标题显示「N 个会话」或「N 位好友 / N 个群聊」。
+- 「聊天」子页：会话列表（下表全部功能、搜索、筛选 全部/未读/群；搜索占位「搜索会话或消息」，0.1.7 仅匹配会话名+最后消息预览，全文搜索由 MSG-01 补齐）。
+- 「联系人」子页：好友列表、好友申请、群列表、添加好友入口（§4、§6、S10）；普通联系人与虚拟联系人同构 `ContactBookEntry`、同字母分组、同菜单，无分区/徽标/专属文案。
+- 默认选中「聊天」；两子页各自保留滚动位置、搜索词与筛选状态（`rememberSaveable`/独立 `LazyListState`）；右下角 `MochiFloatingActionButton` 发起聊天/添加好友；底部「消息」Tab 未读角标 = 会话未读总数 + 待处理好友申请数。
 - 平板/宽屏（≥840dp）保持 `MochiListDetailScaffold` 双栏：左栏为「消息」页（含切换控件），右栏为当前会话或联系人资料。
-- **「消息」页验收**：① 底部 Tab 仅 4 个且为 主页/消息/朋友圈/我的；② 进入消息页默认显示聊天列表；③ 点切换控件切到「联系人」再切回，两子页滚动位置/筛选不丢；④ 好友申请到达时角标联动；⑤ 不存在独立「通讯录」底部 Tab。
+- **「消息」页验收**：① 底部 Tab 仅 4 个且为 主页/消息/朋友圈/我的；② 进入消息页默认显示聊天列表；③ 点**右上角**切换控件切到「联系人」再切回，两子页滚动位置/搜索词不丢；④ 好友申请入口/角标联动；⑤ 不存在独立「通讯录」底部 Tab；⑥ 普通联系人与虚拟联系人同构、无虚拟专属文案/徽标。
 
 | 功能 | 接口 | 说明 |
 |---|---|---|
@@ -362,34 +362,39 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 - 评论回复层级正确（`reply_to_comment_id`），删除父评论后子评论仍展示但引用标记为已删除。
 - 删除动态后从所有列表消失，直接访问 404。
 
-## 7.5 主页：AI 建议卡片（owner 新增，2026-12-26）
+## 7.5 主页：AI 卡片堆叠（owner 2026-12-26 新增；0.1.3–0.1.7 实现回写）
 
-- **定位**：底部第 1 个 Tab「主页」，独立品牌风格的 AI 建议卡片聚合页（历史调研参考，非 Rain 品牌）；**所有 UI 100% 使用 mochi 现成组件**；固定 5 张卡片，顺序不可变：① 智能日程 ② 待处理消息 ③ 今日总结 ④ 智能建议 ⑤ 智能控制。
-- **无演示数据（硬要求）**：任何构建（含 P1 静态壳与 P2/P3 上线版本）都**不得**用假数据/示例日程/示例消息/示例建议填充卡片；无真实数据或接口未接入时，每张卡片必须显示空状态。`showcase` 组件演示区不属于主页业务数据，不得被主页复用。
+- **定位**：底部第 1 个 Tab「主页」；所有 UI 100% 使用 mochi 现成组件；**实际形态为可重排卡片堆叠 `HomeCardDeck`**（`HomeCardDeck.kt` / `HomeTab.kt`），不是固定垂直五卡：
+  - 折叠态：一张前景大卡（顶卡）+ 下方 4 张后叠卡片（`MochiCardStackDefaults.PeekOffset` 视差/压暗）；顶卡可按下抬起并全方向跟手拖动，松手按方向/速度飞出并轮转到堆底（下一张成为顶卡）。
+  - 展开态：点击顶卡非按钮区域或右上角展开按钮，五张卡按层深错峰向下铺开为竖向列表；再点收起回卡堆。
+  - 右上角 `arrow-up-down` 按钮打开「编辑卡片顺序」`MochiSheet`（上移/下移）并立即生效并持久化；顺序与上次停留的顶卡由 `HomeDeckRepository`（DataStore `zakchat_home_deck`）保存。
+  - 默认顺序：① 智能日程 ② 待处理消息 ③ 今日总结 ④ 智能建议 ⑤ 智能控制（`DefaultHomeCardOrder = Schedule, Reply, Summary, Advice, Control`）；用户重排后以用户顺序为准，不隐藏任何卡片。
+  - 顶部 `MochiLargeTitleScaffold(title="主页", subtitle=日期)`，右上角按钮：编辑卡片顺序 / 展开收起 / 通知设置；支持下拉刷新。
+- **无演示数据（硬要求）**：任何构建（P1 静态壳到 release）都**不得**用假数据/示例日程/示例消息/示例建议填充；无真实数据或接口未接入时每卡显示空状态（`MochiEmptyState` 或紧凑空态）。`showcase` 组件演示区不属于主页业务数据。
 - **卡片通用规范**：
-  - 卡片头像/标识一律使用 **mochi 图标**（`MochiLucideIcon` 承托于 `MochiListIconTile`）；**不得使用文字、首字母/文字头像、emoji 或自绘图形**；不得用 `MochiAvatar` 文字头像作为卡片标识。
-  - 每张卡片必须实现四态：**加载**（`MochiSkeleton` / `MochiActivityIndicator`）、**空态**（`MochiEmptyState` + 图标 + 文案，可带 1 个行动 `MochiButton`）、**错误态**（卡片内重试 `MochiButton` 或 `MochiToast`）、**有数据态**。
-  - 页面：`MochiLazyLargeTitleScaffold(title = "主页")` + `rememberMochiRefreshState`/`MochiRefreshIndicator` 下拉刷新 + 每卡 `MochiListCard` 垂直排列；固定 5 张始终可见（含空态），不折叠、不隐藏、不重排。
-  - 数据来源不得新增后端硬依赖：P2 由本地 Room 缓存 + 同步数据/规则推导 + 既有接口（`/sync/*`、`/conversations`、`/friends/requests`、`/virtual-contacts/mine`）提供；P3 可选 AI 汇总（取决于 LLM 决策）。
+  - 卡片头像/标识一律使用 mochi 图标（`MochiLucideIcon` 承托于 `MochiListIconTile`）；不得使用文字/首字母头像、emoji 或自绘图形。
+  - 每张卡片必须实现四态：加载（`MochiSkeleton`/`MochiActivityIndicator`）、空态（`MochiEmptyState` + 图标 + 文案，可带 1 个行动 `MochiButton`）、错误态（卡内重试 `MochiButton` 或 `MochiToast`）、有数据态。
+  - 卡片容器 `MochiListCard`；有数据时使用 `MochiListRow` / `MochiStatRow`+`MochiStat` / `MochiBarChart` / `MochiSwitch` / `MochiExpandableText` 等 mochi 组件。
+- **卡片数据（P2 起，真实派生，零新增后端硬依赖）**：智能日程 = 今日含时间约定的消息/群公告规则提取；待处理消息 = 本地未读 + 被 @ + 好友申请；今日总结 = 本地真实统计（消息/动态/新联系人/近 7 天柱图）；智能建议 = 0.1.6 起接 `/ai/suggestions`（BYOK 生成的建议/0.1.8 自由卡片；无 key 明确空态，不造假）；智能控制 = 本地设置开关（勿扰/免打扰概览）+ 虚拟联系人状态概览 + 创建入口（入口只在面板/创建流程，不在普通文案出现专属词）。
 
 | # | 卡片 | 图标（`MochiLucideIcon` 建议名） | 有数据态内容 | 数据来源 | 空态文案与行动 | 点击行为 |
 |---|---|---|---|---|---|---|
-| 1 | **智能日程** | `calendar-days` | 今日日程/约定条目（时间、标题、来源会话） | P2：基于本地/服务端已有消息与群公告的规则提取（含时间约定的消息）；P3 可选 AI 汇总（待 LLM 决策） | 「今天还没有日程」+ `MochiButton("去消息里看看")` → 切到消息 Tab | 点条目跳来源会话 |
-| 2 | **待处理消息** | `inbox` | 未读会话、被 @ 的消息、待处理好友申请 | 本地 Room + `/sync/*`（未读数、mentions、好友申请） | 「没有待处理的消息」 | 点条目跳会话/好友申请 |
-| 3 | **今日总结** | `sparkles` | 今日统计：收到/发出消息数、活跃会话数、AI 回复数、新动态数（`MochiStatRow`/`MochiStat`） | 本地缓存聚合（真实统计，零新接口） | 「今天还没有聊天记录」 | 展开今日摘要 |
-| 4 | **智能建议** | `lightbulb` | 基于真实上下文的建议动作 ≤ 3 条（回复某会话、查看新动态、调整某虚拟联系人 autoReply 等） | P2：规则推导（来自真实未读/@/好友申请/虚拟联系人状态）；P3 可选 AI（待 LLM 决策） | 「暂时没有建议」 | 点建议执行或跳转 |
-| 5 | **智能控制** | `sliders-horizontal` | 快捷控制：勿扰/免打扰概览、我的虚拟联系人（autoReply 概览）、创建虚拟联系人入口 | 本地设置 + `GET /virtual-contacts/mine` | 「还没有可控制的智能功能」+ `MochiButton("创建虚拟联系人")`（任意已登录用户可创建；0.1.2 取消 Elite 门槛） | 切换开关/跳转虚拟联系人列表 |
+| 1 | **智能日程** | `calendar` | 今日日程/约定条目（时间、标题、来源会话） | 规则提取今日含时间约定的消息/群公告 | 「今天还没有日程」+ `MochiButton("去消息里看看")` → 切到消息 Tab | 点条目跳来源会话 |
+| 2 | **待处理消息** | `message-circle`/`inbox` | 未读会话、被 @ 消息、待处理好友申请 | 本地缓存 + `/sync/*` | 「没有待处理的消息」 | 点条目跳会话/好友申请 |
+| 3 | **今日总结** | `sparkles` | 今日收到/发出消息数、活跃会话数、新动态数（`MochiStatRow`/`MochiStat` + 近 7 天 `MochiBarChart`） | 本地缓存聚合 | 「今天还没有聊天记录」 | 展开今日摘要 |
+| 4 | **智能建议** | `lightbulb` | 基于真实上下文的建议 ≤3 条；0.1.8 服务端可返回自由创作 `cards`（HTML 片段，客户端接入后按卡片渲染） | 0.1.6 起 `/ai/suggestions`（BYOK；无 key 降级空态） | 「暂时没有建议」 | 点建议执行或跳转；可换一批/替换（0.1.8 客户端接入后） |
+| 5 | **智能控制** | `sliders-horizontal` | 快捷控制：勿扰/免打扰概览、虚拟联系人概览、创建入口 | 本地设置 + `/virtual-contacts/mine` | 「还没有可控制的智能功能」 | 切换开关/跳转 |
 
-- **状态机**：每卡 `loading → (empty | data | error)`；下拉刷新重新进入 loading；无数据时保持 empty，**永不回退到演示数据**；网络失败且有缓存时展示缓存 + 顶部 `MochiNotificationHost` 提示；无缓存则 error 态可重试。加载超过 3 秒超时进入 error/empty，不得骨架永久停留。
-- **空态 / 异常态**：P1 静态壳（未接后端）五卡全部显示空态；离线且无缓存时显示空态或错误重试，不崩溃；未登录不进入主页（走登录流程）。
+- **状态机**：每卡 `loading → (empty | data | error)`；下拉刷新重新进入 loading；无数据时保持 empty，**永不回退到演示数据**；网络失败且有缓存时展示缓存 + 顶部 `MochiNotificationHost` 提示；无缓存则 error 态可重试。
+- **空态 / 异常态**：P1 静态壳五卡全部显示空态；离线且无缓存时显示空态或错误重试，不崩溃；未登录不进入主页（走登录流程）；展开/收起/划卡手势与 `LocalMochiReduceMotion` 行为对齐 mochi。
 - **验收标准**：
   1. 底部 Tab 共 4 个且顺序为 主页 / 消息 / 朋友圈 / 我的；登录后默认进入主页；
-  2. 主页固定展示 5 张卡片，顺序为 智能日程 / 待处理消息 / 今日总结 / 智能建议 / 智能控制，不可隐藏/重排；
+  2. 主页以 `HomeCardDeck` 卡堆形式展示 5 张卡片（默认顺序 智能日程 / 待处理消息 / 今日总结 / 智能建议 / 智能控制），可划动轮转、点开展开、拖拽/划出切换；右上角排序 Sheet 可重排并持久化（重启后顺序/顶卡保持）；不可隐藏卡片；
   3. 卡片头像/标识仅使用 `MochiLucideIcon`（`MochiListIconTile`），无任何文字头像/字母头像/emoji/自绘图形；
   4. 全新账号、无网络、无任何数据时五卡全部显示空态，且代码/资源/接口响应中**不存在任何演示数据**（截图 + 代码审查 + 接口断言）；
-  5. 每张卡片均验证四态（release 不内置假数据；debug 可用注入开关模拟 loading/error）；
-  6. 有真实数据时：待处理消息计数与消息页未读/申请一致；今日总结统计值与本地/云端一致；智能控制开关生效并持久化；
-  7. 下拉刷新、卡片点击跳转、空态行动按钮均可用；平板/横屏不溢出，视觉与动效对齐 mochi 官方 demo（并排对照）。
+  5. 每张卡片均验证四态（release 不内置假数据；debug 可注入 loading/error）；
+  6. 有真实数据时：待处理消息计数与消息页未读/申请一致；今日总结统计值与本地/云端一致；智能建议与 `/ai/suggestions` 一致（降级不造假）；智能控制开关生效并持久化；
+  7. 下拉刷新、卡片点击跳转、空态行动按钮均可用；平板/横屏不溢出，视觉与动效对齐 mochi 官方 demo（并排对照）；主页/卡片无虚拟联系人专属文案（除入口跳转）。
 
 ## 8. 媒体与文件
 
@@ -412,29 +417,16 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 | `avatar` | `image/jpeg`, `image/png`, `image/webp` | 5 MiB | 头像。 |
 | `moment_image` | `image/jpeg`, `image/png`, `image/webp`, `image/heic` | 20 MiB | 单条动态最多 9 张。 |
 
-- 存储：私有 S3 兼容桶（本地 MinIO，生产可换 COS/OSS）；所有下载使用短时预签名 URL，不暴露永久公网地址。
+- 存储：私有 S3 兼容桶（本地 MinIO，生产可换 COS/OSS）；**0.1.5 起 DTO `url` 为稳定不过期内容 URL `{PUBLIC_BASE_URL}/api/v1/media/{id}/content?token=...`**（HMAC 稳定能力签名；`url_expires_at=null`），上传仍走 10 分钟预签名 PUT；0.1.7 起 `avatar` 附件公开可读（无需 token/登录）+ `Cache-Control: public, max-age=604800, immutable`/ETag；其他媒体 `private` + token/Bearer 权限模型。
 - 对象键：`u/{uploader_id}/{purpose}/{attachment_id}/{sanitized_filename}`；服务端生成，忽略客户端路径。
-- 孤儿附件（`pending` 超过 24h）由清理任务标记 `deleted`。
+- 孤儿附件（`pending` 超过 24h）由清理任务标记 `deleted`（**0.1.7 现状：清理任务未实现，列入 WP-1 CONV-07 P1/P0 补齐**）。
+- **0.1.7 现状差异**：`complete` 目前只记录元数据，尚未向对象存储 HEAD 校验大小/MIME/哈希；用途限额/MIME 黑名单/通用 API 限流亦未实现（WP-1 CONV-07 补齐）。
 
-### 8.3 App 内图片编辑（owner 已决策：方案 C —— mochi 外壳 + 自写 Compose Canvas 画布，唯一特批豁免）
+### 8.3 App 内图片编辑（G1：已于 0.1.6 整体移除）
 
-- **决策（2026-12-26）**：mochi-compose 0.7.1 没有图片编辑组件（已核实）。owner 批准采用**方案 C**：编辑器所有外壳控件必须使用 mochi 现成组件（`MochiToolbarScaffold`、`MochiBottomToolbar`、`MochiBarGroup`/`MochiBarButton`/`MochiBarIconButton`、`MochiSegmentedControl`、`MochiChipGroup`/`MochiChip`、`MochiSlider`/`MochiIntensitySlider`、`MochiColorPickerSheet`、`MochiLoadingButton`、`MochiDialog`、`MochiToastHost`、`MochiActivityIndicator`、`MochiTitleBar`），**仅编辑画布**（裁剪框、涂鸦笔迹、预览合成）为自写 Compose Canvas；该豁免**唯一且限定**在 `app/feature/media/editor/canvas/` 包内（含纯位图运算 `EditorBitmapOps`），其余任何 UI 仍必须 100% mochi；不得引入第三方图片编辑库。组件映射与豁免边界见 [mochi-components.md](mochi-components.md) §3.1 / §6 G1。
-- **入口**：① 聊天 `MochiComposerBar` 选图后的附件预览（`MochiRemovableChip` / `MochiEditableGrid` 项）提供「编辑」动作；② 朋友圈发布页已选图片（`MochiEditableGrid` 项 `MochiContextMenu` →「编辑」）；③ 头像选择（我的资料、虚拟联系人创建/编辑）。系统 Photo Picker 选图后进入「预览/编辑」确认层，可跳过编辑直接发送/上传。
-- **能力**：
-  - **裁剪**：自由比例 + 1:1 / 4:3 / 16:9 预设（`MochiSegmentedControl`），可拖动/缩放裁剪框；支持 90° 旋转（顺时针）与水平翻转；重置。
-  - **滤镜**：预设滤镜（原图、黑白、暖色、冷色、胶片、鲜艳等 ≥ 5 个，`MochiChipGroup` + `MochiChip` 选择），强度 0–100%（`MochiIntensitySlider`）；导出时栅格化。
-  - **涂鸦**：自由画笔（`MochiSlider` 调粗细 2–40px；`MochiColorPickerSheet` 或预设色 `MochiChip` 选色）、撤销/重做（≥ 20 步）、清空；涂鸦叠加在裁剪+滤镜结果之上。
-  - **非破坏性**：仅编辑会话内生效；取消/返回丢弃未保存更改；原图不被覆盖。
-  - **导出规格**：长边 ≤ 2560px；JPEG（质量 90；透明图转 PNG）或原格式 PNG/WebP；≤ 20 MiB；自动应用 EXIF 方向并**剥离 GPS/设备等隐私 EXIF**；导出生成新临时文件后走统一上传流程（`POST /media/uploads`）。
-- **交互流程**：选图 → 编辑器（`MochiToolbarScaffold` 顶栏：取消 / 撤销 / 重做 / 完成；底部 `MochiBottomToolbar` + `MochiSegmentedControl` 切换 裁剪 / 滤镜 / 涂鸦，对应工具面板位于底部控件区）→ 点击完成（`MochiLoadingButton`，导出中 `MochiActivityIndicator`）→ 回到附件预览 / 发布草稿；存在未保存改动时返回弹 `MochiDialog`（放弃 / 继续编辑）。
-- **空态 / 异常态**：解码失败或损坏图 → `MochiToast` 提示并保留原图；超大图（> 40MP）先降采样再编辑，降采样失败提示不支持；URI 权限失效 → 提示重新选择图片；导出失败（磁盘/内存不足）→ `MochiToast` 并保留编辑会话可重试；切后台/进程被杀 → 丢弃未保存编辑（不保留草稿，原图仍可发送/上传）。
-- **验收标准**：
-  1. 上述三个入口均可进入编辑器；取消不产生任何附件/消息；完成后仅在附件预览出现编辑后的新文件；
-  2. 裁剪/旋转/翻转/≥5 种滤镜及强度/涂鸦（颜色、粗细、撤销 ≥ 20 步、清空）结果正确；退出重进时原图未被覆盖；
-  3. 导出文件长边 ≤ 2560、≤ 20 MiB，EXIF 中无 GPS 字段；发送/发布后接收方拿到的是编辑后的图片；
-  4. 中端真机 12MP 图片完成一次「裁剪 + 滤镜 + 涂鸦 + 导出」P95 ≤ 10 秒；
-  5. UI 合规：编辑器除 `app/feature/media/editor/canvas/` 画布外 100% 使用 mochi 组件；CI 豁免白名单仅该目录；无第三方图片编辑库依赖；
-  6. 旋转屏幕/Activity 重建不崩溃（画布状态可丢失但需可重新进入）；`LocalMochiReduceMotion` 下工具切换无动画直切。
+- **现状（0.1.6 起，0.1.7 复核）**：**App 内图片编辑已彻底移除**——`app/src/main` 无 `ImageEditorScreen`/`editor` 路由/`editor/canvas` 源码/`ImageEditorScreen` 引用；`editor/canvas/` 自写 Canvas 特批豁免同步取消（`qa/check_ui_policy.sh` 断言：app/src 无 editor 源码/路由/引用）。选图统一走系统 Photo Picker / 系统相机，压缩后直接上传/发送；聊天附件预览、朋友圈发布、头像选择均不提供「编辑」入口。
+- **文档历史**：0.1.0–0.1.5 曾按 owner 2026-12-26「方案 C（mochi 外壳 + 自写 Compose Canvas）」实现并记录于旧版 §8.3 / `mochi-components.md` §3.1/S15 / `architecture.md` ADR-013；0.1.6 移除后不再作为实现或验收基线（旧文档引用按本说明作废）。
+- **是否恢复**：由 owner OD-02 决策；未决策前**不实现、无入口、无半成品残留**。若批准，需重新评审 mochi 约束（当前禁止自写可复用控件）并另立验收。
 
 ### 8.4 验收标准
 
@@ -442,6 +434,13 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 - 图片消息发送后，对方设备可加载缩略/原图并在 `MochiLightbox` 中放大；签名 URL 过期前自动续签。
 - 超限大小在申请阶段即返回 413 `payload_too_large`；非法 MIME 返回 422 `validation_error`。
 - 非上传者调用 `DELETE /media/{id}` 返回 403 `forbidden`。
+
+### 8.5 应用内更新 / 最新版（0.1.5 服务端 + 0.1.6 客户端）
+
+- **接口**：`GET /api/v1/app/latest`（匿名）：返回 `{versionName, versionCode, apk_url, sha256, size, notes, published_at}`；`apk_url = {PUBLIC_BASE_URL}/downloads/zakchat/latest.apk`（同源 HTTPS，仅保留最新 APK，支持 HEAD/Range）；`Cache-Control: public, max-age=300` + `ETag: "<sha256>"`（`If-None-Match` → 304）；未发布返回 404，元数据与 APK 不一致返回 500。
+- **客户端**：我的 → 关于 ZakChat → 「检查更新」：`AppUpdateManager` 拉取元数据、按 `versionCode` 比较、提示新版本/已是最新/失败可重试；下载 APK 后校验 SHA-256、拉起安装权限（`REQUEST_INSTALL_PACKAGES`）并安装；不自动安装未校验包。
+- **服务端部署**：`APP_RELEASES_DIR`（默认 `/opt/zakchat/releases`）仅保留最新 `ZakChat-latest.apk` + `latest.json`；发布流程更新后自动生效。
+- **验收**：见 J31；服务端测试 `app_release_flow.rs`；`qa/smoke_a_leg.py` §10。
 
 ## 9. 虚拟联系人（核心规格）
 
@@ -472,7 +471,7 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 | 控制项 | 说明 | 非创建者调用结果 |
 |---|---|---|
 | `autoReply` | 全局默认 + 按好友覆盖（`virtual_contact_policies`）。关闭后：消息**照常落库**，不触发推理/回复，不写记忆；下次开启后这些消息进入上下文。 | 403 `not_virtual_owner` |
-| `allowTools` | 全局默认 + 按好友覆盖。关闭后：Run 只使用对话 + 记忆检索 + 最终回复，不注册任何工具（bash/http/workspace/memory_save），宿主网关同样按策略拒绝工具定义（双保险）。 | 403 `not_virtual_owner` |
+| `allowTools` | 全局默认 + 按好友覆盖。关闭后：Run 只保留基线工具 `memory_search` + `reply`（不注册 bash/http_fetch/workspace_*/memory_save），宿主网关对任何工具请求返回 403 `tool_not_allowed`（双保险）。 | 403 `not_virtual_owner` |
 | 代它说话（impersonation） | 创建者以虚拟联系人身份在 1:1 或群聊中发送文字/图片/文件；消息 `sender_id=虚拟联系人`、`source='impersonation'`、`actor_id=创建者`；不触发 AI 回复；对其他成员显示为虚拟联系人发言；创建者界面显示标记。 | 403 `not_virtual_owner` |
 | 思考/调用日志 | 查看每次 Run 的 `thought`/`llm_request`/`llm_response`/`tool_call`/`tool_result`/`error`/`final` 事件流（`vc_run_events`）。若模型/运行时未返回原始思维链，则展示运行时暴露的推理摘要与全部工具调用参数/结果，不伪造。 | 403 `not_virtual_owner` |
 | 沙箱排障 | 查看沙箱状态、Pi/容器日志（`sandbox_logs`），在沙箱内执行命令（`POST .../sandbox/exec`，超时 ≤ 30s），启动/停止/重启沙箱。 | 403 `not_virtual_owner` |
@@ -514,11 +513,11 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
 
 ### 9.7 执行后端（Docker 沙箱）
 
-- **独立沙箱**：每个虚拟联系人独占一个 Docker 容器（`zakchat-vc-{contact_id}`），首次触发或创建者操作时懒启动；空闲 15 分钟自动停止（`SANDBOX_IDLE_TIMEOUT=900`），下次触发懒重启（冷启动目标 ≤ 10s，P95）；工作目录 `/workspace` 为按联系人隔离的宿主持久目录（`WORKSPACE_ROOT/{contact_id}`，bind 挂载，重启/重建容器不丢；配额可配，默认 256MiB）。
+- **独立沙箱 + 持久工作区（双手）**：每个虚拟联系人独占一个 Docker 容器（`zakchat-vc-{contact_id}`），首次触发或创建者操作时懒启动；空闲 15 分钟自动停止（`SANDBOX_IDLE_TIMEOUT=900`），下次触发懒重启（冷启动目标 ≤ 10s，P95）；工作目录 `/workspace` 为按联系人隔离的宿主持久目录（`WORKSPACE_ROOT/{contact_id}`，bind 挂载，重启/重建容器不丢；配额可配，默认 256MiB）。宿主侧 `services/workspace.rs` 提供工作区文件工具（`workspace_list/read/write/edit/mkdir/move/delete/search/stat`，仅限联系人工作区内相对路径，拒绝绝对路径/`..`/NUL/`.trash`/符号链接逃逸，单文件 8MiB、总配额 256MiB、默认软删到 `.trash`，写入审计 `vc_audit_logs`）；创建者面板/接口提供工作区查看与下载：`GET /virtual-contacts/{id}/workspace?path=&recursive=`（条目 + `usage_bytes/quota_bytes/trash_bytes/file_count`）、`GET .../workspace/file?path=`、`DELETE .../workspace?path=&permanent=`，非创建者 403 `not_virtual_owner`。
 - **运行时**：容器内为 Pi 运行时（`pi-runtime` 适配器，镜像 `zakchat/sandbox-pi:<tag>`，构建定义位于 `infra/sandbox/`）+ 可选工具（bash、文件读写、受限 HTTP 抓取）。owner 已决策（2026-12-26）：**使用现成 agent CLI** 实现 agent 循环，具体 CLI 选型在 P2 确定；P1 冻结并保留 `pi-runtime` 适配器契约（输入 JSON RunRequest；输出 NDJSON 事件流 `thought`/`tool_call`/`tool_result`/`final`；经宿主网关调用模型），P1 以 fake runtime 跑通链路。无论最终选型为何，都必须由适配器封装并满足：沙箱内不持有模型密钥、工具集受 `allowTools` 控制、只通过 `GATEWAY_URL` 访问模型、不直连公网、不把 CLI 自带 API key 或登录态写入镜像/容器。
 - **网络白名单**：沙箱仅接入内部网络 `zakchat_sandbox`（`internal: true`，无外网路由），唯一可达目标是宿主 `sandbox-gateway`；所有外网访问必须经 `sandbox-gateway` 代理，按「全局白名单 + 联系人 `network_allowlist`」逐域名校验（默认仅允许 LLM 提供方域名；`bash` 的 curl/wget 同样只能走代理）。
 - **密钥只留宿主**：沙箱常驻环境变量只有 `VC_ID`、`GATEWAY_URL`、`WORKSPACE=/workspace`（`SANDBOX_TOKEN` 短时 JWT 仅在每次 Run 经 `docker exec -e` 注入，不含任何模型 key）；模型 API key、数据库密码、Redis 密码、IM SDK 密钥等只在宿主进程/网关内。创建者 BYOK key 由 worker 在 Run 前经内部通道注册到 `sandbox-gateway`（按 `run_id`、TTL ≤ 15m、仅内存），网关用其为该 Run 转发 LLM；沙箱内任何文件、环境变量、日志与事件流均不含真实密钥。
-- **工具注册**：基线可用：`memory_search`、`reply`（结构化最终回复）。`allowTools=true` 时额外注册：`bash`（容器内非 root、受限 shell，禁 `sudo`，20s 超时/输出截断）、`http_fetch`（经网关白名单/SSRF 防护）、`workspace_list`/`workspace_read`/`workspace_write`/`workspace_edit`/`workspace_mkdir`/`workspace_move`/`workspace_delete`（默认软删到 `.trash`）/`workspace_search`/`workspace_stat`（全部由宿主工具层执行，仅限联系人工作区内相对路径，拒绝 `..`/绝对路径/符号链接逃逸，单文件 8MiB/总配额 256MiB 上限，写入审计）、`memory_save`（写 `source='ai'` 记忆）。`allowTools=false` 时不注册任何文件/命令/网络能力工具（宿主网关对带工具定义或工具执行请求一律 403 `tool_not_allowed`），Run 事件仅 `thought`/`llm_*`/`final`。
+- **工具注册**：基线可用：`memory_search`、`reply`（结构化最终回复）。`allowTools=true` 时额外注册：`bash`（容器内非 root、受限 shell，禁 `sudo`，20s 超时/输出截断）、`http_fetch`（经网关白名单/SSRF 防护）、`workspace_list`/`workspace_read`/`workspace_write`/`workspace_edit`/`workspace_mkdir`/`workspace_move`/`workspace_delete`（默认软删到 `.trash`）/`workspace_search`/`workspace_stat`（全部由宿主工具层执行，见 §9.7 双手/工作区）、`workspace_send_file`（0.1.8：`{path, caption?}`，把工作区文件发布为本条 AI 回复的图片/文件消息附件，经 `services/reply_media.rs` 写入对象存储并创建 `uploader_id=虚拟联系人` 附件）、`memory_save`（写 `source='ai'` 记忆）。`allowTools=false` 时不注册任何文件/命令/网络能力工具（只保留 `memory_search`+`reply`；宿主网关对带工具定义或工具执行请求一律 403 `tool_not_allowed`），Run 事件仅 `thought`/`llm_*`/`final`。
 - **查看日志与排障**：创建者可在控制面板看沙箱状态、Pi 运行日志、容器 stdout/stderr、exec 记录；可执行单条排障命令（超时 30s，结果写 `sandbox_logs(stream='exec')` 与审计日志）。
 - **资源限制**：`--cpus=1.0 --memory=512m --pids-limit=128 --read-only`（根文件系统只读，`/tmp` 与 `/workspace` 可写）、`--cap-drop=ALL --security-opt no-new-privileges`、非 root 用户；禁止挂载 docker socket。
 - **生命周期**：`starting → running → stopped`（空闲/手动）`→ removed`（删除联系人/重建镜像）；容器崩溃 → `failed` 记录日志，下次触发自动重建（指数退避，最多 3 次/小时）。
@@ -626,7 +625,7 @@ friend override 字段(非 NULL) > default policy 字段 > 代码默认值(auto_
 
 **统一与社交能力**
 1. 创建出的虚拟联系人在 `users` 表可查到，`is_virtual=true`、`owner_id=创建者`、`zak_id` 合法；`GET /users/{id}` 返回与真人一致的字段结构。
-2. 任意真人对其调用 `POST /friends/requests` 返回 200 且 `status='accepted'`，无需创建者确认；之后可 `POST /conversations` 建直接会话并发送文字、图片、文件。
+2. 任意真人对其调用 `POST /friends/requests` 默认返回 201 `pending`（`auto_accepted=false`），由创建者审批通过/拒绝；仅当默认策略 `auto_accept_friends=true` 时自动通过返回 200 `accepted`；通过后可 `POST /conversations` 建直接会话并发送文字、图片、文件。
 3. 任意群成员可把未删除虚拟联系人拉入群，成员列表可见，群消息可 @ 它。
 4. 虚拟联系人调用 `/auth/login`、`/auth/refresh`、`/auth/register` 均无法获得会话（登录 403 `virtual_login_forbidden`）。
 
@@ -652,30 +651,50 @@ friend override 字段(非 NULL) > default policy 字段 > 代码默认值(auto_
 17. 同一虚拟联系人连续收到 3 条消息（间隔 < 1.5s），合并为一次 Run、一条回复，上下文包含 3 条。
 18. 沙箱内 `env`、`/proc/1/environ`、`/workspace`、日志中检索不到任何模型 key、数据库密码、Redis 密码；沙箱不能直连公网（非白名单域名失败），能通过网关访问说明中列出的白名单域名与 LLM 接口。
 19. 删除联系人后沙箱容器在 30 秒内消失；空闲 15 分钟后容器自动停止，下次消息自动拉起。
+20. **记忆来源（0.1.7）**：创建者代发文本落库后规则写入 `memories(source='impersonation')`（全局按 `contact_id`、`content_hash` 去重、超长切块、每来源保留最近 200 条，无 BYOK key 也落记忆）；`AI 回复`/`memory_save` 写 `source='ai'`；手动新增 `source='manual'`；`GET/POST/DELETE .../memories` 返回并支持按来源筛选/清空；回复 prompt 注入带来源标注；蒸馏只读 `impersonation`，绝不读 `ai`/`manual`（对应 `vc_memory_sources_flow.rs`）。
+21. **AI 媒体消息（0.1.8，OD-07）**：虚拟联系人 AI 回复支持 `content_type=image|file`（`source='ai'`、`sender_id=虚拟联系人`、附件结构与普通图片/文件完全一致、稳定可下载）；来源为工作区 `workspace_send_file` 或 BYOK 结构化输出 `{"text":"...","attachments":[{"path":"...","caption":"..."}]}`（最多 9 个）；越界/非法路径忽略只发文本；客户端渲染无 AI 专属标识/样式（对应 `vc_media_flow.rs`、`services/reply_media.rs`）。
+22. **群聊代发（0.1.8）**：`POST /virtual-contacts/{contact_id}/impersonate` 支持群会话与 text/image/file；创建者与虚拟联系人均须为群活跃成员（否则 403 `not_in_conversation`）；`group_id` 正确、群成员可见并可下载；非创建者 403 `not_virtual_owner`；直连 POV 仍可用（对应 `impersonation_group_media_flow.rs`）。
+23. **智能建议自由卡片（0.1.8）**：`POST /ai/suggestions` 保留旧 `items`（≤3）并新增 `cards:[{id,html,height?}]`（3–5 张、自包含 HTML ≤12KB、内联 CSS/JS、无外部资源/iframe/外链、可用 `--zk-*` CSS 变量）；`mode=default|refresh|replace` + `replace_card_id`/`hint`；服务端白名单清洗/校验（`services/ai_cards.rs`）；无 key/失败明确降级 `cards:[]`+`items:[]` 不造假；每用户限流 429 `rate_limited` + `Retry-After`（对应 `ai_suggestions_cards_flow.rs`）。
 
-## 10. 控制面板（创建者 App 内）
+### 9.13 AI 能力与配置（BYOK / 七维人格 / 记忆来源 / 智能建议 / AI 媒体，0.1.3–0.1.8 回写）
 
-### 10.1 入口
+- **BYOK（0.1.3，0.1.7 修复）**：`user_ai_settings` 保存用户级 Provider/Base URL/模型/Key（Key 以 AES-256-GCM 密文存储，`AI_CONFIG_SECRET≥32` 主密钥；接口只返回掩码/`api_key_last4`）。接口：`GET/PUT/DELETE /api/v1/me/ai-config`、`POST /api/v1/me/ai-config/test`。Provider：OpenAI / Anthropic / DeepSeek / OpenRouter / OpenCode Go / 自定义；`base_url` 归一化（补/保留版本段、去 `/chat/completions` 等）；OpenCode Go 自动补 `/v1` 并带 `x-opencode-session`。测试/生成错误语义：`invalid_api_key`、`provider_http_400`、`provider_http_error`、`network_timeout`、`network_error`、`rate_limited`、`invalid_response`、`ai_config_invalid`、`ai_config_unreadable`、`ai_config_secret_not_configured`；不泄露 Key。无 BYOK/失败明确降级，不造假。
+- **智能建议（0.1.6 items → 0.1.8 自由卡片）**：`POST /api/v1/ai/suggestions` 收集当前用户真实上下文（未读/申请/好友/动态/虚拟联系人/时间；不泄露会话/用户 ID）生成；0.1.8 响应 `cards:[{id,html,height?}]`（3–5 张自包含 HTML，内联 CSS/JS，无外部资源/iframe/外链；`--zk-*` 主题变量；≤12KB）并保留 `items`（≤3）；`mode=default|refresh|replace` + `replace_card_id` + `hint`；服务端 `services/ai_cards.rs` 白名单清洗/校验；无 key/失败 `degraded:true, cards:[], items:[]`；每用户限流 `AI_SUGGESTIONS_RATE_LIMIT_PER_MIN`（默认 10/60s，缓存命中不计）→ 429 `rate_limited` + `Retry-After`。
+- **immortal-skill 七维人格蒸馏（0.1.3）**：维度 `closeness/initiative/stability/expressiveness/humor/boundaries/routine`（0..1）+ `quirks/catchphrases/topics/summary`，标签与版本 `immortal-skill-7d-v1`；仅读创建者 `source='impersonation' AND actor_id=owner AND content_type='text' AND deleted_at IS NULL` 文本样本（绝不读 `ai` 与 `manual`）；样本 <3 → 422 `insufficient_impersonation_samples`；异步任务 `pending→running→succeeded/failed`，`preview`/`apply`，新代发消息 15s 去抖自动重蒸馏并 apply；无 key/失败显式失败并保留旧人格；`distilled_persona` 注入下一轮 Run。
+- **记忆来源（0.1.7）**：`memory.source ∈ {manual, impersonation, ai}`；代发文本落库后写 `impersonation` 全局记忆（按 contact_id、去重/切块/每来源 200 条，无 key 也写）；AI 回复/`memory_save` 写 `ai`；手动 `manual`；prompt 注入带来源标注；`memory_search` 返回 source；记忆接口按来源筛选/清空（非创建者 403）。
+- **AI 媒体消息（0.1.8 服务端，OD-07）**：AI 回复支持 `content_type=image|file`；来源为沙箱工作区 `workspace_send_file` 工具或 BYOK/结构化输出 `{"text":"...","attachments":[{"path":"...","caption":"..."}]}`（最多 9 个；非法/越界忽略仅发文本）；`services/reply_media.rs` 读取工作区文件→内部端点写入对象存储→创建 `uploader_id=虚拟联系人` 附件；`ReplyWorker` 以 `client_msg_id=run_id` 落库并拆分为图片/文件消息；附件复用稳定内容 URL 与会话成员鉴权；消息 DTO 无新增字段（`content_type/source/sender_id/attachments` 与普通图片/文件一致）。
+- **沙箱/双手**：见 §9.7（持久工作区 + `workspace_*` + owner workspace API + `workspace_send_file`）。
+- **客户端**：AI 设置页（Provider 预设/Base URL/模型/Key 掩码/测试/删除；0.1.7 页脚含「虚拟联系人」待 WP-5 修复）、主页智能建议卡、面板人格/记忆/日志（0.1.8 `cards` 渲染与 AI 媒体气泡由 WP-2/5 接入）。
 
-- 「我的 → 我的虚拟联系人」列表（`GET /virtual-contacts/mine`）；或创建者与该虚拟联系人的聊天页右上角「控制面板」入口（仅 `is_owner=true` 时显示）。非创建者聊天页无入口。
+## 10. 控制面板（创建者 App 内；0.1.7 实现回写）
 
-### 10.2 页面结构（Tab / 区块）
+### 10.1 入口（隐藏入口，普通 UI 无入口/无文案）
 
-1. **概览**：头像、昵称、`zakId`、`tagline`、创建时间、好友数、当前沙箱状态、`autoReply` 开关（默认策略）、`allowTools` 开关（默认策略）、群回复模式分段控件（`mention_only` / `all`）、最近 5 条 Run。
-2. **人格**：`persona` 编辑（多行输入，保存前确认）、`distilled_persona` 只读/清空、人格蒸馏按钮（预览 → 应用）、历史蒸馏记录。
-3. **策略**：默认策略 + 按好友覆盖列表（添加好友覆盖：选择好友、`autoReply` 跟随/开/关、`allowTools` 跟随/开/关、移除覆盖）。
-4. **运行与思考日志**：Run 列表（状态、耗时、tokens、触发消息摘要）→ Run 详情（事件时间线：thought / tool_call / tool_result / llm / error / final）；进行中 Run 可实时刷新/轮询。
-5. **记忆**：按来源筛选（全部 / manual / impersonation / ai）+ 搜索；新增记忆；单条删除；清空全部/按来源（二次确认）。
-6. **沙箱**：状态、会话历史、启动/停止/重启、日志流（按 stream 筛选：`pi` / `stdout` / `stderr` / `exec` / `system`）、排障命令输入与输出（`exec`）。
-7. **代发**：在聊天页内点击「以它身份发送」进入代发模式（`MochiComposerBar` + 明显标记横幅），或面板内选择会话代发。
-8. **危险区**：删除虚拟联系人（二次确认，说明墓碑与不可恢复）。
+- **无独立「我的虚拟联系人」列表入口，也无聊天页「控制面板」按钮**（0.1.3 起改为隐藏入口；0.1.7 复核）。
+- **创建入口**：`消息 → 右上角切「联系人」→ 新的朋友/添加好友`，在「好友 ID」输入 `virtual`（trim、大小写不敏感；`ContactsExtraScreens.kt:205-211`）→ 进入「新建联系人」隐藏向导（`VirtualContactCreateScreen`：头像/昵称/简介/4 位访问密码；口令仅本地加盐 SHA-256 `salt::sha256` 保存，不上传服务端）。任意已登录用户均可创建（0.1.2 起无 Elite 门槛）。
+- **控制面板入口**：创建后进入虚拟联系人**资料页**（`VirtualContactProfileScreen`）；在**资料页头像**上 **3 秒窗口内连续轻点 5 次**（`VirtualContactScreens.kt:298-332`）→ 全屏访问口令验证 `VirtualUnlockScreen`（非弹窗）→ 输入 4 位口令 → `VirtualControlPanelScreen`。会话页顶栏头像（`ChatHeaderAvatar`）单击只进入资料页（不触发五连击）；普通好友资料页无任何控制入口。
+- 非创建者在任何入口都看不到控制面板/专属提示；直接调用控制面 API 一律 403 `not_virtual_owner`。
+- 创建向导/口令页/控制面板/POV 视角页允许出现面板说明文案；**其余普通 UI 路径不得出现「虚拟联系人/AI/自动回复/代发/机器人」专属文案**（`qa/check_no_virtual_copy.sh`）。
+- 注：0.1.7 创建页 footer 仍写「…会话页连续轻点顶部头像 5 次…」，与实际（资料页头像五连击）不一致，属 WP-5/VC-01 待修正文案（见 `docs/walkthrough/doc-drift.md`）。
+
+### 10.2 页面结构（7 Tab；`MochiTabRow`）
+
+1. **策略**（tab 0）：默认策略开关（自动回复 `autoReply`、允许工具调用 `allowTools`、自动通过好友申请 `autoAcceptFriends`）；「按好友覆盖」列表（`GET /policies` 展示，未覆盖继承默认；覆盖编辑/移除 UI 由 VC-06 补齐）；回复风格分段（简洁/平衡/详尽）；人格 `persona` 展示（`MochiExpandableText`）。
+2. **人格**（tab 1）：当前蒸馏人格/最近结果（七维：亲近度、主动度、情绪稳定、表达能力、幽默感、边界感、生活规律 + 语气/名称/quirks/catchphrases/topics/summary）；蒸馏历史列表与详情；「开始蒸馏」/「应用」（preview→apply，样本 <3 报错）；自动重蒸馏（新代发消息 15s 去抖）结果展示。无 BYOK/失败显式失败不产出假人格。
+3. **代发**（tab 2）：虚拟联系人好友列表 → 选择好友进入 POV 会话（`ChatScreen` 以虚拟联系人身份发言）；**0.1.7 仅好友列表，无群聊入口/无代发横幅**（VC-02/VC-03 由 WP-2/5 补齐：统一发送管线支持图片/文件/群聊、POV 横幅/退出、outbox/多端）。
+4. **好友**（tab 3）：虚拟联系人 POV 好友列表、好友申请（incoming/outgoing）审批通过/拒绝、POV 发起好友申请/添加好友（`/pov/friends`、`/pov/friends/requests`、`/friend-requests`）。
+5. **记忆**（tab 4）：按来源筛选（全部 / manual / impersonation / ai）+ 搜索；新增记忆（内容 + 重要度）；单条删除；清空全部/按来源（二次确认）；来源标签（0.1.7：手动/代发/AI 生成）与图标。
+6. **日志**（tab 5）：活动日志/Run 事件列表（`MochiLogView`，`followTail` 可开关；筛选 chips）；清空日志（二次确认）；Run 详情/事件过滤由 VC-06 补齐。
+7. **沙箱**（tab 6）：沙箱状态（`GET /virtual-contacts/{id}/sandbox`；`SANDBOX_RUNNER=stub` 时明确 `sandbox_unavailable`）；「打开沙箱」进入 `VirtualSandboxScreen`（启动/停止/重启/exec/日志/stream 过滤）；工作区列表/下载/软删通过接口与面板入口（VC-06 完善）。
 
 ### 10.3 控制面板验收
 
+- 普通 UI 走查（J28）：除创建/口令/面板/POV 页外无任何虚拟联系人/AI/自动回复/代发/机器人文案、徽标、分区或样式；`qa/check_no_virtual_copy.sh`（WP-5 修复后无参数）PASS。
+- 资料页头像 3 秒内五连击触发全屏口令页；口令错误有提示且不进入；正确进入面板；重启 App 后本地口令仍有效；普通好友 5 连击不触发任何页面。
+- 面板 7 Tab 切换保留滚动位置；策略开关保存后立即生效并写日志/toast；人格蒸馏 preview→apply 正常（进行中/失败有态）；记忆来源筛选/新增/删除/按来源清空可用且有确认；日志跟随/筛选/清空正常；沙箱启停/重启/exec/日志可用；代发/好友 Tab 可用且 POV 不串会话。
 - 用好友账号抓包重放控制面请求时返回 403 `not_virtual_owner`，客户端展示明确错误且不崩溃、不展示任何残留数据。
-- 所有开关/策略保存后立刻生效于下一次 Run；面板有保存成功/失败 `MochiToast`。
-- 日志流支持跟随最新（`followTail`）与暂停；Run 进行中可看到事件增量。
-- 删除后返回列表并展示「已注销」条目（或从 mine 列表移除，按 `include_deleted` 语义）。
+- 删除虚拟联系人二次确认后墓碑展示「已注销」/历史可读；群内系统消息与错误文案中性（0.1.8 服务端）。
+- 面板允许专属文案；退出面板/返回普通界面后无残留提示或标签。
 
 ## 11. 全局错误码与 HTTP 状态码
 
@@ -716,10 +735,11 @@ friend override 字段(非 NULL) > default policy 字段 > 代码默认值(auto_
 
 - `403 not_virtual_owner` 响应体示例：
   ```json
-  {"error":{"code":"not_virtual_owner","message":"只有虚拟联系人的创建者可以执行该操作","details":{"contact_id":"..."},"request_id":"req_..."}}
+  {"error":{"code":"not_virtual_owner","message":"只有该账号的创建者可以执行该操作","details":{"contact_id":"..."},"request_id":"req_..."}}
   ```
 - 所有 4xx/5xx 带 `X-Request-Id` 响应头，且响应体 `error.request_id` 与之相同。
 - 客户端按 `error.code` 映射文案，不直接展示服务端 message；`code` 稳定。
+- 0.1.8 起服务端面向用户的系统消息/错误文案中性化：不含「虚拟联系人」字样（改用「该账号」「角色创建者」「角色账号」等），错误码 `not_virtual_owner`/`virtual_contact_deleted` 等保持不变。
 
 ## 12. 非功能需求
 
@@ -738,22 +758,22 @@ friend override 字段(非 NULL) > default policy 字段 > 代码默认值(auto_
 
 - **不做**：端到端加密（P0–P3 使用传输层加密 + 服务端可检索存储，便于记忆与多端；E2EE 作为后续评估项）、语音/视频通话、直播/短视频、红包/支付、小程序、Web/iOS 客户端（P3 仅 Android）。
 - **不做**：虚拟联系人自主（无创建者操作）发起好友申请/私聊非好友/发朋友圈；虚拟联系人拥有自己的设备/登录态（0.1.2 起创建者可经 POV 接口代其发起申请/会话/发言）。
-- **已决策（2026-12-26）**：App 内图片编辑采用方案 C（mochi 外壳 + 自写 Compose Canvas 画布，唯一特批豁免，见 §8.3）；图片加载允许 Coil 仅作非 UI 基础设施；实时通信采用 MobileIMSDK 方案 A（S2C 唤醒通道）；沙箱 Pi 运行时使用现成 agent CLI（选型 P2 定）。
+- **已决策/已淘汰（回写）**：App 内图片编辑（G1）曾按 owner 2026-12-26「方案 C」（mochi 外壳 + 自写 Compose Canvas）实现，**0.1.6 已整体移除**（见 §8.3；是否恢复见 OD-02）；图片加载允许 Coil 仅作非 UI 基础设施（G2）；实时通信采用 MobileIMSDK 方案 A（S2C 唤醒通道；当前实际 WS + 6s 轮询兜底）；沙箱 Pi 运行时使用现成 agent CLI（已落地 `infra/sandbox/pi_cli.py`/`AgentCliPiAdapter`）。
 - **待 owner 决策前不做**：应用内相机拍摄 UI（G4）、语音消息录制/播放（G5）、视频消息（G6）、二维码/扫码（G7）、文件内嵌预览（G8）等（见 [mochi-components.md](mochi-components.md) §6；当前按「系统选择器/系统能力」执行，不自写组件）。
-- **P2 简化**：群邀请无需对方同意（直接拉入）；朋友圈不含视频；账号注册已接入邮箱验证码（Resend）；0.1.2 起取消 Elite 创建门槛。
-- **明确延后**：消息编辑、消息转发（P2 用 `MochiShareSheet` 选好友转发，接口复用发送消息）、消息搜索（服务端全文检索）、端到端加密、厂商离线推送完整接入（P3 先接一个通道并保留 no-op/log 提供方）、管理后台。
+- **P2 简化**：群邀请无需对方同意（直接拉入）；朋友圈不含视频；账号注册已接入邮箱验证码（Resend）；0.1.2 起取消 Elite 创建门槛（`is_elite` 字段仅兼容保留）。
+- **明确延后（0.1.7 现状）**：消息编辑；结构化转发（当前用 `MochiShareSheet` 选好友转发/合并文本 JSON）；消息搜索（服务端全文检索，gap MSG-01 P0）；端到端加密；离线推送厂商通道完整接入（当前 PushProvider=log/本地通知缺位，gap CONV-01/02 P0）；管理后台。**2026-12-29 新增**：QQ 差距补全（80 项/6 工作包，见 `/tmp/zakchat-qq-gap.md` 与 `docs/walkthrough/`）已排期，虚拟联系人 AI 媒体/群聊代发 0.1.8 服务端已交付。
 
 ## 14. owner 决策记录与待确认问题
 
 ### 14.1 已确认（owner，2026-12-26）
 
-1. **mochi 缺口 G1 — App 内图片编辑 = 方案 C（特批豁免）**：mochi 外壳控件（toolbar / bottom toolbar / sheet / slider / intensity-slider / chip / segmented / color-picker / dialog / toast）+ **自写 Compose Canvas 编辑画布**；这是**唯一**被特批的自写组件范围，严格限定在 `app/feature/media/editor/canvas/` 包内，其余 UI 仍 100% mochi，禁止引入第三方图片编辑库。规格见 §8.3，组件映射见 `mochi-components.md` §3.1 / §6 G1，排期见 `roadmap.md` P2。
+1. **mochi 缺口 G1 — App 内图片编辑（历史：方案 C；0.1.6 已移除）**：0.1.0–0.1.5 曾采用方案 C（mochi 外壳 + 自写 Compose Canvas），**0.1.6 整体移除**（无 editor 路由/源码/Canvas 豁免）；当前选图仅系统 Photo Picker/相机 + 直接压缩上传；是否恢复由 OD-02 决定。规格见 §8.3，`mochi-components.md` §3.1/S15 / §6 G1 已同步标记移除。
 2. **mochi 缺口 G2 — 图片加载 = 允许 Coil（仅非 UI 基础设施）**：Coil 只做下载/解码/缓存为 `ImageBitmap`（或 `Painter`），展示一律走 mochi 内容槽（`MochiProgressiveImage` / `MochiLightbox` / `MochiCarousel` / `MochiEditableGrid` / `MochiAvatar` 等），不得用 Coil 自带 UI 组件替代 mochi 控件。
 3. **实时通信 = MobileIMSDK 方案 A 确认**：Android 使用 MobileIMSDK 官方 SDK（`MobileIMSDK4a_tcp`）+ 服务端 Java/Netty sidecar（`MobileIMSDKServer_Open`），**仅作 S2C 唤醒/推送通道**；消息真相源为 Rust REST + PostgreSQL + `sync_events` 游标拉取（详见 `architecture.md` ADR-003）。版本锁定 v6.4 开源版（Apache-2.0）。**生产 TCP TLS 与端口细节仍待定**（见 §14.2）。
 4. **沙箱 Pi 运行时 = 使用现成 agent CLI**：具体 CLI 选型在 **P2** 确定；**P1 保留并冻结 `pi-runtime` 适配器契约**（JSON RunRequest 输入 / NDJSON 事件流输出，fake runtime 跑通链路）。约束：CLI 必须被适配器封装、沙箱内无模型密钥、工具受 `allowTools` 控制、仅经 `GATEWAY_URL` 访问模型（详见 §9.7、`architecture.md` ADR-007）。
 5. **默认启用 mochi 液态玻璃（2026-12-26）**：根 `MochiTheme(materials = mochiGlassMaterials(...))` 默认开启，按官方 demo 效果；仅当运行时检测到模拟器 SwiftShader 不可用时在启动阶段回退为非玻璃材质（`MochiMaterials()`），真机始终保持液态玻璃；页面不得做外观/玻璃分支。规格见 §1 原则 6、§12，组件接线见 `mochi-components.md` §1、`architecture.md` ADR-010。
-6. **新增主页 Tab：AI 建议卡片页（2026-12-26）**：独立品牌风格（历史调研参考），UI 全部 mochi 组件；固定五卡（顺序：智能日程 / 待处理消息 / 今日总结 / 智能建议 / 智能控制）；每卡必须有加载/空/错误/数据四态；头像/标识只用 mochi 图标（`MochiLucideIcon` + `MochiListIconTile`），不用文字头像；**无演示数据**。规格见 §7.5，映射见 `mochi-components.md` S16。
-7. **聊天与联系人合并为「消息」页（2026-12-26）**：底部 Tab 改为 **主页 / 消息 / 朋友圈 / 我的**；「消息」页顶部标题栏下方放 mochi 切换控件（`MochiSegmentedControl` 或 `MochiTabRow`）在 聊天/联系人 间切换，各自保留滚动/筛选状态。规格见 §5.1，映射见 `mochi-components.md` S03/S04/S10。
+6. **新增主页 Tab：AI 卡片页（2026-12-26；0.1.7 实现回写）**：独立品牌风格，UI 全部 mochi 组件；实现为可重排卡片堆叠 `HomeCardDeck`（默认顺序：智能日程 / 待处理消息 / 今日总结 / 智能建议 / 智能控制；划动轮转/点开展开/排序 Sheet 持久化）；每卡必须有加载/空/错误/数据四态；头像/标识只用 mochi 图标（`MochiLucideIcon` + `MochiListIconTile`），不用文字头像；**无演示数据**。规格见 §7.5，映射见 `mochi-components.md` S16。
+7. **聊天与联系人合并为「消息」页（2026-12-26；0.1.7 实现回写）**：底部 Tab 改为 **主页 / 消息 / 朋友圈 / 我的**；「消息」页**标题栏右上角**放紧凑 `MochiSegmentedControl(["聊天","联系人"])` 在 聊天/联系人 间切换，各自保留滚动/搜索状态；右下角 FAB 发起聊天/添加好友。规格见 §5.1，映射见 `mochi-components.md` S03/S04/S10。
 
 ### 14.1.1 0.1.2 owner 决策
 
@@ -761,12 +781,23 @@ friend override 字段(非 NULL) > default policy 字段 > 代码默认值(auto_
 2. **删除 Elite 门槛（0.1.2）**：`users.is_elite` 字段保留兼容，但不再作为创建虚拟联系人或任何其他操作的权限门槛；移除 `elite_required` 错误与提示。
 3. **虚拟联系人好友申请（0.1.2）**：不再默认自动通过；好友申请默认 `pending`，由创建者在面板/审批接口通过或拒绝；默认策略新增 `auto_accept_friends`（默认 false），开启后自动通过。创建者拥有虚拟联系人 POV 接口（好友/会话/好友申请）并可代其发起申请/私聊/代发。
 
+### 14.1.2 0.1.3–0.1.8 已落地能力（回写，2026-12-29）
+
+1. **用户级 BYOK（0.1.3）**：`user_ai_settings` 表（API Key AES-256-GCM 加密，`AI_CONFIG_SECRET≥32` 主密钥）；`GET/PUT/DELETE /me/ai-config`、`POST /me/ai-config/test`（仅本人、Key 掩码、错误语义明确不泄露 Key）；支持 OpenAI/Anthropic/DeepSeek/OpenRouter/OpenCode Go/自定义 Provider；`base_url` 归一化与 OpenCode Go 会话头（0.1.7）；智能建议 + 虚拟联系人回复/蒸馏共用创建者 Key（Key 不进入沙箱/Pi）。
+2. **智能建议（0.1.6 items → 0.1.8 自由卡片）**：`POST /ai/suggestions` 收集真实上下文由 BYOK 生成；0.1.8 新增 `cards:[{id,html,height?}]`（3–5 张自包含 HTML、服务端 `ai_cards.rs` 白名单清洗/校验）、`mode=default|refresh|replace`、单卡替换、无 key/失败明确降级不造假、每用户限流 429；保留旧 `items` 兼容（详见 §9.13/§9.12 #23）。
+3. **immortal-skill 七维人格蒸馏（0.1.3）**：维度固定 `closeness/initiative/stability/expressiveness/humor/boundaries/routine`（0..1）+ `quirks/catchphrases/topics/summary`，来源版本 `immortal-skill-7d-v1`；仅读创建者 `source='impersonation' AND actor_id=owner AND content_type='text'` 消息（绝不读 `ai`/`manual`）；样本 <3 → 422；异步 `DistillationWorker`（preview/apply）+ 15s 去抖自动重蒸馏并 apply；无 Key/失败保留旧人格。
+4. **记忆来源区分（0.1.7）**：`memories.source ∈ {manual, impersonation, ai}`；代发文本自动落 `impersonation`（全局按 contact_id、去重/切块/每来源 200 条、无 key 也写）；AI 回复/`memory_save` 写 `ai`；手动 `manual`；回复 prompt 标注来源；蒸馏只读 impersonation；记忆接口支持按来源筛选/清空。
+5. **沙箱双手/持久工作区（0.1.3–0.1.8）**：每联系人宿主目录 `{WORKSPACE_ROOT}/{contact_id}` 绑定 `/workspace`；宿主 `services/workspace.rs` 文件工具 + 面板/接口 `workspace` 列表/下载/软删；`allowTools=false` 仅保留 `memory_search`+`reply` 且网关 403 `tool_not_allowed`；0.1.8 `workspace_send_file` 支持 AI 回复把工作区文件发成图片/文件消息。
+6. **软件内更新（0.1.5 服务端 + 0.1.6 客户端）**：`GET /api/v1/app/latest`（匿名，ETag/304）+ 客户端下载/SHA-256 校验/安装权限/检查更新（§8.5）。
+7. **G1 图片编辑移除（0.1.6）**：见 §8.3；当前无 editor 路由/源码/Canvas 豁免，是否恢复 OD-02。
+8. **0.1.8 服务端（分支 `455815a`，未进 main）**：AI 自由卡片、AI 媒体消息（`workspace_send_file`/`reply_media.rs`）、群聊代发（创建者须在群）、文案中性化（系统消息/错误不含「虚拟联系人」）；测试 `ai_suggestions_cards_flow.rs`、`vc_media_flow.rs`、`impersonation_group_media_flow.rs`、`smoke_prod_018.py`。
+
 ### 14.2 仍待 owner 确认（保持待定）
 
-1. **Pi 运行时/CLI 具体选型**：`Pi` 具体指哪个运行时/二进制或镜像、基于哪个现成 agent CLI（`PI_CLI_*` 契约已冻结，见 §14.1 第 4 条）；需要提供来源/版本/调用方式与是否支持 `thought`/工具事件流。
-2. **模型供应商与配额**：使用哪家 LLM（或 OpenAI 兼容网关）？模型名、上下文窗口、是否支持工具调用/视觉（图片消息是否需要模型看图）、embedding 维度（当前迁移预留 `VECTOR(1536)`）、每联系人/每日 token 预算与限流策略。
+1. **Pi 运行时/CLI 具体选型（已落地回写）**：已实现 `infra/sandbox/pi_cli.py` 安装为镜像内 `/usr/local/bin/pi-cli`（`PI_CLI_FORMAT=pi_ndjson`，经 `GATEWAY_URL`+短时 `SANDBOX_TOKEN` 调 `/internal/sandbox/v1/llm/chat`），由 `AgentCliPiAdapter` 经 `docker exec -i` 注入 NDJSON；仍可配置 `PI_CLI_FORMAT=claude_stream_json PI_CLI_COMMAND=claude`。是否需要更换/固定上游 CLI 版本待 owner 确认。
+2. **模型供应商与配额（部分回落为 BYOK 决策）**：已支持用户级 BYOK（多 Provider）+ 服务端 `LLM_*` 回退；仍需 owner 确认：embedding 维度（迁移预留 `VECTOR(1536)`）、每联系人/每日 token 预算与限流策略、AI 媒体（0.1.8）类型/大小/审核/成本上限（OD-07）。
 3. **Elite 开通方式（已决议，0.1.2）**：0.1.2 起 owner 决定删除 Elite 门槛，`users.is_elite` 仅保留字段兼容，不再影响任何权限。
-4. **mochi 其余缺口决策**（`mochi-components.md` §6，G1/G2 已决）：**G3** 附件 tray 组合（默认用发布库组件等价组合，不走 example 私有 helper）、**G4** 应用内相机（默认系统相机 Intent）、**G10** Compose 布局原语边界（默认按 P1 开工）、**G5–G9 / G11**（语音、视频、二维码、文件内嵌预览、地图、权限引导，默认不做/系统能力）；如 owner 有不同意见请逐项批注。
+4. **mochi 其余缺口决策**（`mochi-components.md` §6，G1 已移除、G2=Coil 已落地）：**G3** 附件 tray 组合（默认用发布库组件等价组合，不走 example 私有 helper）、**G4** 应用内相机（默认系统相机 Intent）、**G10** Compose 布局原语边界（默认按 P1 开工）、**G5–G9 / G11**（语音、视频、二维码、文件内嵌预览、地图、权限引导，默认不做/系统能力）；如 owner 有不同意见请逐项批注。
 5. **离线推送通道**：国内厂商推送（华为/小米/OPPO/vivo/荣耀）与 FCM 的账号/证书由谁提供、先接哪一家？是否接受 P3 之前以「下次打开/重连拉取」兜底（无离线通知）。
 6. **MobileIMSDK TLS 与部署细节**：生产是否启用 TCP TLS（证书与 8901 端口规划），还是先由内网/反代保护？single-host 部署的 sidecar 资源上限（默认 384MB）确认。
 7. **服务器 82.156.99.214 条件**：是否允许直接暴露 80/443、8901 端口？是否已有域名与 TLS 证书？CPU/内存/磁盘规格（决定 sandbox 并发上限与 `--cpus/--memory`）、是否有对象存储（COS/OSS）可用或先用本地 MinIO。

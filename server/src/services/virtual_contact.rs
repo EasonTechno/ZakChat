@@ -68,7 +68,7 @@ fn ensure_not_deleted(user: &User) -> AppResult<()> {
     if user.deleted_at.is_some() {
         return Err(AppError::conflict(
             "virtual_contact_deleted",
-            "虚拟联系人已注销，控制面写操作被拒绝",
+            "该账号已注销，控制面写操作被拒绝",
         ));
     }
     Ok(())
@@ -473,9 +473,12 @@ pub async fn delete_virtual_contact(
     if !deleted {
         return Err(AppError::conflict(
             "virtual_contact_deleted",
-            "虚拟联系人已注销",
+            "该账号已注销",
         ));
     }
+    // Orphan cleanup: unlinked AI media attachments uploaded by the contact.
+    let _ =
+        crate::services::reply_media::cleanup_unlinked_attachments(state, contact_id, None).await;
     // Best-effort Docker cleanup: remove the sandbox container + workspace
     // volume (sessions are also marked removed by `soft_delete_virtual_contact`).
     if let Err(err) = state.sandbox_orchestrator.remove(contact_id).await {
@@ -651,7 +654,7 @@ pub async fn put_friend_policy(
     if friend_user_id == contact_id {
         return Err(AppError::validation(
             "friend_user_id",
-            "不能为虚拟联系人自身设置策略",
+            "不能为该账号自身设置策略",
         ));
     }
     let friend = state
@@ -670,7 +673,7 @@ pub async fn put_friend_policy(
     if !crate::services::friend::is_friend(state, contact_id, friend_user_id).await? {
         return Err(AppError::validation(
             "friend_user_id",
-            "只能对虚拟联系人的好友设置策略覆盖",
+            "只能为该账号的好友设置策略覆盖",
         ));
     }
     let now = Utc::now();
@@ -797,13 +800,13 @@ pub async fn impersonate(
     else {
         return Err(AppError::forbidden(
             "not_in_conversation",
-            "虚拟联系人不在该会话中，无法代发",
+            "该账号不在该会话中，无法代发",
         ));
     };
     if member.left_at.is_some() {
         return Err(AppError::forbidden(
             "not_in_conversation",
-            "虚拟联系人已退出该会话，无法代发",
+            "该账号已退出该会话，无法代发",
         ));
     }
     if conversation.conversation_type == crate::models::conversation::ConversationType::Direct {
@@ -815,7 +818,7 @@ pub async fn impersonate(
         if !active.iter().any(|m| m.user_id == contact_id) {
             return Err(AppError::forbidden(
                 "not_in_conversation",
-                "虚拟联系人不在该会话中，无法代发",
+                "该账号不在该会话中，无法代发",
             ));
         }
     }
@@ -838,7 +841,39 @@ pub async fn impersonate(
         .conversations
         .list_members(conversation.id, true)
         .await?;
+    // Group impersonation requires both the creator (caller) and the virtual
+    // contact to be active members of the group.
+    if conversation.conversation_type == crate::models::conversation::ConversationType::Group
+        && !active_members.iter().any(|m| m.user_id == caller.id)
+    {
+        return Err(AppError::forbidden(
+            "not_in_conversation",
+            "创建者不在该群中，无法代发",
+        ));
+    }
     let now = Utc::now();
+    // OD-08: a muted virtual contact cannot be impersonated, and a muted
+    // creator cannot impersonate on its behalf either.
+    if conversation.conversation_type == crate::models::conversation::ConversationType::Group {
+        if let Some(gid) = conversation.group_id {
+            crate::services::group::ensure_member_not_muted(
+                state,
+                gid,
+                contact_id,
+                now,
+                "该账号已被禁言，无法代发",
+            )
+            .await?;
+            crate::services::group::ensure_member_not_muted(
+                state,
+                gid,
+                caller.id,
+                now,
+                "你已被禁言，无法代发",
+            )
+            .await?;
+        }
+    }
     let input = OutgoingInput {
         conversation,
         active_members,

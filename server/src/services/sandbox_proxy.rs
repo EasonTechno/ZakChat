@@ -391,11 +391,11 @@ async fn handle_tool_exec(
     if let Err(resp) = require_internal_token(&state, &headers) {
         return resp;
     }
-    if !crate::services::workspace::WORKSPACE_TOOL_NAMES.contains(&body.tool.as_str()) {
+    if !crate::services::workspace::is_executable_tool(&body.tool) {
         return error_json(
             StatusCode::FORBIDDEN,
             "tool_not_allowed",
-            "tool is not a workspace tool",
+            "tool is not a host workspace/media tool",
         );
     }
     let args = if body.args.is_null() {

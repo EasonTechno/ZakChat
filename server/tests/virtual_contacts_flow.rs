@@ -975,7 +975,10 @@ impl ReplyEngine for ScriptedEngine {
         stored.progress = None;
         self.calls.lock().unwrap().push(stored);
         match self.mode.lock().await.clone() {
-            EngineMode::Reply(text) => Ok(ReplyGeneration::Reply { content: text }),
+            EngineMode::Reply(text) => Ok(ReplyGeneration::Reply {
+                content: text,
+                attachments: vec![],
+            }),
             EngineMode::NoReply(reason) => Ok(ReplyGeneration::NoReply { reason }),
             EngineMode::Fail(msg) => Err(ReplyEngineError(msg)),
         }

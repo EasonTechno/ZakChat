@@ -1,6 +1,6 @@
 //! Groups: CRUD, conversation + system message bootstrap, members, roles, mute, leave/dissolve.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
@@ -15,6 +15,36 @@ use crate::models::user::User;
 use crate::services::{make_sync_event, publish_realtime, sign_attachment, user_summaries};
 use crate::state::AppState;
 use crate::validation::{validate_group_name, GROUP_ANNOUNCEMENT_MAX, GROUP_NICKNAME_MAX};
+
+/// Whether a user is an active group member currently muted (`muted_until > now`).
+pub async fn is_member_muted(
+    state: &AppState,
+    group_id: Uuid,
+    user_id: Uuid,
+    now: DateTime<Utc>,
+) -> AppResult<bool> {
+    Ok(state
+        .repos
+        .groups
+        .find_member(group_id, user_id)
+        .await?
+        .map(|m| m.left_at.is_none() && m.muted_until.map(|t| t > now).unwrap_or(false))
+        .unwrap_or(false))
+}
+
+/// Returns `403 muted` when the user is currently muted in the group.
+pub async fn ensure_member_not_muted(
+    state: &AppState,
+    group_id: Uuid,
+    user_id: Uuid,
+    now: DateTime<Utc>,
+    message: &str,
+) -> AppResult<()> {
+    if is_member_muted(state, group_id, user_id, now).await? {
+        return Err(AppError::forbidden("muted", message));
+    }
+    Ok(())
+}
 
 async fn validate_avatar(
     state: &AppState,
@@ -121,10 +151,7 @@ pub async fn create_group(
     }
     let virtual_count = users.iter().filter(|u| u.is_virtual).count() as i64;
     if virtual_count > state.config.group_max_virtual_contacts {
-        return Err(AppError::conflict(
-            "group_full",
-            "群内虚拟联系人数量超过上限",
-        ));
+        return Err(AppError::conflict("group_full", "群内角色账号数量超过上限"));
     }
     let now = Utc::now();
     let group_id = Uuid::new_v4();
@@ -518,10 +545,7 @@ pub async fn add_members(
             && (active_virtual + added.iter().filter(|u: &&Uuid| *u == &uid).count() as i64 + 1)
                 > state.config.group_max_virtual_contacts
         {
-            return Err(AppError::conflict(
-                "group_full",
-                "群内虚拟联系人数量已达上限",
-            ));
+            return Err(AppError::conflict("group_full", "群内角色账号数量已达上限"));
         }
         let member = GroupMember {
             group_id: group.id,
@@ -652,7 +676,9 @@ pub async fn update_group_member(
         {
             return Err(AppError::forbidden("forbidden", "不能禁言群主或同级管理员"));
         }
-        target.muted_until = Some(muted_until);
+        // `muted_until: null` explicitly lifts the mute; a timestamp (even in
+        // the past) sets/updates it.
+        target.muted_until = muted_until.map(|t| t.to_utc());
     }
     target.updated_at = now;
     let saved = state

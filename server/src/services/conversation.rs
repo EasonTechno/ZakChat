@@ -174,7 +174,7 @@ pub async fn start_direct(
     if peer.is_virtual && peer.deleted_at.is_some() {
         return Err(AppError::conflict(
             "virtual_contact_deleted",
-            "虚拟联系人已注销",
+            "该账号已注销",
         ));
     }
     if !peer.is_virtual && peer.deleted_at.is_some() {

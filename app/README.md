@@ -1,14 +1,13 @@
-# ZakChat Android 客户端（app/）
+# ZakChat Android 客户端（app/）— 0.1.7
 
-独立于 RainChat 的 IM Android 客户端。UI 组件 **100% 来自 [mochi-compose](https://github.com/feice11/mochi-compose)**（`mochi-compose` / `mochi-icons` / `mochi-markdown`），无 `material3`、无 `material-icons`、无任何其它 UI 库；自写视觉部分仅限 owner 特批的 **G1 图片编辑 Canvas**（见 §4 豁免范围）。G2 已按 owner 决策引入 **Coil 2.7.0 仅作非 UI 图片加载基础设施**（下载/解码/缓存为 Bitmap，展示仍走 mochi 内容槽 / `MochiProgressiveImage` / `MochiLightbox`）。本地优先：SQLite + 应用私有媒体目录 + 内存草稿；远端保留指向未来 Rust 服务（REST + PostgreSQL 真相源，方案 A）的 `/api/v1` 契约占位，服务端未启动时所有页面正常运行并显示空态，**不内置任何示例/演示数据**。
+> 状态：**0.1.7**（`versionCode = 8`，`versionName = "0.1.7"`，`app/build.gradle.kts:17-18`）；本 README 由 WP-6 于 2026-12-29 按实际实现回写（修正旧版 G1 图片编辑/主页五卡/消息页切换/虚拟入口等漂移）。0.1.8 服务端已完成部分能力（AI 自由卡片/AI 媒体/群聊代发），客户端接入情况见 §7。
+> 参考：[`docs/spec.md`](../docs/spec.md)、[`docs/mochi-components.md`](../docs/mochi-components.md)、[`docs/walkthrough/`](../docs/walkthrough/README.md)、[`server/README.md`](../server/README.md)
 
-## 1. 构建
+独立于 RainChat 的 IM Android 客户端。UI 组件 **100% 来自 [mochi-compose](https://github.com/feice11/mochi-compose)**（`mochi-compose` / `mochi-icons` / `mochi-markdown`），无 `material3`、无 `material-icons`、无任何其它 UI 库；**G1 图片编辑已于 0.1.6 整体移除，当前没有任何自写 Canvas/编辑器豁免**（`qa/check_ui_policy.sh` 校验）。G2 按 owner 决策引入 **Coil 2.7.0 仅作非 UI 图片加载基础设施**（下载/解码/内存与磁盘缓存为 Bitmap，展示仍走 mochi 内容槽 `MochiProgressiveImage` / `MochiLightbox` 等）。本地优先：SQLite + 应用私有媒体目录 + 草稿；接入 Rust 服务端（`/api/v1` REST + WS 唤醒 + sync 游标）；**不内置任何示例/演示数据**。
 
-环境：JDK 17、Android SDK（compileSdk 36）、Gradle Wrapper 8.14.3、Kotlin 2.3.21、AGP 8.13.1。`app/local.properties`（不入库）指向本机 SDK：
+## 1. 构建与运行
 
-```properties
-sdk.dir=/opt/homebrew/share/android-commandlinetools
-```
+环境：JDK 17、Android SDK（compileSdk 36）、Gradle Wrapper 8.14.3、Kotlin 2.3.21、AGP 8.13.1。`app/local.properties`（不入库）指向本机 SDK。
 
 依赖坐标（`app/build.gradle.kts`）：
 
@@ -16,156 +15,133 @@ sdk.dir=/opt/homebrew/share/android-commandlinetools
 implementation("io.github.feice11:mochi-compose:0.7.1")
 implementation("io.github.feice11:mochi-icons:0.7.1")
 implementation("io.github.feice11:mochi-markdown:0.7.1")
-// G2 决策：Coil 仅作非 UI 图片加载基础设施（下载/解码/缓存为 Bitmap）
+// G2：Coil 仅作非 UI 图片加载基础设施
 implementation("io.coil-kt:coil:2.7.0")
 ```
 
-### 为什么需要先发布 mochi 到 mavenLocal
-
-任务指定 `io.github.feice11:mochi-compose:0.7.1`，并明确聊天页要用 mochi 的 `MochiMessageRow / MochiMessageBubble / MochiComposerBar`、朋友圈用 `MochiExpandableText` 等——这些组件是 **0.7.1 新增**（见上游 `CHANGELOG.md` 的 `## 0.7.1`）。但核对发现（2026-12-26）：
-
-- Maven Central 上 `io.github.feice11:mochi-compose` 最新公开版本是 `0.7.0`，`0.7.1` 的 POM 返回 404；
-- GitHub 上也没有 `v0.7.1` tag，`main` 分支源码（commit `b3dd732`，`VERSION_NAME=0.7.2-SNAPSHOT`）已包含 0.7.1 全部组件。
-
-因此仓库不改 mochi 源码，而是在 `scripts/publish-mochi-local.sh` 中从上游固定 commit 构建，并以 `0.7.1` 坐标发布到 `~/.m2`（`app/settings.gradle.kts` 已把 `mavenLocal()` 放在仓库列表首位）。在干净机器上首次构建前执行一次：
+- `mochi-compose 0.7.1` 通过 `scripts/publish-mochi-local.sh` 从固定上游 commit 发布到 mavenLocal（`settings.gradle.kts` 将 `mavenLocal()` 置首）；干净机器首次构建前执行 `cd app && ./scripts/publish-mochi-local.sh`。Gradle 走腾讯镜像分发。
+- 构建/安装：
 
 ```bash
 cd app
-./scripts/publish-mochi-local.sh
-```
-
-> 如果之后 Maven Central 正式有了 0.7.1，可删除该脚本步骤，移除 settings 里的 `mavenLocal()` 即可。
-
-### 编译 APK
-
-```bash
-cd app
-./gradlew assembleDebug          # 根工程即 app 模块（:app 是根项目）
-# 产物：app/build/outputs/apk/debug/ZakChat-debug.apk
-```
-
-`gradle/wrapper/gradle-wrapper.properties` 使用腾讯镜像分发 Gradle 8.14.3（本机 JDK 17 truststore 访问 services.gradle.org 出现 PKIX 失败）；`settings.gradle.kts` 中仓库顺序为 `mavenLocal → google → 阿里云镜像 → GCS Maven Central 镜像 → mavenCentral`。
-
-### 安装与截图（仅 emulator-5554）
-
-```bash
+./gradlew assembleDebug            # 产物 app/build/outputs/apk/debug/ZakChat-debug.apk
 adb -s emulator-5554 install -r app/build/outputs/apk/debug/ZakChat-debug.apk
 adb -s emulator-5554 shell am start -n com.zakchat.android/.MainActivity
-adb -s emulator-5554 exec-out screencap -p > /tmp/zakchat-shots/01-chats.png
 ```
 
-## 2. 架构与数据层
+- Debug 默认服务端 `http://10.0.2.2:8080`；Release 固定生产 `https://82.156.99.214`（`app/build.gradle.kts:43/47`）。服务端地址可在登录页与「我的 → 服务端」修改并测试 `/healthz`。
+- 交互式验收/走查脚本见 [`qa/README.md`](../qa/README.md) 与 [`docs/walkthrough/README.md`](../docs/walkthrough/README.md)；**不要**在走查中指向生产/操作模拟器外设备。
+
+## 2. 架构与数据层（当前代码）
 
 ```
 app/src/main/java/com/zakchat/android/
 ├── ZakChatApplication.kt / MainActivity.kt / AppGraph.kt
 ├── data/
-│   ├── model/Models.kt          领域模型（UserProfile / Conversation / Message / Contact /
-│   │                            FriendRequest / Group / Moment / VirtualContact / VirtualMemory / VirtualLogEntry）
-│   ├── codec/Codec.kt           org.json 编解码（无额外序列化依赖）
-│   ├── local/ZakDatabase.kt     SQLiteOpenHelper + LocalStore（10 张 (id, payload) 表，空库启动）
-│   ├── remote/ZakChatApi.kt     ZakChatApi 接口 + HttpZakChatApi（HttpURLConnection，baseUrl 可配，/api/v1）
-│   ├── media/LocalMediaRepository.kt  系统 Picker 导入 / 相机临时文件 / 图片解码 LruCache / 缓存统计
-│   └── repository/              Auth / Chat / Contact / Group / Moment / VirtualContact / Media / Settings
-│                                接口 + Local* 本地实现（StateFlow + SQLite 写穿）
-├── domain/VirtualContactEngine.kt  本地规则自动回复 + 代它说话（impersonation）
+│   ├── model/Models.kt          领域模型（UserProfile / Conversation / Message / Contact / FriendRequest /
+│   │                            Group / Moment / VirtualContact / VirtualMemory / AiConfig / AiSuggestion...）
+│   ├── codec/Codec.kt           org.json 编解码
+│   ├── local/ZakDatabase.kt     SQLiteOpenHelper + LocalStore（空库启动）
+│   ├── remote/                  ZakChatApi / HttpZakChatApi / ApiCodec / SessionStore / MediaUploader / RealtimeClient
+│   ├── media/LocalMediaRepository.kt  系统 Picker 导入 / 相机临时文件 / 图片解码缓存 / 缓存统计
+│   ├── repository/              AiRepository / HomeDeckRepository / LocalRepositories / Repositories（Auth/Chat/Contact/Group/Moment/VirtualContact/Settings）
+│   ├── sync/SyncManager.kt      bootstrap + events 游标、离线 outbox、实时重连
+│   └── update/AppUpdateManager.kt  /app/latest 检查更新、下载/SHA-256/安装
+├── domain/VirtualContactEngine.kt  本地规则引擎（离线兼容；真实 AI 回复由服务端产生）
 └── ui/
-    ├── ZakChatApp.kt            MochiTheme（外观/种子色/液态玻璃开关）+ MochiPrivacyScreen + MochiNavHost + MochiTabScaffold
-    ├── glue/UiGlue.kt           Routes / 本地图片解码接线（BitmapFactory→ImageBitmap）/ 时间与字节格式化
-    └── screens/                 全部页面
+    ├── ZakChatApp.kt            MochiTheme（外观/种子色/液态玻璃默认+软件 GPU 回退）+ 根宿主 + MochiNavHost + MochiTabScaffold
+    ├── glue/UiGlue.kt           Routes / Coil→ImageBitmap 接线 / 格式工具
+    └── screens/                 全部页面（见 §3）
 ```
 
-- **本地缓存**：`zakchat.db`（`kv / conversations / messages / contacts / friend_requests / groups / moments / virtual_contacts / virtual_memories / virtual_logs`），初始为空；`LocalSettingsRepository` 用 `SharedPreferences` 保存外观、通知、服务端地址、种子色。
-- **远端占位**：`ZakChatApi` 定义 `/api/v1/health`、`/me`、`/conversations`、`/conversations/{id}/messages`、`/contacts`、`/friend-requests`、`/groups`、`/moments`、`/virtual-contacts`、`/memories`、`/logs`（JSON camelCase），`baseUrl` 可在「我的 → 服务端」配置并「测试连接」；未启动服务端时下拉刷新会提示失败，不影响本地数据。
-- **图片加载（G2，owner 已批准）**：`io.coil-kt:coil:2.7.0` 仅作非 UI 基础设施：`AppGraph.imageLoader` 负责下载/解码/内存与磁盘缓存；`ui/glue/UiGlue.kt` 的 `loadMediaBitmap`/`rememberMediaBitmap` 把结果转为 `ImageBitmap`，由 mochi 的 `MochiProgressiveImage`（`MediaImage`）、`MochiAvatar` 等内容槽渲染；`MochiLightbox`/`MochiEditableGrid`/`MochiCarousel` 只接收加载后的 `ImageBitmap`。图片编辑页的来源图同样经 Coil 解码（`allowHardware(false)`）。
-- **虚拟联系人规则引擎**：`autoReply` 开启时按 `persona` 前缀 + `replyStyle`（简洁/平衡/详尽）生成确定性本地回复，记录 `AI 自动` 来源记忆与活动日志；群聊中仅在被 `@` 时回复。`impersonation` 开启后可在控制面板以虚拟联系人身份发消息，消息气泡上方显示「代它说话」标签，并写入 `impersonation` 来源记忆与日志。
+- **本地缓存**：`zakchat.db` SQLite（空库启动）；`LocalSettingsRepository` 用 SharedPreferences/DataStore 保存外观、通知、服务端地址、种子色、引导状态、朋友圈封面；主页卡片顺序/顶卡用 DataStore `zakchat_home_deck`（`HomeDeckRepository`）。
+- **真实服务端**：`HttpZakChatApi`（`/api/v1` snake_case，401 单飞 refresh，`ErrorEnvelope → ApiException` 映射中文文案）；`SyncManager` 做 `sync/bootstrap` + `sync/events` 游标、WS（`ws://<baseUrl>/api/v1/realtime/ws`，6 秒轮询兜底）、离线 outbox（`client_msg_id` 幂等）；登出清空本地业务表与媒体、保留设置。
+- **图片加载（G2）**：Coil 仅在 `AppGraph.imageLoader` 下载/解码/缓存；`UiGlue.loadMediaBitmap`/`rememberMediaBitmap` 转 `ImageBitmap`，由 `MochiProgressiveImage`/`MochiAvatar` 等内容槽渲染；0.1.7 增加稳定 URL 磁盘缓存与 403 恢复（`attachmentIdFromUrl` 从 `/api/v1/media/{uuid}/content` 提取并重试）。
+- **图片压缩上传**：`MediaUploader` 最长边 ≤1600px、JPEG 85（头像 512px），预签名 PUT → `complete`；purpose：`chat_image`/`chat_file`/`avatar`/`moment_image`。
+- **AI/虚拟联系人（0.1.7）**：
+  - **BYOK**：`AiSettingsScreen` 支持 OpenAI/Anthropic/DeepSeek/OpenRouter/OpenCode Go（`custom` + 固定 `https://opencode.ai/inference/go/v1`）/自定义；Base URL 归一化；Key 服务端 AES-256-GCM 存储只回掩码；测试/删除；错误语义映射。
+  - **智能建议**：主页智能建议卡调用 `POST /ai/suggestions`（0.1.6 items；0.1.8 服务端 `cards` 自由卡片客户端待接入）；无 key/失败明确空态降级，不造假。
+  - **记忆来源**：`manual / impersonation / ai`，控制面板记忆 Tab 带来源标签（手动/代发/AI 生成）与筛选/新增/删除/按来源清空；0.1.7 服务端代发自动写 `impersonation`、蒸馏只读 impersonation。
+  - **七维人格蒸馏**：面板展示七维（亲近度/主动度/情绪稳定/表达能力/幽默感/边界感/生活规律）+ quirks/catchphrases/topics/summary；preview/poll/apply；样本不足/无 key 显式失败不造人格。
+  - **AI 媒体（0.1.8 服务端）**：`workspace_send_file`/结构化回复可产出图片/文件消息；客户端当前按普通图片/文件消息渲染能力具备，AI 媒体提示/入口等由后续 WP-2/5 完整接入并验收。
 
-## 3. 页面与逐屏映射
+## 3. 页面与组件映射（0.1.7 实际）
 
-主导航：`MochiTabScaffold` 四个底部 Tab（`MochiTabItem` + `MochiBadge` 角标，宽屏自动切 NavigationRail）：**主页 / 消息 / 朋友圈 / 我的**。
-- **主页**：RainChat 风格 AI 建议卡片页，固定 5 张卡片（智能日程 / 待处理消息 / 今日总结 / 智能建议 / 智能控制），全部由本机真实状态派生，无演示数据，每张卡片都有 `MochiEmptyState` 空态；图标/配图全部 `MochiLucideIcon` / `MochiListIconTile`，不使用文字头像。
-- **消息**：聊天与联系人合并页，标题栏下方为 `MochiSegmentedControl`（聊天 / 联系人）切换；两个页签各自保留搜索词与滚动位置，联系人页签保留字母索引 `MochiIndexBar`。
-路由：`rememberMochiNavigator` + `MochiNavHost`（字符串路由；`mochi-nav-typed` 未使用，避免额外发布模块）。
+主导航：`MochiTabScaffold` 四个底部 Tab（`MochiTabItem` + `MochiBadge` 角标，宽屏自动 NavigationRail）：**主页 / 消息 / 朋友圈 / 我的**。
 
-| 路由 | 页面 | 使用的 mochi 组件（全部发布库） | 官方 demo 对照 |
-| --- | --- | --- | --- |
-| `main`(tab0) | 主页 AI 建议卡片 `HomeTab` | `MochiLazyLargeTitleScaffold`、`MochiListSection` 5 张固定卡片（`MochiEmptyState` 空态、`MochiListRow`、`MochiListStatusChip`、`MochiBadge`、`MochiStatRow`/`MochiStat`、`MochiBarChart`、`MochiSwitch`、`MochiButton`、`MochiLucideIcon` 图标配图），右上角 `MochiBarIconButton` 进通知设置，下拉刷新 | `StatDemo` / `ChartPage` / `ListPage` / `RefreshPage` / `EmptyState` |
-| `main`(tab1) | 消息合并页 `MessagesTab`（聊天 / 联系人分页） | `MochiLazyCompactTitleScaffold` + 标题栏下方 `MochiSegmentedControl(["聊天","联系人"])`、`MochiSearchBar`、`MochiListSection`+`rows`、`MochiListRow`（`MochiAvatarFor`、`MochiAvatarGroup`、`MochiBadge`、`MochiListStatusChip`）、`Modifier.mochiEditMenu`（置顶/静音/已读/删除；发消息/删除好友）、`MochiSheet` 发起聊天、`MochiIndexBar`、`MochiEmptyState`、下拉刷新 | `ListPage` / `TabBarPage` / `IndexBarPage` / `ListEditPage` / `RefreshPage` / `SheetPage` |
-| `main`(tab1 聊天页签) | 聊天列表 / 联系人 | 内容函数 `chatListItems` / `contactsListItems`（`ChatsTab.kt` / `ContactsTab.kt`），两个页签独立 `LazyListState`；联系人含好友申请、虚拟联系人、群聊、好友字母分组 | `ListPage` / `IndexBarPage` / `AvatarPage` |
-| `chat/{id}` | 单聊 / 群聊 `ChatScreen` | `MochiToolbarScaffold`、`MochiTitleBar`、`MochiComposerBar`（`MochiComposerReplyBanner`、`attachmentsRow` `MochiChipGroup`+`MochiChip`+`MochiRemovableChip`、`attachmentTray` = `MochiListSection`+`MochiListRow`、`MochiComposerIconButton`）、`MochiMessageRow`/`MochiMessageBubble`/`MochiMessagePosition.of`、`withMochiItemAnimation`、`MochiContextMenu`（复制/引用/转发/撤回/删除）、`MochiCarousel` 多图 + `MochiLightbox`/`mochiLightboxSource`、`MochiShareSheet` 转发、`MochiSheet` 群成员/群公告（`MochiListTextFieldRow`、`MochiListButton`、`MochiExpandableText`）、`MochiMarqueeText` 群公告、`@` 提及候选 `MochiChipGroup`、系统消息；选图/拍摄后进入图片编辑页 | `ComposerBarPage`（主对照）、`MessageBubbleDemo`、`ContextMenuPage`、`CarouselPage`、`ShareSheetPage`、`EditMenuPage` |
-| `editor` | 图片编辑 `ImageEditorScreen`（**G1 方案 C**） | **mochi 外壳**：`MochiTitleBar`、`MochiSegmentedControl`（裁剪/滤镜/调整/涂鸦/马赛克）、`MochiChipGroup`（裁剪比例、滤镜预设）、`MochiSlider`（亮度/对比度/饱和度/画笔粗细/马赛克颗粒）、`MochiIntensitySlider`（滤镜强度）、`MochiColorWell`→`MochiColorPickerSheet`（涂鸦颜色）、`MochiButtonGroup`+`MochiIconButton`（旋转/翻转/撤销/重做）、`MochiBottomToolbar`、`MochiButton`/`MochiLoadingButton`、`MochiSheet`（编辑说明/保存位置）、`MochiDialog`（重置确认）、`MochiEmptyState`、`MochiActivityIndicator`；**唯一自写视觉部分**：中间 Compose `Canvas` 编辑画布（裁剪框手势、3×3 网格、90° 旋转/翻转、滤镜矩阵、亮度/对比度/饱和度、涂鸦、马赛克、像素级导出渲染） | 外壳对照 `ToolbarPage` / `SheetPage` / `SliderPage` / `ChipPage` / `SegmentedPage` / `ColorPickerPage` / `DialogPage`；画布为 owner 特批豁免 |
-| `contacts/requests` | 新的朋友 `FriendRequestsScreen` | `MochiLazyCompactTitleScaffold`、`MochiListSection`+`rows`、`MochiSheet`+`MochiListTextFieldRow`、`MochiLoadingButton`、`MochiListStatusChip("自动通过")`、`MochiEmptyState` | `TextInputPage`、`SheetPage`、`ListPage`、`LoadingButtonDemo` |
-| `contact/{id}` | 好友资料 `ContactProfileScreen` | `MochiLazyCompactTitleScaffold`、`MochiAvatarFor`、`MochiListSection`、`MochiSheet` 编辑（`MochiListTextFieldRow`、头像从系统 Photo Picker 选）、`MochiDialog` 删除确认、`MochiButton` | `AvatarPage`、`SheetPage`、`DialogPage` |
-| `groups/new` | 发起群聊 `GroupCreateScreen` | `MochiLazyCompactTitleScaffold`、`MochiListSection`、`MochiListRow(checked=…)`、`MochiLoadingButton`、`MochiEmptyState` | `ListEditPage`、`LoadingButtonDemo` |
-| `virtual/new`, `virtual/{id}/edit` | 新建/编辑虚拟联系人 `VirtualContactEditScreen` | `MochiLazyCompactTitleScaffold`、`MochiListSection`、`MochiListTextFieldRow`、`MochiSwitch`、`MochiSegmentedControl`（回复风格）、`MochiLoadingButton`、`MochiAvatarFor`（系统 Photo Picker 头像） | `TextInputPage`、`SegmentedPage`、`SwitchPage`、`LoadingButtonDemo` |
-| `virtual/{id}` | 虚拟联系人资料 + 控制面板 `VirtualContactProfileScreen` | `MochiLazyCompactTitleScaffold`、`MochiTabRow`（资料/策略/记忆/日志）、`MochiListSection`/`MochiListRow`/`MochiListStatusChip`、`MochiSwitch`、`MochiSegmentedControl`、`MochiTextField`（代它说话）、`MochiListInputRow`（添加记忆）、`Modifier.mochiEditMenu`（删除记忆）、`MochiLogView`（followTail）、`MochiChipGroup` 日志筛选、`MochiDialog`（删除/清空日志确认）、`MochiExpandableText` 人格；非创建者只显示普通资料页 | `LogViewPage`、`StatDemo`、`SwitchPage`、`SegmentedPage`、`SliderPage`、`ContextMenuPage`、`DialogPage` |
-| `virtual/{id}/sandbox` | 沙箱 `VirtualSandboxScreen` | `MochiToolbarScaffold`、`MochiTitleBar`、`MochiComposerBar`（快捷测试词 chips）、`MochiMessageRow`/`MochiMessageBubble`、`MochiLogView`、`MochiListSection` 配置、`MochiEmptyState`、`MochiListStatusChip("自动回复 · 本地")` | `ComposerBarPage`、`LogViewPage`、`MessageBubbleDemo` |
-| `main`(tab2) | 朋友圈 `MomentsTab` | `MochiLazyLargeTitleScaffold`、`MochiListCard`、`MochiAvatarFor`、`MochiExpandableText`、`MochiEditableGrid(editing=false)` 1–9 图 + `MochiLightbox`/`mochiLightboxSource`、`MochiChip`（赞/评论）、`MochiIconButton`、`MochiIconDropdown`（复制/删除/分享）、`Modifier.mochiEditMenu`（评论回复/删除）、`MochiTextField` 评论、`MochiShareSheet`、`MochiEmptyState` | `ExpandableTextDemo`、`EditableGridPage`、`CardStackPage`、`SpotlightPage`、`ShareSheetPage`、`ListPage` |
-| `moments/compose` | 发布动态 `MomentComposeScreen` | `MochiLazyCompactTitleScaffold`、`MochiTextField`（多行+字数）、`MochiEditableGrid`（拖拽排序）、`MochiChipGroup`+`MochiRemovableChip`（移除）、`MochiSegmentedControl`（可见范围）、`MochiLoadingButton`、系统 Photo Picker / 系统相机 | `EditableGridPage`、`TextInputPage`、`SegmentedPage`、`LoadingButtonDemo` |
-| `main`(tab3) | 我的 `MeTab` | `MochiLazyLargeTitleScaffold`、`MochiAvatarFor`、`Modifier.mochiPrivacy`（ID 遮罩）、`MochiStatRow`/`MochiStat`、`MochiCardStack`（本地媒体/服务端/版本三张数据卡）、`MochiBarChart`（近 7 天消息，有数据时才显示）、`MochiListSection` 设置与开发者入口 | `StatDemo`、`CardStackPage`、`ChartPage`、`PrivacyPage` |
-| `profile/edit` | 编辑资料 `ProfileEditScreen` | `MochiLazyCompactTitleScaffold`、`MochiListSection`、`MochiListTextFieldRow`、`MochiAvatarFor` + 系统 Photo Picker | `TextInputPage`、`AvatarPage` |
-| `settings/appearance` | 外观 `AppearanceScreen` | `MochiSelectFrame` + `MochiMiniature` + `MochiPrerendered` + `MochiSelectionCheck`（浅色/深色/跟随系统三张实时预览卡）、`MochiListSection`、`MochiColorWell`（打开 `MochiColorPickerSheet` 选种子色） | `ColorPickerPage`、主题预览示例、`SelectFrame` 示例 |
-| `settings/notifications` | 通知 `NotificationsScreen` | `MochiListSection`、`MochiSwitch` | `SwitchPage` |
-| `settings/storage` | 缓存与存储 `StorageScreen` | `MochiListSection`、`MochiListRow`、`MochiListButton`（清理临时缓存，不删聊天媒体） | `ListPage`、`RefreshPage` |
-| `settings/server` | 服务端 `ServerConfigScreen` | `MochiTextField`、`MochiButton`、`MochiLoadingButton`（测试连接）、`MochiListSection` | `TextInputPage`、`LoadingButtonDemo` |
-| `settings/about` | 关于 `AboutScreen` | `MochiAvatar`、`MochiListStatusChip`、`MochiListSection`、`MochiMarkdown`（mochi-markdown 模块，无自写解析/WebView） | `MarkdownPage` |
-| `showcase` | 组件展示 `ShowcaseScreen` | 按钮/图标按钮/按钮组/LabeledIconButton、Chip/RemovableChip、Segmented、Switch、Slider/StepSlider、Stepper、TextField/SuggestionField、Toast（show/showUndo）、Dialog、Sheet、ShareSheet、Tooltip、Dropdown、EditMenu、SwipeRow、ListRow/ListButton、Badge/BadgedBox/Avatar/AvatarGroup/Stat/StatRow、CardStack、EditableGrid、Carousel、Lightbox、WheelPicker、ColorWell、Calendar、ExpandableText、LogView、Markdown、Privacy、BarChart、EmptyState/ActivityIndicator/ProgressBar/LoadingButton | 各组件对应官方 demo 页 |
+- **主页（`HomeTab` + `HomeCardDeck`）**：**卡片堆叠**——顶卡 + 4 张后叠（`HomeCardDeck.kt`，对齐 mochi `MochiCardStack` 视觉语言但支持实体卡片拿起拖动/松手飞出轮转、点按或右上角按钮展开为 5 张竖卡）；默认顺序 **智能日程 / 待处理消息 / 今日总结 / 智能建议 / 智能控制**；右上角 `arrow-up-down` 打开「编辑卡片顺序」`MochiSheet`（上移/下移），顺序与顶卡由 `HomeDeckRepository` 持久化；`MochiLargeTitleScaffold` + 通知设置按钮 + 下拉刷新；全部由本机真实状态/接口派生，无演示数据，每卡空态/加载/错误/数据态；图标/配图全部 `MochiLucideIcon` / `MochiListIconTile`。
+- **消息（`MessagesTab`）**：聊天与联系人合并页；**标题栏右上角**紧凑 `MochiSegmentedControl(["聊天","联系人"])`（宽 132dp/高 30dp）切换；两页签各自保留搜索词与 `LazyListState`；聊天列表含会话行（头像/未读 badge/置顶 chip/长按 `mochiEditMenu`）；联系人页签合并普通联系人与虚拟联系人（同构 `ContactBookEntry`、同字母分组 `MochiIndexBar`、同菜单，无虚拟标签）；右下角 `MochiFloatingActionButton` 发起聊天/添加好友；联系人页提供好友申请与「添加好友」Sheet（输入 `virtual` 进入隐藏创建向导）。
+- **聊天（`ChatScreen`）**：`MochiToolbarScaffold`/`MochiTitleBar`（`ChatHeaderAvatar` 单击进资料页；副标题统一「好友」或备注，不显示 AI/虚拟标签）；`MochiComposerBar`（回复横幅、附件 chips、附件 tray 相册/图片/拍摄/文件）；`MochiMessageRow`/`MochiMessageBubble`/`MochiMessagePosition`；长按 `MochiContextMenu(preview=…)`（图片预览/灯箱、链接 `MochiWebPreviewCard`/内置浏览器、文本预览）；多选 `MochiSelectionToolbar`；转发 `MochiShareSheet`；多图 `MochiCarousel`/叠放 + `MochiLightbox`；群成员/公告 `MochiSheet`；`@` 提及 `MochiChipGroup`；系统消息 chip/墓碑；对方文本 `MochiBlurRevealText`；选图直接导入附件（**无编辑入口**）。
+- **虚拟联系人（隐藏入口）**：**无独立列表/无聊天页控制面板按钮**；`消息→联系人→新的朋友/添加好友` 输入好友 ID `virtual`（trim/大小写不敏感）→ `VirtualContactCreateScreen`「新建联系人」（头像/昵称 1–32/简介 ≤120/4 位访问密码；本地加盐 SHA-256）；创建后进入 `VirtualContactProfileScreen`（与普通好友资料页同构：头像/昵称/备注/简介/添加时间/发消息/删除好友，无标签）；**3 秒内连续轻点资料页头像 5 次** → 全屏 `VirtualUnlockScreen`（口令）→ `VirtualControlPanelScreen`（7 Tab：**策略/人格/代发/好友/记忆/日志/沙箱**；当前代发仅好友列表+文字，VC-03 后补群聊/媒体/横幅）；`VirtualSandboxScreen` 为沙箱控制台（启动/停止/重启/exec/日志）。非创建者无入口，直调控制面 403 `not_virtual_owner`。
+- **朋友圈（`MomentsTab` / `MomentComposeScreen`）**：**全宽封面**（系统 Photo Picker 设置/恢复默认，主题渐变兜底）；`MochiExpandableText`、多图堆叠/九宫格 `MochiEditableGrid(editing=false)` + `MochiLightbox`、`MochiChip`、长按 `MochiContextMenu`、评论 `MochiTextField`、`MochiShareSheet`、发布页 `MochiEditableGrid` 拖拽排序 + `MochiSegmentedControl`（好友/公开）+ 系统 Picker/相机；无图片编辑。
+- **我的/设置（`MeTab`/`SettingsScreens`/`AiSettingsScreen`）**：我的页有头像/昵称/ZakID/邮箱、统计、`MochiCardStack` 数据卡（本地媒体/服务端/版本）、近 7 天 `MochiBarChart`、设置入口（**AI 设置**、外观、通知、缓存与存储、服务端、内置浏览器、新手引导、关于 ZakChat）与账号（邮箱/资料状态/退出登录）；**无「我的虚拟联系人」列表入口**。AI 设置页含 Provider 胶囊（含 OpenCode Go 预设）、Base URL/模型/Key 掩码/更新/测试/删除；footer 当前仍含「虚拟联系人」文案（VC-01 待修）。关于页含版本/组件库/缓存/服务端/**检查更新**/组件展示；`AppUpdateManager` 走 `/app/latest` 下载/SHA-256/安装权限。
+- **认证（`AuthScreens`）**：邮箱验证码注册（Resend；`MAIL_ENABLED=false` 时兼容无码）、邮箱/用户名/ZakID 登录、忘记密码表单（发码/重置）、注册/登录错误 `MochiDialog`。
+- **路由**：`rememberMochiNavigator` + `MochiNavHost` 字符串路由（`UiGlue.Routes`：`main`、`chat/{id}`、`contact/{id}`、`virtual/{id}`、`virtual/{id}/unlock`、`virtual/{id}/panel`、`virtual/{id}/actas`（0.1.7 未接线，VC-03 补）、`virtual/{id}/sandbox`、`virtual/new`、`group/{id}/settings|members`、`contacts/requests`、`groups/new`、`moments/compose`、`profile/edit`、`settings/appearance|ai|notifications|storage|about|server`、`showcase`）；未使用 `mochi-nav-typed`。
 
-## 4. 约束与缺口说明（对照 docs/mochi-components.md §6）
+### 路由/页面表（0.1.7）
 
-- **只用 mochi（唯一豁免见 G1）**：源码无 `androidx.compose.material3` / `androidx.compose.material.icons` / 其它 UI 库 import；图标全部 `MochiLucideIcon`；形状全部 `MochiRoundedRectangle`；文字样式/颜色/间距全部 `MochiTheme.textStyles` / `MochiTheme.colorScheme` / `MochiDefaults`。`Box/Row/Column/LazyColumn/Image/Spacer` 仅作 mochi slot 内排布与图片承载（G10 允许边界）。
-- **G1 App 内图片编辑：已实现（owner 决策方案 C）**。**豁免范围（仅此一处）**：`ui/screens/ImageEditorScreen.kt` 中间的 Compose `Canvas` 编辑画布与其位图像素处理/导出函数（`drawEditorStroke`、`processBase`、`orientBitmap`、`renderFinalBitmap`、`sampleMosaic`、`buildColorMatrix`、裁剪框手势 `computeCropDrag`）；**画布之外的页面外壳、控件、面板、弹层、提示、图标、底栏 100% 使用 mochi 发布组件**（`MochiTitleBar` / `MochiSegmentedControl` / `MochiChipGroup` / `MochiSlider` / `MochiIntensitySlider` / `MochiColorWell`→`MochiColorPickerSheet` / `MochiBottomToolbar` / `MochiButtonGroup` / `MochiIconButton` / `MochiLoadingButton` / `MochiSheet` / `MochiDialog` / `MochiEmptyState` / `MochiActivityIndicator`）。能力：裁剪比例（自由/1:1/4:3/3:4/16:9/9:16）+ 拖动四角/移动裁剪框、90° 左右旋转与水平翻转、6 种滤镜（原图/黑白/暖阳/冷调/复古/鲜明）+ `MochiIntensitySlider` 强度、亮度/对比度/饱和度 `MochiSlider`（亮度以 0 为 origin）、涂鸦（`MochiColorWell` 取色 + 粗细）、马赛克（颗粒大小）、撤销/重做（50 步）、重置确认、多张队列（保存并下一张）、导出 JPEG/PNG 到应用媒体目录并追加到聊天附件或朋友圈草稿；全程离线本机完成。入口：聊天 `MochiComposerBar` 相册/图片/拍摄与朋友圈发布页选图/拍摄后 `graph.editor.start(...)` → `editor` 路由。
-- **G2 图片加载：已采用 owner 决策引入 Coil**（`io.coil-kt:coil:2.7.0`，仅非 UI 基础设施）：`AppGraph.imageLoader` + `ui/glue/UiGlue.kt` 的 `loadMediaBitmap`/`rememberMediaBitmap` 负责下载/解码/内存与磁盘缓存；`MediaImage` 用 mochi `MochiProgressiveImage` 承载，头像经 `MochiAvatar` 内容槽，图片编辑器经 Coil 解码来源图；`MochiLightbox`/`MochiEditableGrid`/`MochiCarousel` 仅接收 `ImageBitmap`。
-- **G3 附件 tray**：使用发布组件 `MochiListSection` + `MochiListRow`（相册/图片/拍摄/文件），未复制官方 demo 的私有 `ComposerAttachmentGrid`。
-- **G5 语音消息**：按 G5「不做，不出现入口」处理——`MochiComposerBar` 未放语音按钮，气泡仍保留 Voice 类型渲染（兼容未来历史数据）。
-- **G8 文件预览**：文件消息显示文件名/大小（`MochiLucideIcon("file-text")`）；不自建预览器。
-- **主题材质（液态玻璃默认开启）**：根 `MochiTheme(controller, materials = …)`；`AppSettings.liquidGlass` **默认 `true`**，按官方 demo 用法启用 `mochiGlassMaterials()`（`MochiGlassDefaults.Regular` + `MochiScrollEdge.Default`，API 33+ AGSL 液态玻璃，低版本自动回退）。**运行时自动回退**：`ZakChatApp.isSoftwareGpu()` 仅在检测到模拟器 / 软件 GPU（SwiftShader 上 AGSL 在 HWUI RenderThread 触发 SIGSEGV，已实测复现）时把材质降级为 `MochiMaterials(scrollEdge = null)` 实色；真机硬件 GPU 保持液态玻璃。外观页保留开关（默认开启，可手动关闭）与说明。`MochiPrivacyScreen` 保护后台切换，`ProvideMochiOverscroll` + `ProvideMochiTextToolbar` 根级接线；顶栏 `MochiTitleBar` 带 backdrop 采样。验证方式：设置项默认值/开关 UI 截图 + `isSoftwareGpu()` 逻辑审查 + 模拟器无崩溃运行；真机液态玻璃视觉效果需在硬件 GPU 真机上按同一开关验证（本环境禁止控制真机）。
-- **实时方案 A（REST + PostgreSQL 真相源）**：客户端 `ZakChatApi`（`HttpZakChatApi`，baseUrl 可配）保持 `/api/v1` REST 契约占位与本地 SQLite 缓存优先；实时通道（MobileIMSDK 仅唤醒 + REST 拉取）与真实服务端联调属于 P2，本次未接真实服务端。
-- **未使用 `mochi-nav-typed`**：路由为 `MochiNavHost` 字符串路由（mochi-compose 自带），未引入 `kotlinx-serialization`；如需要可后续切换为 typed routes。
-- **深色/浅色/跟随系统**：外观页三张 `MochiSelectFrame` 实时 `MochiMiniature` 预览；真实切换由根 `ThemeController.colorSchemeMode`（Monet 模式）+ 种子色生效；已实机验证切到「深色」后全应用即时切换并带颜色动画。
-- **验证记录（emulator-5554，API 35，2026-12-26 复测）**：`pm clear` 全新数据启动后：`HomeTab` 五张卡片空态全部显示（智能日程/待处理消息/今日总结/智能建议/智能控制，均图标插画 + `MochiEmptyState`，无文字头像/无演示数据）；底部 Tab 为 主页/消息/朋友圈/我的；消息页标题栏下方 `MochiSegmentedControl` 在 聊天/联系人 间切换正常；系统 Photo Picker 选图 → `ImageEditorScreen` 加载测试图（Coil）→ 1:1 裁剪 → 黑白滤镜 → 亮度滑块 +51 → 涂鸦红色笔迹 → 马赛克笔迹 → 撤销/重做 → 保存，返回朋友圈发布页出现裁剪后的编辑图（带涂鸦与马赛克）；发布后朋友圈 feed 显示该图，点击进入 `MochiLightbox` 正常；有真实动态后主页「智能日程/今日总结/智能建议」展示对应真实数据；外观页「液态玻璃」开关默认开启（模拟器自动回退实色）且无崩溃。截图存于 `~/orca-artifacts/zakchat-p1b/`（工作区外）。
-- **已知限制**：`MochiIndexBar` 在联系人页为「按字母筛选」（而非滚动定位）；图片编辑裁剪框支持四角拖动与框内移动（无独立边中点手柄）；马赛克从处理后的底图采样、涂鸦/马赛克在裁剪改变后按输出归一化坐标缩放；朋友圈页作为 Tab 页时 `MochiLightbox` 层级在底部 TabBar 之下（TabBar 仍可见）；模拟器 SwiftShader 无法验证液态玻璃视觉效果（默认开启 + 运行时回退，真机生效）；`MochiComposerBar` 发送按钮在键盘弹起时随 IME 位置上移。
-- `./gradlew assembleDebug lintDebug`：**BUILD SUCCESSFUL；lint 0 errors / 22 warnings / 9 hints**（依赖版本、GradleDependency、`MochiDefaultClickable` ×5、`UseKtx` 等 warning，无 error；`MochiDotJoinedText` 已清零）；无 `androidx.compose.material3` / `material.icons` / 其它 UI 库引用。
+| 路由 | 页面 | 主要 mochi 组件（全部发布库） | 官方 demo 对照 |
+|---|---|---|---|
+| `main`(tab0) | 主页 `HomeTab` + `HomeCardDeck` | `MochiLargeTitleScaffold`、`MochiBarIconButton`、`HomeCardDeck`（自研卡片堆叠容器，卡内全 mochi）、`MochiListCard` 内容（`MochiListRow`/`MochiListIconTile`/`MochiLucideIcon`/`MochiEmptyState`/`MochiStatRow`/`MochiStat`/`MochiBarChart`/`MochiSwitch`/`MochiButton`/`MochiExpandableText`）、`MochiSheet`（排序/通知）、`MochiRefreshIndicator` | `CardStackPage` / `ListPage` / `RefreshPage` / `StatDemo` / `ChartPage` |
+| `main`(tab1) | 消息合并页 `MessagesTab`（聊天/联系人） | `MochiLazyCompactTitleScaffold` + 右上角 `MochiSegmentedControl`、`MochiSearchBar`、`MochiListSection`/`rows`、`MochiListRow`（`MochiAvatarFor`、`MochiAvatarGroup`、`MochiBadge`、`MochiListStatusChip`）、`Modifier.mochiEditMenu`、`MochiSheet` 发起聊天、`MochiIndexBar`、`MochiFloatingActionButton`、`MochiEmptyState`、下拉刷新 | `ListPage` / `IndexBarPage` / `ListEditPage` / `RefreshPage` / `SegmentedPage` / `SheetPage` |
+| `chat/{id}` | 单聊/群聊 `ChatScreen` | `MochiToolbarScaffold`/`MochiTitleBar`、`ChatHeaderAvatar`、`MochiComposerBar`（`MochiComposerReplyBanner`、`MochiComposerIconButton`、`MochiChipGroup`/`MochiRemovableChip`、`MochiListSection`+`MochiListRow` tray）、`MochiMessageRow`/`MochiMessageBubble`/`MochiMessagePosition`、`withMochiItemAnimation`、`MochiContextMenu`（preview）、`MochiBlurRevealText`、`MochiCarousel`+`MochiLightbox`、`MochiShareSheet`、`MochiSelectionToolbar`、`MochiSheet`（群成员/公告）、`MochiMarqueeText`、`@` 提及 `MochiChipGroup`、系统消息；选图直接导入（无编辑） | `ComposerBarPage` / `MessageBubbleDemo` / `ContextMenuPage` / `CarouselPage` / `ShareSheetPage` / `EditMenuPage` |
+| `contacts/requests` | 新的朋友 `FriendRequestsScreen` | `MochiLazyCompactTitleScaffold`、`MochiListSection`、`MochiSheet`+`MochiListTextFieldRow`、`MochiLoadingButton`、`MochiListStatusChip("自动通过")`、`MochiEmptyState` | `ListPage` / `SheetPage` / `LoadingButtonDemo` |
+| `contact/{id}` | 好友资料 `ContactProfileScreen` | `MochiLazyCompactTitleScaffold`、`MochiAvatarFor`、`MochiListSection`、`MochiSheet` 编辑、`MochiDialog` 删除确认、`MochiButton` | `AvatarPage` / `SheetPage` / `DialogPage` |
+| `groups/new` | 发起群聊 `GroupCreateScreen` | `MochiLazyCompactTitleScaffold`、`MochiListSection`、`MochiListRow(checked=…)`、`MochiLoadingButton`、`MochiEmptyState` | `ListEditPage` / `LoadingButtonDemo` |
+| `virtual/new` | 隐藏新建联系人 `VirtualContactCreateScreen` | `MochiLazyCompactTitleScaffold`、`MochiBarButton`、`MochiAvatarFor`、`MochiListSection`、`MochiListTextFieldRow`、`MochiToast`/`MochiDialog` | `TextInputPage` / `AvatarPage` / `LoadingButtonDemo` |
+| `virtual/{id}` | 虚拟联系人资料 `VirtualContactProfileScreen`（与普通资料页同构） | `MochiLazyCompactTitleScaffold`、`MochiAvatarFor`（五连击热区）、`MochiListSection`、`MochiListRow`、`MochiButton`、`MochiDialog` | `AvatarPage` / `ListPage` / `DialogPage` |
+| `virtual/{id}/unlock` / `panel` | 口令 + 控制面板 `VirtualUnlockScreen`/`VirtualControlPanelScreen` | `MochiLazyCompactTitleScaffold`、`MochiTabRow`（7 Tab）、`MochiListSection`/`MochiListRow`、`MochiSwitch`、`MochiSegmentedControl`、`MochiChipGroup`、`MochiExpandableText`、`MochiLogView`、`MochiLoadingButton`、`MochiDialog`、`MochiToast`、`MochiEmptyState` | `LogViewPage` / `SwitchPage` / `SegmentedPage` / `ListPage` / `ChipPage` / `DialogPage` |
+| `virtual/{id}/sandbox` | 沙箱 `VirtualSandboxScreen` | `MochiToolbarScaffold`、`MochiTitleBar`、`MochiComposerBar`、`MochiMessageRow`/`MochiMessageBubble`、`MochiLogView`、`MochiListSection`、`MochiEmptyState`、`MochiListStatusChip` | `ComposerBarPage` / `LogViewPage` / `MessageBubbleDemo` |
+| `main`(tab2) | 朋友圈 `MomentsTab` | `MochiLazyLargeTitleScaffold`、全宽封面、`MochiListCard`、`MochiAvatarFor`、`MochiExpandableText`、`MochiEditableGrid(editing=false)` 1–9 图 + `MochiLightbox`/`mochiLightboxSource`、`MochiChip`、`MochiIconButton`/`MochiIconDropdown`、`MochiContextMenu`、`Modifier.mochiEditMenu`、`MochiTextField` 评论、`MochiShareSheet`、`MochiEmptyState` | `ExpandableTextDemo` / `EditableGridPage` / `CardStackPage` / `ShareSheetPage` |
+| `moments/compose` | 发布动态 `MomentComposeScreen` | `MochiLazyCompactTitleScaffold`、`MochiTextField`、`MochiEditableGrid`（拖拽排序）、`MochiChipGroup`+`MochiRemovableChip`、`MochiSegmentedControl`（好友/公开）、`MochiLoadingButton`、系统 Photo Picker/相机 | `EditableGridPage` / `TextInputPage` / `SegmentedPage` |
+| `main`(tab3) | 我的 `MeTab` | `MochiLazyLargeTitleScaffold`、`MochiAvatarFor`、`Modifier.mochiPrivacy`、`MochiStatRow`/`MochiStat`、`MochiCardStack`（本地媒体/服务端/版本）、`MochiBarChart`（近 7 天消息）、`MochiListSection` 设置/账号/开发者 | `StatDemo` / `CardStackPage` / `ChartPage` / `PrivacyPage` |
+| `profile/edit` | 编辑资料 `ProfileEditScreen` | `MochiLazyCompactTitleScaffold`、`MochiListSection`、`MochiListTextFieldRow`、`MochiAvatarFor` + 系统 Photo Picker | `TextInputPage` / `AvatarPage` |
+| `settings/appearance` | 外观 `AppearanceScreen` | `MochiSelectFrame` + `MochiMiniature` + `MochiPrerendered` + `MochiSelectionCheck`、`MochiListSection`、`MochiColorWell`→`MochiColorPickerSheet`、液态玻璃开关 | `ColorPickerPage` / 主题示例 |
+| `settings/ai` | AI 设置 `AiSettingsScreen` | `MochiLazyCompactTitleScaffold`、`MochiListSection`、`MochiListRow`、`MochiListStatusChip`、`MochiChipGroup`/`MochiChip`（Provider）、`MochiListTextFieldRow`、`MochiLoadingButton`、`MochiButton`、`MochiDialog`、`MochiLucideIcon` | `TextInputPage` / `ChipPage` / `LoadingButtonDemo` / `DialogPage` |
+| `settings/notifications` | 通知 `NotificationsScreen` | `MochiListSection`、`MochiSwitch`（4 开关；当前本地设置，系统通知/推送待 WP-3 CONV-01/02） | `SwitchPage` |
+| `settings/storage` | 缓存与存储 `StorageScreen` | `MochiListSection`、`MochiListRow`、`MochiListButton`（清理临时缓存，不删聊天媒体） | `ListPage` / `RefreshPage` |
+| `settings/server` | 服务端 `ServerConfigScreen` | `MochiTextField`、`MochiButton`、`MochiLoadingButton`（测试连接）、`MochiListSection` | `TextInputPage` / `LoadingButtonDemo` |
+| `settings/about` | 关于 `AboutScreen` | `MochiAvatar`、`MochiListStatusChip`、`MochiListSection`（版本/UI 库/图标/缓存/服务端/**检查更新**）、`MochiMarkdown`、`MochiDialog`（更新提示/下载） | `MarkdownPage` / `ListPage` |
+| `showcase` | 组件展示 `ShowcaseScreen` | 按钮/图标按钮/按钮组、Chip/RemovableChip、Segmented、Switch、Slider/StepSlider、Stepper、TextField/SuggestionField、Toast（show/showUndo）、Dialog、Sheet、ShareSheet、Tooltip、Dropdown、EditMenu、SwipeRow、ListRow/ListButton、Badge/BadgedBox/Avatar/AvatarGroup/Stat/StatRow、CardStack、EditableGrid、Carousel、Lightbox、WheelPicker、ColorWell、Calendar、ExpandableText、LogView、Markdown、Privacy、BarChart、EmptyState/ActivityIndicator/ProgressBar/LoadingButton | 各组件官方 demo 页 |
 
-## 5. 第三轮修复（r3）与验证补充（覆盖上文相关描述）
+## 4. 约束与缺口说明
 
-- **虚拟联系人隐藏入口与普通联系人完全一致**：`VirtualContactCreateScreen` 仅能通过「消息 → 联系人 → 新的朋友 → 添加好友」输入好友 ID `virtual`（trim、大小写不敏感）进入「新建联系人」向导（昵称/头像/简介/4 位访问密码，`Passcode` 仅存 `salt::sha256`）。创建后在联系人列表、群聊成员、会话页、资料页与普通好友**使用同一套组件与文案**（无「虚拟联系人 / AI / 机器人 / 自动回复」等文字、徽标、分区或入口）。会话页顶部头像与普通联系人一致；普通联系人单击进资料页，虚拟联系人额外支持 **3 秒窗口内五连击头像** → 全屏口令验证 `VirtualUnlockScreen`（非弹窗）→ `VirtualControlPanelScreen`（策略 / 代发 / 记忆 / 日志 / 沙箱；沙箱入口进入 `VirtualSandboxScreen`）。
-- **主页（RainChat 风格三层景深）**：`HomeTab` 改为非滚动卡片列表——一张前景大卡 + 四枚悬浮胶囊（`MochiButton` 胶囊 + 连续圆角 + 按压高光/缩放；前景 `MochiListCard` + `MochiButtonGroup` 融球按钮；`MochiBlurCrossfade` 焦点切换）。固定五卡：智能日程 / 待处理消息 / 今日总结 / 智能建议 / 智能控制；全部由本机真实数据派生、每卡均有 `MochiEmptyState`/紧凑空态，无演示数据；点胶囊即与前景互换。
-- **消息页切换**：去掉标题栏下方宽 segmented；标题栏右上角改为紧凑 `MochiSegmentedControl` 小胶囊（聊天 / 联系人），右下角 `MochiFloatingActionButton` 发起聊天/添加好友；联系人页签合并普通联系人与虚拟联系人（同构 `ContactBookEntry`、同字母分组、同 `MochiEditMenu`）。
-- **聊天页**：顶部头像（`ChatHeaderAvatar`，`MochiAvatarFor` + `mochiBounce`）；动态/资料/分享渠道文案对普通与虚拟联系人一致；对方文本消息用 `MochiBlurRevealText` 逐字渐显；长按消息/图片 `MochiContextMenu(preview=…)` 显示预览（图片预览→灯箱、链接→`MochiWebPreviewCard`、文本→预览卡），URL 菜单项「在浏览器中打开」；转发仍用官方分享面板 `MochiShareSheet`。
-- **朋友圈**：顶部占位矩形改为可设置封面背景图——系统 Photo Picker 选图经 `graph.media.importImage` 导入并 `settings.setMomentsCover(path)`（SharedPreferences `moments_cover`）持久化；支持「更换封面」与「恢复默认」；无封面时显示主题渐变 + 图标的干净默认。单图/九宫格长按 `MochiContextMenu(preview=…)` 预览大图。
-- **内置浏览器**：根级 `MochiBrowserState` + `ProvideMochiBrowserUriHandler` + `MochiBrowserSheet`（含 `mochiSheetBackdrop`）；「我的 → 内置浏览器」输入网址在面板内打开（实测 example.com 正常渲染）；URL 消息可长按菜单打开。
-- **分步引导**：`MochiGuideHost` + `MochiGuideStep` + `Modifier.mochiGuideAnchor`（首次启动 `settings.guideSeen=false` 时依次高亮前景卡与胶囊；完成后写 `guide_seen=true`），「我的 → 新手引导」可回放。
-- **官方 demo 复用核对**：mochi 仓库 `mochi-compose` / `example` / `docs` 中**没有**图片编辑面板（无 crop/filter/editor 页面或组件），G1 编辑器继续保留「mochi 外壳 + Compose Canvas」豁免；分享面板为官方 `MochiShareSheet`，聊天转发与朋友圈分享均复用。
-- **闪退排查与修复**：模拟器（SwiftShader）历史 tombstone 指向 `libhwui RenderThread` `RenderNode::prepareTreeImpl` SIGSEGV（AGSL 着色器）；`ZakChatApp` 在软件 GPU 上改为**首次组合前同步**设置 `MochiGraphics.glslEnabled=false` 与 `MochiGraphics.level=Mid`（不再放 `LaunchedEffect`），并回退实色材质；实测从列表/主页/资料页/新建联系人进入虚拟联系人聊天、发送消息、长按菜单、五连击/口令/控制面板/沙箱、切换页签均无 FATAL / SIGSEGV。
-- **实测记录（emulator-5554，API 35）**：截图见 `~/orca-artifacts/zakchat-r3/`（`01-guide-step1`、`02-guide-step2`、`03-home`、`04-home-focus-advice`、`05-messages-chat`、`06-messages-contacts`、`07-add-friend-sheet`、`08-create-contact`、`09-virtual-profile`、`10-virtual-chat`、`11-virtual-chat-reply`、`12-unlock-screen`、`13-unlock-error`、`14-panel-policy`、`15-panel-impersonation`、`16-panel-memory`、`17-panel-log`、`18-panel-sandbox`、`21-moments-default-cover`、`22-cover-photo-picker`、`23-moments-cover-set`、`24-moments-cover-restored`、`25-moment-image-longpress`、`26-chat-longpress-preview`、`27-browser-input-sheet`、`28-browser-sheet`、`29-appearance`、`30-contact-profile`、`31-contact-chat`、`32-share-sheet`）。`./gradlew assembleDebug lintDebug`：**BUILD SUCCESSFUL，lint 0 errors / 24 warnings / 12 hints**；无 `material3` / `material.icons` / `RoundedCornerShape` 引用。
+- **只用 mochi**：源码无 `androidx.compose.material3` / `androidx.compose.material.icons` / 其它 UI 库 import；图标全部 `MochiLucideIcon`；形状 `MochiRoundedRectangle`/`MochiCapsule`；文字/颜色/间距 `MochiTheme.textStyles`/`MochiTheme.colorScheme`/`MochiDefaults`。`Box/Row/Column/LazyColumn/Image` 仅作 mochi slot 内排布与图片承载（G10 边界）。
+- **G1 图片编辑：已移除（0.1.6）**：无 `ImageEditorScreen`/editor 路由/`editor/canvas` 源码/引用；无任何编辑入口；选图走系统 Photo Picker/相机 → 压缩上传（聊天/朋友圈/头像一致）；**不存在自写 Canvas 豁免白名单**（`qa/check_ui_policy.sh` 验证）。是否恢复见 owner OD-02。旧版 README 中关于 G1 方案 C/编辑器验收/入口的内容已作废。
+- **G2 图片加载（Coil 2.7.0，仅非 UI 基础设施）**：`AppGraph.imageLoader` + `UiGlue.loadMediaBitmap`/`rememberMediaBitmap`；`MediaImage` 用 `MochiProgressiveImage` 承载，头像经 `MochiAvatar` 内容槽，`MochiLightbox`/`MochiEditableGrid`/`MochiCarousel` 只接收 `ImageBitmap`。0.1.7 头像稳定 URL/公开读/403 恢复/磁盘缓存。
+- **G3 附件 tray**：`MochiListSection`+`MochiListRow`（相册/图片/拍摄/文件），未复制官方 demo 私有 helper。
+- **G5 语音**：不做、无入口（`RECORD_AUDIO` 权限残留待 WP-3 清理，OD-03）。
+- **G8 文件预览**：文件消息显示文件名/大小（`MochiLucideIcon("file-text")`）；点击下载/系统打开待 WP-2 MSG-03 补齐。
+- **液态玻璃默认开启**：根 `MochiTheme(controller, materials = mochiGlassMaterials())`；`AppSettings.liquidGlass` 默认 true，API 33+ AGSL，低版本自动回退；**软件 GPU/模拟器 SwiftShader 回退**（`ZakChatApp.isSoftwareGpu()` → `MochiGraphics.glslEnabled=false` + 实色材质，避免 HWUI SIGSEGV）；真机保持液态玻璃。外观页保留开关与说明；`MochiPrivacyScreen` 后台遮罩、`ProvideMochiOverscroll`/`ProvideMochiTextToolbar` 根级接线。
+- **图片/朋友圈/虚拟联系人 0.1.7 细节**：朋友圈顶部全宽封面（Photo Picker → `graph.media.importImage` → `settings.setMomentsCover`，可更换/恢复默认，无封面主题渐变+图标）；聊天/朋友圈长按 `MochiContextMenu(preview=…)`（图片→灯箱、链接→`MochiWebPreviewCard`/`MochiBrowserSheet`）；`MochiGuideHost` 新手引导（首次启动高亮主页卡片，可回放）；虚拟联系人记忆来源标签（手动/代发/AI 生成）。
 
-## 6. 第四轮（P3）真实服务端接入
+## 5. 虚拟联系人隐藏入口（实现细节，对照 `docs/spec.md` §10）
 
-客户端已从本地占位改为真实接入 Rust 服务端（`docs/openapi.yaml`，含 main 合入的邮箱认证契约）：
+- **创建**：仅 `消息 → 右上角「联系人」→ 新的朋友/添加好友` 输入好友 ID `virtual`（`trim`、`equals("virtual", ignoreCase=true)`，`ContactsExtraScreens.kt:205-211`）进入 `VirtualContactCreateScreen`（「新建联系人」：头像 512px Photo Picker、昵称 1–32、简介 ≤120、4 位访问密码；口令 `Passcode` 本地 `salt::sha256` 存 `vc_local_<id>`，不上传服务端）。任意已登录用户可创建（**无 Elite 门槛**，0.1.2 起）。
+- **创建后**：`POST /api/v1/virtual-contacts`（`display_name`/`persona`/`avatar_attachment_id?`/`bio?`/`tagline?`/`greeting?`/`policy?`）；自动生成 `is_virtual=true`、`owner_id`、`zak_id` 并建立创建者好友；进入资料页 `VirtualContactProfileScreen`，与普通好友同构展示（无 `虚拟联系人/AI` 标签、无控制面板按钮）。
+- **控制面板**：在**资料页头像** 3 秒内连续轻点 5 次（`VirtualContactScreens.kt:298-332`）→ 全屏 `VirtualUnlockScreen` 输入 4 位口令 → `VirtualControlPanelScreen`（`MochiTabRow` 7 Tab：**策略 / 人格 / 代发 / 好友 / 记忆 / 日志 / 沙箱**）。普通联系人资料页头像单击仅进资料页；会话页顶栏 `ChatHeaderAvatar` 单击也进资料页（不触发五连击）。非创建者无入口，直调控制面（含 `/pov/*`、`/policies`、`/memories`、`/runs`、`/sandbox`、`/workspace`）一律 403 `not_virtual_owner`。
+- **当前限制（WP-5/VC-02/03/06 待补）**：代发仅好友列表+纯文字（`ChatScreen.kt:467-491` 限制提示）；无群聊分区/无「以 XX 身份」横幅/无退出按钮；`ImpersonationScreen`/`Routes.virtualActAs` 未接线；面板缺按好友策略编辑/人格编辑/Run 详情/工作区浏览；创建页 footer 写「会话页…五连击」与实际资料页五连击不一致；`AiSettingsScreen.kt:283` 页脚仍写「…与虚拟联系人共用」（VC-01 待修）。
+- **验证**：`qa/check_no_virtual_copy.sh --baseline`（0.1.7 基线唯一已知 `AiSettingsScreen.kt:283`；修复后须无参数 PASS）。
 
-- **真实 API 客户端**（`data/remote/`）：`SessionStore`（access/refresh token + 设备 id + 当前用户 + IM 凭证，SharedPreferences `zakchat_session`）、`HttpZakChatApi`（`HttpURLConnection` + `org.json`，`/api/v1` snake_case，401 单飞 refresh 重试，`ErrorEnvelope → ApiException` 按 code 映射中文文案，特判 403 `not_virtual_owner`、`email_taken`/`email_domain_not_allowed` 等）、`ApiCodec`、`MediaUploader`、`RealtimeClient`。覆盖认证（邮箱注册/登录/refresh/logout/me、`POST /auth/im-token`）、好友与申请（接受/拒绝）、会话/消息（`client_msg_id` 幂等、分页、撤回、已读）、群、朋友圈（发布/流/点赞/评论/媒体）、媒体预签名上传、虚拟联系人全部接口（创建/编辑/策略含按好友覆盖/代发/记忆/蒸馏/运行日志/沙箱 start/stop/restart/exec/logs）与 `sync/bootstrap` + `sync/events` 游标。
-- **本地缓存与同步**（`data/sync/SyncManager.kt` + `data/repository/LocalRepositories.kt`）：SQLite 仍为唯一本地缓存（`(id, payload JSON)`，camelCase，epoch ms）；拉取后 upsert 并与服务端对齐；离线待发队列（乐观消息 `Sending` → `Failed(retryable)` → 重试/自动 outbox，`client_msg_id` 幂等替换为服务端消息，附件已上传的复用 `remoteId`）；登出清空 SQLite 全部业务表与 `files/media`、停止同步/WS，仅保留外观/服务端地址等设置；离线重启时从缓存进入应用并显示离线状态，恢复网络后自动重连并补齐事件。
-- **实时**：默认使用 WS 开发通道 `ws://<baseUrl>/api/v1/realtime/ws?token=<access>`（JDK Socket 实现 RFC6455，断线指数退避重连）；信封仅作唤醒，统一调用 `GET /sync/events?cursor=` 增量拉取并推进游标，`cursor_expired` 自动重新 bootstrap；每 6 秒轮询兜底。保留 `MobileImSdkBridge` / `MobileImSdkRealtimeAdapter` 适配接口（登录时调用 `/auth/im-token` 更新设备级 IM 凭证，sidecar 收到信封可经 `onSidecarEnvelope` 复用同一唤醒链路）。
-- **图片压缩与上传**：`MediaUploader` 将图片解码压缩为最长边 ≤1600px、JPEG 质量 85 后申请预签名 PUT 直传 MinIO/S3，再调用 `complete`；头像 512px；朋友圈/聊天/头像分别使用 `moment_image`/`chat_image`/`avatar` 用途；本地保留原图路径用于离线展示。
-- **UI 接线（仍 100% mochi 组件，无 material3 等 UI 库）**：
-  - 新增 `AuthScreen`：登录（邮箱/用户名/Rain ID）与邮箱注册，错误用 `MochiDialog` 展示；服务端地址可在登录页与「我的 → 服务端」配置/测试 `/healthz`。
-  - 根 `ZakChatApp` 按 `AuthState` 门控（恢复会话 / 登录注册 / 主界面），登出后按 userId key 重置导航栈。
-  - `MeTab` 显示 Rain ID/email/`profile_completed`、同步与实时状态，并提供退出登录（`MochiDialog` 确认）；`ProfileEditScreen` 真实 `PATCH /me`（头像上传为 avatar 附件）。
-  - 聊天页：移除本地规则引擎假回复；失败/发送中/重试状态与「重新发送」菜单；进入会话拉取最新消息；虚拟联系人未回复时显示明确状态条（`自动回复已关闭（策略 auto_reply=false）` 或 `服务端未返回回复：AI 运行时未配置或暂不可用（按服务端策略跳过）`）；群聊成员/公告真实接口。
-  - 好友申请页：真实申请列表、接受/拒绝、错误 `MochiDialog`；输入 `virtual` 仍进入隐藏新建联系人向导（`POST /virtual-contacts`，本地加盐口令存 `vc_local_<id>`）。
-  - 虚拟联系人控制面板：真实策略开关（`PUT policies/default`）与按好友覆盖展示、记忆列表/新增/删除、代发（`/impersonate`）、人格蒸馏（`POST distillations` 轮询 + `apply`）、日志（合并服务端 runs/events/sandbox logs + 本地审计）、沙箱状态；沙箱页为服务端沙箱控制台（启动/停止/重启/exec/日志，`sandbox_unavailable` 等错误用 `MochiDialog` 明确提示）。
-  - 朋友圈：真实发布/流/点赞/评论/删除，发布页移除服务端不支持的 location 字段，改为图片压缩上传说明。
-- **本地联调启动**（详见 `server/README.md`、`infra/README.md`）：PostgreSQL 16+pgvector、Redis、MinIO（bucket `zakchat-media`）、`zakchat-server`（`--migrate` 后启动）。模拟器访问宿主机 `POSTGRES_PORT/REDIS_PORT/S3` 需：
-  - 服务端 `S3_ENDPOINT=http://10.0.2.2:19000`（预签名 URL 需在模拟器内可达；MinIO 绑定 127.0.0.1:19000 经 10.0.2.2 映射可达）；
-  - `REGISTER_GRANTS_ELITE=true` 以便创建虚拟联系人；
-  - 可选 `SANDBOX_RUNNER=docker SANDBOX_IMAGE=zakchat/sandbox-pi:dev SANDBOX_NETWORK=zakchat_sandbox`（真实沙箱；镜像未安装 agent CLI 时回复任务会以 `llm_error` 失败并要求重试，UI 显示明确未回复状态）。
-- **验证状态**：`./gradlew assembleDebug lintDebug` → **BUILD SUCCESSFUL，lint 0 errors / 39 warnings / 12 hints**；无 `material3`/`material.icons` 引用。服务端 API 契约测试（邮箱注册白名单/重复/登录、`profile_completed` + avatar 附件、好友申请/接受、虚拟联系人策略/按好友覆盖/代发/记忆/蒸馏/运行/沙箱 stub 503 与真实 Docker start/exec/logs/stop、群/朋友圈/媒体上传、sync bootstrap/events、WS 101 + connected 帧、IM token）全部通过。**emulator-5554 端到端实测与截图待 owner 允许后执行**（清单见 `~/orca-artifacts/zakchat-p3/VERIFY_CHECKLIST.md`）。
+## 6. 验证与已知问题（0.1.7）
 
-### 邮箱验证码与找回密码（服务端 main 合入后对齐）
+- **构建/单测**：`./gradlew :app:assembleDebug :app:lint :app:testReleaseUnitTest`（0.1.7 发布验证：单测 25 项通过；lint 0 errors / 60 warnings / 19 hints；Release APK versionCode 8/0.1.7 已签名；49 张发布截图，见发布报告/`~/orca-artifacts/zakchat-fix-017`）。
+- **0.1.7 修复验证要点**：BYOK Base URL 归一化 + OpenCode Go 预设 + 错误语义（`server/README.md` 0.1.7 / `scripts/smoke_prod_017.py`）；头像稳定 URL/公开读/403 恢复/磁盘缓存；朋友圈全宽封面；记忆来源区分与回填（`vc_memory_sources_flow.rs`）；在线/离线重启恢复。
+- **已知限制/待办（对应 gap 报告与 `docs/walkthrough/wp/`）**：
+  - 消息：仅最近 50 条、无加载更多/日期跳转（MSG-02）；无搜索（MSG-01）；文件不可点/下载（MSG-03）；撤回后旧媒体 token 仍可读（服务端 CONV-07/MSG-09）；无收藏/草稿同步/结构化转发/多图 9 宫格/语音视频等（WP-2）。
+  - 通知：无系统通知/推送（CONV-01/02）；通知 4 开关仅本地设置。
+  - 关系链/群：无备注编辑/黑名单/分组星标/资料卡增强/添加候选（WP-3）；群禁言/群昵称/群头像/加群方式/系统消息 UI 缺口（WP-3/2）。
+  - 朋友圈：仅好友/公开、一次全量、无乐观点赞/点赞列表/草稿持久化/动态卡片/互动通知（WP-4）。
+  - 虚拟：VC-01 文案残留、VC-02/03 代发媒体/群聊、VC-04 AI 媒体客户端、VC-06 面板完善。
+  - 设备/更新：无设备管理/改密/注销 UI（WP-3 SET）；软件内更新已具备（0.1.6）。
+  - 无障碍/平板/字号/聊天背景/存储管理（WP-3 SET-05/07/08/11）；`AboutScreen` 有 `FreebuffZMark` Compose Canvas 品牌标识（待 owner 确认 G10 边界，见 `docs/walkthrough/doc-drift.md`）。
+  - 构建/运行环境限制：模拟器 SwiftShader 无法验证液态玻璃视觉（默认开启+运行时回退，真机生效）。
 
-- 客户端 `ZakChatApi`/`HttpZakChatApi` 新增 `requestEmailCode(email, purpose)`（`POST /api/v1/auth/email-code`，purpose `register`/`reset_password` → `202 {sent, expires_in=600, resend_after=60}`）、`register(..., code)`、`forgotPassword(email)`（`POST /api/v1/auth/password/forgot` → 202 防枚举）、`resetPassword(email, code, newPassword)`（`POST /api/v1/auth/password/reset` → 204，吊销全部 refresh token）。
-- `ApiException` 映射：`code_required`、`code_invalid`、`code_expired`、`code_too_many_attempts`、`mail_disabled`、`mail_not_configured`、`mail_send_failed`、`rate_limited`（读取 `details.retry_after` 给出“请 N 秒后重试”）、`validation_error` 的 `code`/`purpose`/`new_password` 字段提示。
-- `AuthScreen`：注册页含邮箱验证码输入与「发送邮箱验证码」（按 `resend_after` 倒计时冷却）；若服务端 `MAIL_ENABLED=false` 返回 503 `mail_disabled`，界面提示并切换为兼容模式（允许无码注册）；登录页新增「忘记密码？」`MochiSheet`（`forgotPassword` 发码 + `resetPassword` 重置，成功后回到登录页）。
-- 契约测试：`app/scripts/p3_email_code_contract_test.py`（无第三方依赖；自动适配 `MAIL_ENABLED=false/true`；`MOCK_MAIL_LOG` 指向本地 mock Resend 日志时可自动提取验证码跑通注册/重置成功链路，并校验 `to/from/subject/html/text` 与 Bearer key；`TEST_CODE_ATTEMPTS=1` 验证 5 次错误后 `code_too_many_attempts`）。本地联调可用 `RESEND_API_URL=http://127.0.0.1:18099/emails` 指向 mock Resend 服务，避免真实发信。
-- 实测：`MAIL_ENABLED=false` 模式 4 项 PASS；`MAIL_ENABLED=true` + 本地 mock Resend 模式 **26 项 PASS**（含 202/冷却 429+Retry-After/`email_domain_not_allowed`/防枚举 202/`code_required`/`code_invalid`×5→`code_too_many_attempts`/真实码注册 201/`email_taken`/重置 204/旧密码 401/新密码 200）。
+## 7. 0.1.8 服务端能力与客户端待接入（不在 0.1.7 APK）
+
+> 服务端分支 `EasonZhao/zakchat-rust-server` `455815a`（`verify/018-server` `ef747e5` 合并验证，尚未进 main）已提供；客户端接入由 WP-2/5 交付后更新本 README/`docs/mochi-components.md`。
+
+- **AI 自由创作卡片**：`POST /api/v1/ai/suggestions` 响应新增 `cards:[{id,html,height?}]`（3–5 张自包含 HTML，服务端清洗/校验、`mode=refresh/replace`、限流 429）；客户端需渲染 HTML 卡片（沙箱 WebView 或后续实现）并保留旧 `items` 兼容；0.1.7 主页仍按 items/规则展示。
+- **AI 媒体消息**：虚拟联系人 AI 回复可发送图片/文件（`workspace_send_file`/BYOK 结构化输出），消息结构与普通图片/文件一致；客户端按普通气泡渲染即可，需验收 J26/VC-04。
+- **群聊代发**：`POST /virtual-contacts/{id}/impersonate` 支持群会话（创建者须在群内）与 text/image/file；客户端需面板群聊入口/POV 群会话/代发横幅/媒体发送（VC-02/03 UI）。
+- **文案中性化**：服务端系统消息/错误文案不再含「虚拟联系人」；客户端提示由 WP-2/5 同步。

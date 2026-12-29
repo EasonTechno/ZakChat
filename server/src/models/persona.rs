@@ -596,7 +596,7 @@ pub fn render_persona_body(persona: &Persona, peer_name: Option<&str>) -> String
 /// Full persona prompt (mirrors `renderPersonaPrompt`).
 pub fn render_persona_prompt(persona: &Persona, peer_name: Option<&str>) -> String {
     let name = if persona.name.trim().is_empty() {
-        "虚拟联系人"
+        "AI 角色"
     } else {
         persona.name.trim()
     };

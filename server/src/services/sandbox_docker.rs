@@ -770,7 +770,7 @@ impl DockerSandboxOrchestrator {
             .await?
         {
             Some((user, _)) if user.deleted_at.is_none() => {}
-            _ => return Err(Self::unavailable("virtual contact 不存在或已注销")),
+            _ => return Err(Self::unavailable("该账号不存在或已注销")),
         }
         let name = Self::container_name(contact_id);
         let existing = self
@@ -1162,7 +1162,7 @@ impl SandboxOrchestrator for DockerSandboxOrchestrator {
             .await?
         {
             Some((user, _)) if user.deleted_at.is_none() => {}
-            _ => return Err(Self::unavailable("virtual contact 不存在或已注销")),
+            _ => return Err(Self::unavailable("该账号不存在或已注销")),
         }
         let timeout_ms = timeout_ms.clamp(1, self.runtime.exec_timeout_ms.max(1));
         let image = self.runtime.image.clone();

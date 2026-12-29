@@ -130,6 +130,42 @@ pub async fn build_message_view(state: &AppState, message: &Message) -> AppResul
         .ok_or_else(|| AppError::internal(anyhow::anyhow!("message view missing")))
 }
 
+/// Central OD-08 mute enforcement for every outgoing message path:
+/// - AI reply (`source=ai`): the virtual contact sender must not be muted.
+/// - Impersonation: both the virtual contact sender and the creator actor must
+///   not be muted in the group.
+/// - User messages are already checked in `send_message` and re-checked here.
+async fn ensure_outgoing_not_muted(state: &AppState, input: &OutgoingInput) -> AppResult<()> {
+    if input.conversation.conversation_type != ConversationType::Group {
+        return Ok(());
+    }
+    if input.source == MessageSource::System {
+        return Ok(());
+    }
+    let Some(group_id) = input.conversation.group_id else {
+        return Ok(());
+    };
+    if crate::services::group::is_member_muted(state, group_id, input.sender_id, input.now).await? {
+        let message = match input.source {
+            MessageSource::Impersonation => "该账号已被禁言，无法代发",
+            MessageSource::Ai => "该账号已被禁言",
+            _ => "你已被禁言",
+        };
+        return Err(AppError::forbidden("muted", message));
+    }
+    if input.source == MessageSource::Impersonation {
+        if let Some(actor_id) = input.actor_id {
+            if actor_id != input.sender_id
+                && crate::services::group::is_member_muted(state, group_id, actor_id, input.now)
+                    .await?
+            {
+                return Err(AppError::forbidden("muted", "你已被禁言，无法代发"));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn validate_message_body(
     state: &AppState,
     input: &OutgoingInput,
@@ -269,6 +305,7 @@ pub async fn persist_outgoing(
         let recipients = input.active_members.iter().map(|m| m.user_id).collect();
         return Ok((existing, view, false, recipients));
     }
+    ensure_outgoing_not_muted(state, &input).await?;
     let (content, attachments, mentions) = validate_message_body(state, &input).await?;
     let message = Message {
         id: Uuid::new_v4(),
@@ -382,8 +419,20 @@ async fn enqueue_virtual_triggers(
         let candidate = !is_group
             || vc.group_reply_mode == GroupReplyMode::All
             || message.mention_user_ids.contains(&user.id);
+        let muted = if is_group {
+            match conversation.group_id {
+                Some(gid) => {
+                    crate::services::group::is_member_muted(state, gid, user.id, now).await?
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
         let policy = effective_policy(state, user.id, sender_id).await?;
-        let (status, skip_reason) = if !candidate {
+        let (status, skip_reason) = if muted {
+            (VcTriggerStatus::Skipped, Some("muted".to_string()))
+        } else if !candidate {
             (VcTriggerStatus::Skipped, Some("not_mentioned".to_string()))
         } else if !policy.auto_reply {
             (VcTriggerStatus::Skipped, Some("auto_reply_off".to_string()))
@@ -476,11 +525,14 @@ pub async fn send_message(
             if group.deleted_at.is_some() {
                 return Err(AppError::forbidden("group_dissolved", "群已解散"));
             }
-            if let Some(gm) = state.repos.groups.find_member(group_id, caller.id).await? {
-                if gm.left_at.is_none() && gm.muted_until.map(|t| t > now).unwrap_or(false) {
-                    return Err(AppError::forbidden("muted", "你已被禁言"));
-                }
-            }
+            crate::services::group::ensure_member_not_muted(
+                state,
+                group_id,
+                caller.id,
+                now,
+                "你已被禁言",
+            )
+            .await?;
         }
         ConversationType::Direct => {
             let Some(peer_id) = active_members
@@ -499,7 +551,7 @@ pub async fn send_message(
             if peer.is_virtual && peer.deleted_at.is_some() {
                 return Err(AppError::conflict(
                     "virtual_contact_deleted",
-                    "虚拟联系人已注销",
+                    "该账号已注销",
                 ));
             }
             if !peer.is_virtual && peer.deleted_at.is_some() {
@@ -747,7 +799,7 @@ pub async fn recall_message(
     if !allowed {
         return Err(AppError::forbidden(
             "forbidden",
-            "只有发送者（或虚拟联系人创建者）可以撤回该消息",
+            "只有发送者（或角色创建者）可以撤回该消息",
         ));
     }
     tombstone_and_publish(state, caller, conversation_id, message, "recall", now).await
@@ -838,7 +890,7 @@ pub async fn delete_message(
     if !allowed {
         return Err(AppError::forbidden(
             "forbidden",
-            "只有发送者、群主/管理员或虚拟联系人创建者可以删除该消息",
+            "只有发送者、群主/管理员或角色创建者可以删除该消息",
         ));
     }
     let now = Utc::now();

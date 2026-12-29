@@ -99,6 +99,9 @@ async fn every_openapi_operation_is_registered_and_auth_gated() {
     ("POST", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/pov/conversations", false),
     ("GET", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/pov/friends/requests", false),
     ("POST", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/pov/friends/requests", false),
+    ("GET", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/workspace", false),
+    ("DELETE", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/workspace", false),
+    ("GET", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/workspace/file?path=a.txt", false),
     ("POST", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/impersonate", false),
     ("GET", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/memories", false),
     ("POST", "/api/v1/virtual-contacts/00000000-0000-0000-0000-000000000001/memories", false),
@@ -125,8 +128,8 @@ async fn every_openapi_operation_is_registered_and_auth_gated() {
         vec![("GET", "/api/v1/app/latest", StatusCode::NOT_FOUND)];
     assert_eq!(
         routes.len() + anonymous_routes.len(),
-        107,
-        "openapi.yaml declares 107 operations"
+        110,
+        "openapi.yaml declares 110 operations"
     );
     for (method, path, public) in routes {
         let method = Method::from_bytes(method.as_bytes()).unwrap();

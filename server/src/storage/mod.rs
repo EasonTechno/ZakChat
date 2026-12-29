@@ -51,4 +51,13 @@ pub trait ObjectStorage: Send + Sync {
     ) -> AppResult<PresignedRequest>;
     /// Fetches an object through the internal endpoint (server-side proxy).
     async fn get_object(&self, bucket: &str, key: &str) -> AppResult<ObjectBody>;
+    /// Uploads bytes server-side (e.g. a workspace file published as an AI
+    /// reply attachment). Uses the internal endpoint when configured.
+    async fn put_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        content_type: &str,
+        bytes: bytes::Bytes,
+    ) -> AppResult<()>;
 }

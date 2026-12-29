@@ -286,6 +286,10 @@ services:
       S3_BUCKET: ${S3_BUCKET:-zakchat-media}
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-minioadmin}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-minioadmin}
+      S3_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://localhost:9000}
+      S3_INTERNAL_ENDPOINT: http://minio:9000
+      S3_REGION: us-east-1
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-change-me-internal-token-for-dev}
       SANDBOX_ENABLED: "true"
       SANDBOX_RUNNER: ${SANDBOX_RUNNER:-stub}
       SANDBOX_IMAGE: ${SANDBOX_IMAGE:-zakchat/sandbox-pi:dev}

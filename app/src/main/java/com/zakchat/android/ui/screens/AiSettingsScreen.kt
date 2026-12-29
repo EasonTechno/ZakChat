@@ -36,7 +36,7 @@ import ui.feice.mochi.basic.MochiDialogActionRole
 import ui.feice.mochi.basic.MochiListTextFieldRow
 import ui.feice.mochi.basic.MochiLoadingButton
 import ui.feice.mochi.basic.Text
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.list.MochiListStatusChip
@@ -252,7 +252,7 @@ fun AiSettingsScreen() {
                 MochiListRow(
                     title = "状态",
                     subtitle = if (config?.configured == true) "${providerOptionLabel(config?.provider, config?.baseUrl)} · ${config?.model.orEmpty()}" else "尚未配置",
-                    leading = { MochiLucideIcon("sparkles") },
+                    leading = { SfIcon("sparkles") },
                     status = {
                         MochiListStatusChip(
                             text = if (config?.configured == true) "已配置" else "未配置",
@@ -265,13 +265,13 @@ fun AiSettingsScreen() {
                     MochiListRow(
                         title = "API Key",
                         value = if (config?.hasKey == true) "•••• ${config?.apiKeyLast4.orEmpty()}" else "未保存",
-                        leading = { MochiLucideIcon("key-round") },
+                        leading = { SfIcon("key-round") },
                     )
                     config?.baseUrl?.takeIf { it.isNotBlank() }?.let { url ->
                         MochiListRow(
                             title = "Base URL",
                             value = url,
-                            leading = { MochiLucideIcon("link") },
+                            leading = { SfIcon("link") },
                         )
                     }
                 }
@@ -366,7 +366,7 @@ fun AiSettingsScreen() {
                                 ?: if (result.ok) (result.provider ?: providerOption.label) + " · " + result.model.orEmpty() else null,
                         ),
                         value = if (result.ok && result.latencyMs != null) "${result.latencyMs} ms" else null,
-                        leading = { MochiLucideIcon(if (result.ok) "circle-check" else "circle-alert") },
+                        leading = { SfIcon(if (result.ok) "circle-check" else "circle-alert") },
                     )
                 }
             }

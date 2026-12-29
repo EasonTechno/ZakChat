@@ -1,6 +1,7 @@
 package com.zakchat.android.ui.screens
 
 import com.zakchat.android.data.model.AiSuggestionCard
+import com.zakchat.android.ui.icons.normalizeAiCardIcon
 
 /** 结构化智能建议卡片的纯 Kotlin 解析（可单测）：动作白名单、强调色、图标与字段规整。 */
 internal enum class AiCardAction {
@@ -67,12 +68,8 @@ internal fun parseAiCardAccent(raw: String?): AiCardAccent = when (raw?.trim()?.
     else -> AiCardAccent.Accent
 }
 
-/** 图标不是 Lucide 名称（小写字母/数字/连字符）时按 emoji/单字符处理。 */
-internal fun aiCardIconIsEmoji(icon: String?): Boolean {
-    val value = icon?.trim().orEmpty()
-    if (value.isEmpty()) return false
-    return !Regex("""^[a-z0-9][a-z0-9-]*$""").matches(value)
-}
+/** AI 卡片图标仅接受 SF Symbol（或旧 Lucide 兼容名）；emoji/未知/非法一律返回 null（不渲染 emoji）。 */
+internal fun normalizedAiCardIcon(icon: String?): String? = normalizeAiCardIcon(icon)
 
 /** 过滤无效卡片、去重 id、裁剪长度，并解析白名单动作（未知 route 一律忽略）。 */
 internal fun normalizeAiCards(cards: List<AiSuggestionCard>): List<ResolvedAiCard> {
@@ -103,7 +100,7 @@ internal fun normalizeAiCards(cards: List<AiSuggestionCard>): List<ResolvedAiCar
             id = id,
             title = title.ifBlank { body.take(24) },
             body = body,
-            icon = card.icon?.trim()?.take(32)?.takeIf { it.isNotEmpty() },
+            icon = normalizedAiCardIcon(card.icon),
             accent = parseAiCardAccent(card.accent),
             actionLabel = actionLabel,
             action = parsedAction,

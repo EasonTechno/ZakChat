@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -142,7 +143,7 @@ import ui.feice.mochi.effect.content.mochiBounce
 import ui.feice.mochi.effect.glass.LocalMochiBackdrop
 import ui.feice.mochi.effect.glass.mochiBackdropSource
 import ui.feice.mochi.effect.glass.rememberMochiBackdrop
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListButton
 import ui.feice.mochi.list.MochiListIconTile
 import ui.feice.mochi.list.MochiListRow
@@ -217,7 +218,7 @@ fun ChatScreen(conversationId: String) {
                 MochiEmptyState(
                     title = "会话不存在",
                     message = "它可能已被删除。",
-                    icon = { MochiLucideIcon("message-circle-off", size = 48.dp) },
+                    icon = { SfIcon("message-circle-off", size = 48.dp) },
                 )
             }
         }
@@ -394,7 +395,7 @@ fun ChatScreen(conversationId: String) {
 
     val mentionMatch = remember(draft) { Regex("@([\\p{L}\\p{N}_]*)$").find(draft) }
     val mentionQuery = mentionMatch?.groupValues?.getOrNull(1).orEmpty()
-    val mentionActive = group != null && mentionMatch != null
+    val mentionActive = group != null && impersonator == null && mentionMatch != null
     val mentionCandidates = remember(members) {
         members.filter { !it.isMe && it.name != "已注销成员" }
     }
@@ -535,9 +536,10 @@ fun ChatScreen(conversationId: String) {
                         MochiSelectionToolbar(
                             title = "已选 ${selectedIds.size} 条",
                             modifier = Modifier.fillMaxWidth().statusBarsPadding(),
+                            windowInsets = WindowInsets(0),
                             leading = {
                                 MochiBarIconButton(onClick = { exitSelection() }) {
-                                    MochiLucideIcon("x", contentDescription = "退出多选")
+                                    SfIcon("x", contentDescription = "退出多选")
                                 }
                             },
                             trailing = {
@@ -590,15 +592,15 @@ fun ChatScreen(conversationId: String) {
                         },
                         actions = {
                             MochiBarIconButton(onClick = { enterSelection() }) {
-                                MochiLucideIcon("list-checks", contentDescription = "多选")
+                                SfIcon("list-checks", contentDescription = "多选")
                             }
                             if (conversation.kind == ConversationKind.Group) {
                                 MochiBarIconButton(onClick = { nav.push(Routes.groupSettings(conversation.groupId ?: group?.id ?: "")) }) {
-                                    MochiLucideIcon("settings-2", contentDescription = "群设置")
+                                    SfIcon("settings-2", contentDescription = "群设置")
                                 }
                             } else {
                                 MochiBarIconButton(onClick = openPeerProfile) {
-                                    MochiLucideIcon("info", contentDescription = "资料")
+                                    SfIcon("info", contentDescription = "资料")
                                 }
                             }
                         },
@@ -619,7 +621,7 @@ fun ChatScreen(conversationId: String) {
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         val bannerColor = if (group.dissolved) MochiTheme.colorScheme.onErrorContainer else MochiTheme.colorScheme.onSecondaryContainer
-                        MochiLucideIcon(if (group.dissolved) "circle-alert" else "megaphone", size = 18.dp, tint = bannerColor)
+                        SfIcon(if (group.dissolved) "circle-alert" else "megaphone", size = 18.dp, tint = bannerColor)
                         if (group.dissolved) {
                             Text(
                                 text = "群聊已解散 · 历史记录只读",
@@ -658,11 +660,12 @@ fun ChatScreen(conversationId: String) {
                         MochiEmptyState(
                             title = "还没有消息",
                             message = when {
+                                group != null && impersonator != null -> "在群里发第一条消息。"
                                 group != null -> "在群里发第一条消息，@ 成员可提及。"
                                 else -> "发一条消息开始聊天。"
                             },
                             icon = {
-                                MochiLucideIcon(
+                                SfIcon(
                                     if (group != null) "users-round" else "message-circle",
                                     size = 48.dp,
                                 )
@@ -867,7 +870,7 @@ fun ChatScreen(conversationId: String) {
                         enabled = !groupDissolved,
                         placeholder = when {
                             groupDissolved -> "群聊已解散"
-                            group != null -> "发消息，输入 @ 提及成员"
+                            group != null && impersonator == null -> "发消息，输入 @ 提及成员"
                             else -> "发消息…"
                         },
                         canSend = !groupDissolved && (draft.isNotBlank() || attachments.isNotEmpty()),
@@ -925,10 +928,10 @@ fun ChatScreen(conversationId: String) {
                         } else {
                             null
                         },
-                        secondaryAction = if (group != null && !groupDissolved) {
+                        secondaryAction = if (group != null && !groupDissolved && impersonator == null) {
                             {
                                 MochiComposerIconButton(onClick = { mentionSheet.show() }) {
-                                    MochiLucideIcon("at-sign", contentDescription = "提及成员")
+                                    SfIcon("at-sign", contentDescription = "提及成员")
                                 }
                             }
                         } else {
@@ -939,7 +942,7 @@ fun ChatScreen(conversationId: String) {
                                 MochiListRow(
                                     title = "表情",
                                     subtitle = "选择表情并插入消息",
-                                    leading = { MochiLucideIcon("face-grinning") },
+                                    leading = { SfIcon("face-grinning") },
                                     onClick = {
                                         trayExpanded = false
                                         emojiSheet.show()
@@ -948,19 +951,19 @@ fun ChatScreen(conversationId: String) {
                                 MochiListRow(
                                     title = "相册",
                                     subtitle = "系统 Photo Picker / 多选最多 9 张",
-                                    leading = { MochiLucideIcon("images") },
+                                    leading = { SfIcon("images") },
                                     onClick = { pickMultipleLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                                 )
                                 MochiListRow(
                                     title = "图片",
                                     subtitle = "选择单张图片",
-                                    leading = { MochiLucideIcon("image") },
+                                    leading = { SfIcon("image") },
                                     onClick = { pickSingleLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                                 )
                                 MochiListRow(
                                     title = "拍摄",
                                     subtitle = "调用系统相机",
-                                    leading = { MochiLucideIcon("camera") },
+                                    leading = { SfIcon("camera") },
                                     onClick = {
                                         val uri = graph.media.createCameraOutputUri()
                                         pendingCameraUri = uri
@@ -970,7 +973,7 @@ fun ChatScreen(conversationId: String) {
                                 MochiListRow(
                                     title = "文件",
                                     subtitle = "系统文件选择器",
-                                    leading = { MochiLucideIcon("file-text") },
+                                    leading = { SfIcon("file-text") },
                                     onClick = { pickFileLauncher.launch(arrayOf("*/*")) },
                                 )
                             }
@@ -1024,7 +1027,7 @@ fun ChatScreen(conversationId: String) {
             title = "提及成员",
             navigationIcon = {
                 MochiBarIconButton(onClick = { mentionSheet.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )
@@ -1033,7 +1036,7 @@ fun ChatScreen(conversationId: String) {
                 MochiEmptyState(
                     title = "没有可提及的成员",
                     message = "先邀请好友加入群聊。",
-                    icon = { MochiLucideIcon("at-sign", size = 44.dp) },
+                    icon = { SfIcon("at-sign", size = 44.dp) },
                 )
             } else {
                 MochiListSection(header = "群成员", footer = "选择后将在输入框插入 @昵称 并加入提及列表。") {
@@ -1065,7 +1068,7 @@ fun ChatScreen(conversationId: String) {
             title = "表情",
             navigationIcon = {
                 MochiBarIconButton(onClick = { emojiSheet.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )
@@ -1169,7 +1172,7 @@ fun ChatScreen(conversationId: String) {
             destructive = meta.destructive,
             pinned = item.pinned,
             group = meta.group,
-            icon = { tint -> MochiLucideIcon(meta.icon, tint = tint) },
+            icon = { tint -> SfIcon(meta.icon, tint = tint) },
             onClick = {
                 when (meta.id) {
                     "copy" -> copyForwardText()
@@ -1307,7 +1310,7 @@ fun ChatScreen(conversationId: String) {
             MochiShareTarget(
                 id = "system",
                 label = "系统分享",
-                icon = { MochiLucideIcon("share-2", size = 24.dp, tint = MochiTheme.colorScheme.primary) },
+                icon = { SfIcon("share-2", size = 24.dp, tint = MochiTheme.colorScheme.primary) },
                 onClick = {
                     shareSheet.hide()
                     systemShareTextOrImage(context, "分享消息", forwardText, forwardImages.firstOrNull()?.path)
@@ -1318,7 +1321,7 @@ fun ChatScreen(conversationId: String) {
             MochiShareTarget(
                 id = "copy-text",
                 label = "复制文本",
-                icon = { MochiLucideIcon("copy", size = 24.dp, tint = MochiTheme.colorScheme.secondary) },
+                icon = { SfIcon("copy", size = 24.dp, tint = MochiTheme.colorScheme.secondary) },
                 onClick = {
                     shareSheet.hide()
                     copyForwardText()
@@ -1330,7 +1333,7 @@ fun ChatScreen(conversationId: String) {
                 MochiShareTarget(
                     id = "save",
                     label = if (forwardImages.isNotEmpty()) "保存图片" else "保存文件",
-                    icon = { MochiLucideIcon("download", size = 24.dp, tint = MochiTheme.colorScheme.tertiary) },
+                    icon = { SfIcon("download", size = 24.dp, tint = MochiTheme.colorScheme.tertiary) },
                     onClick = {
                         shareSheet.hide()
                         saveForwardAttachments()
@@ -1343,7 +1346,7 @@ fun ChatScreen(conversationId: String) {
                 MochiShareTarget(
                     id = "copy-link",
                     label = "复制链接",
-                    icon = { MochiLucideIcon("link", size = 24.dp, tint = MochiTheme.colorScheme.primary) },
+                    icon = { SfIcon("link", size = 24.dp, tint = MochiTheme.colorScheme.primary) },
                     onClick = {
                         shareSheet.hide()
                         clipboard.setText(AnnotatedString(forwardUrl))
@@ -1355,7 +1358,7 @@ fun ChatScreen(conversationId: String) {
                 MochiShareTarget(
                     id = "browser",
                     label = "浏览器",
-                    icon = { MochiLucideIcon("globe", size = 24.dp, tint = MochiTheme.colorScheme.tertiary) },
+                    icon = { SfIcon("globe", size = 24.dp, tint = MochiTheme.colorScheme.tertiary) },
                     onClick = {
                         shareSheet.hide()
                         browser.open(forwardUrl)
@@ -1367,7 +1370,7 @@ fun ChatScreen(conversationId: String) {
             MochiShareTarget(
                 id = "favorite",
                 label = if (isFavorited) "已收藏" else "收藏",
-                icon = { MochiLucideIcon("bookmark", size = 24.dp, tint = MochiTheme.colorScheme.secondary) },
+                icon = { SfIcon("bookmark", size = 24.dp, tint = MochiTheme.colorScheme.secondary) },
                 onClick = {
                     shareSheet.hide()
                     toggleForwardFavorite()
@@ -1432,7 +1435,7 @@ fun ChatScreen(conversationId: String) {
                             size = MochiShareSheetDefaults.PreviewThumbnailSize,
                             cornerRadius = MochiShareSheetDefaults.PreviewThumbnailCorner,
                         ) {
-                            MochiLucideIcon(icon, size = 22.dp, tint = MochiTheme.colorScheme.onPrimaryContainer)
+                            SfIcon(icon, size = 22.dp, tint = MochiTheme.colorScheme.onPrimaryContainer)
                         }
                     }
                 }
@@ -1534,7 +1537,7 @@ fun ChatScreen(conversationId: String) {
             MochiShareTarget(
                 id = "system",
                 label = "系统分享",
-                icon = { MochiLucideIcon("share-2", size = 24.dp, tint = MochiTheme.colorScheme.primary) },
+                icon = { SfIcon("share-2", size = 24.dp, tint = MochiTheme.colorScheme.primary) },
                 onClick = {
                     batchShareSheet.hide()
                     systemShareTextOrImage(context, "分享聊天记录", batchText, batchFirstImage)
@@ -1545,7 +1548,7 @@ fun ChatScreen(conversationId: String) {
             MochiShareTarget(
                 id = "copy-text",
                 label = "复制文本",
-                icon = { MochiLucideIcon("copy", size = 24.dp, tint = MochiTheme.colorScheme.secondary) },
+                icon = { SfIcon("copy", size = 24.dp, tint = MochiTheme.colorScheme.secondary) },
                 onClick = {
                     batchShareSheet.hide()
                     clipboard.setText(AnnotatedString(batchText))
@@ -1561,7 +1564,7 @@ fun ChatScreen(conversationId: String) {
             title = "消息详情",
             navigationIcon = {
                 MochiBarIconButton(onClick = { shareOptionsSheet.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )
@@ -1571,12 +1574,12 @@ fun ChatScreen(conversationId: String) {
                 MochiListRow(
                     title = "发送者",
                     value = if (msg?.outgoing == true) "我" else msg?.senderName?.ifBlank { title } ?: "-",
-                    leading = { MochiLucideIcon("user-round") },
+                    leading = { SfIcon("user-round") },
                 )
                 MochiListRow(
                     title = "时间",
                     value = if (msg != null) formatFullTime(msg.createdAt) else "-",
-                    leading = { MochiLucideIcon("clock") },
+                    leading = { SfIcon("clock") },
                 )
                 MochiListRow(
                     title = "类型",
@@ -1587,12 +1590,12 @@ fun ChatScreen(conversationId: String) {
                         MessageKind.System -> "系统消息"
                         else -> "文字"
                     },
-                    leading = { MochiLucideIcon("file-text") },
+                    leading = { SfIcon("file-text") },
                 )
                 MochiListRow(
                     title = "收藏状态",
                     value = if (isFavorited) "已收藏" else "未收藏",
-                    leading = { MochiLucideIcon("bookmark") },
+                    leading = { SfIcon("bookmark") },
                 )
             }
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -1671,20 +1674,20 @@ private fun MessageBubbleBlock(
         if (linkUrl != null && !message.deleted) {
             list += MochiItem(
                 label = "在浏览器中打开",
-                icon = { tint -> MochiLucideIcon("globe", tint = tint) },
+                icon = { tint -> SfIcon("globe", tint = tint) },
                 onClick = { browser.open(linkUrl) },
             )
         }
         if (chatRecord != null) {
             list += MochiItem(
                 label = "查看聊天记录",
-                icon = { tint -> MochiLucideIcon("messages-square", tint = tint) },
+                icon = { tint -> SfIcon("messages-square", tint = tint) },
                 onClick = { onOpenRecord(chatRecord) },
             )
         }
         list += MochiItem(
             label = "复制",
-            icon = { tint -> MochiLucideIcon("copy", tint = tint) },
+            icon = { tint -> SfIcon("copy", tint = tint) },
             onClick = {
                 val copied = when {
                     chatRecord != null -> ChatRecordCodec.toPlainText(chatRecord)
@@ -1698,18 +1701,18 @@ private fun MessageBubbleBlock(
         if (!message.deleted) {
             list += MochiItem(
                 label = "引用",
-                icon = { tint -> MochiLucideIcon("reply", tint = tint) },
+                icon = { tint -> SfIcon("reply", tint = tint) },
                 onClick = { onReply(message) },
             )
             list += MochiItem(
                 label = "转发",
-                icon = { tint -> MochiLucideIcon("forward", tint = tint) },
+                icon = { tint -> SfIcon("forward", tint = tint) },
                 onClick = { onForward(message) },
             )
             if (saveableAttachments.isNotEmpty()) {
                 list += MochiItem(
                     label = if (allAttachmentsAreImages) "保存图片" else "保存文件",
-                    icon = { tint -> MochiLucideIcon("download", tint = tint) },
+                    icon = { tint -> SfIcon("download", tint = tint) },
                     onClick = { saveMessageAttachments() },
                 )
             }
@@ -1717,14 +1720,14 @@ private fun MessageBubbleBlock(
         if (onEnterSelection != null) {
             list += MochiItem(
                 label = "多选",
-                icon = { tint -> MochiLucideIcon("list-checks", tint = tint) },
+                icon = { tint -> SfIcon("list-checks", tint = tint) },
                 onClick = { onEnterSelection() },
             )
         }
         if (message.outgoing && message.isLocalPending && message.status == MessageStatus.Failed) {
             list += MochiItem(
                 label = "重新发送",
-                icon = { tint -> MochiLucideIcon("rotate-ccw", tint = tint) },
+                icon = { tint -> SfIcon("rotate-ccw", tint = tint) },
                 onClick = { scope.launch { graph.chat.retryMessage(message.id) } },
             )
         }
@@ -1732,7 +1735,7 @@ private fun MessageBubbleBlock(
             list += MochiItem(
                 label = "撤回",
                 divider = true,
-                icon = { tint -> MochiLucideIcon("rotate-ccw", tint = tint) },
+                icon = { tint -> SfIcon("rotate-ccw", tint = tint) },
                 onClick = {
                     scope.launch {
                         runCatching { graph.chat.recallMessage(message.id) }
@@ -1749,7 +1752,7 @@ private fun MessageBubbleBlock(
                 label = "删除",
                 destructive = true,
                 divider = !(canRecall),
-                icon = { tint -> MochiLucideIcon("trash-2", tint = tint) },
+                icon = { tint -> SfIcon("trash-2", tint = tint) },
                 onClick = {
                     scope.launch {
                         runCatching { graph.chat.deleteMessage(message.id) }
@@ -2045,7 +2048,7 @@ private fun MessageBubbleBlock(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
-                                        MochiLucideIcon("file-text", size = 28.dp, tint = LocalContentColor.current)
+                                        SfIcon("file-text", size = 28.dp, tint = LocalContentColor.current)
                                         Column(Modifier.widthIn(max = 180.dp)) {
                                             Text(
                                                 text = att.name.ifBlank { "文件" },
@@ -2060,7 +2063,7 @@ private fun MessageBubbleBlock(
                                                 color = LocalContentColor.current.copy(alpha = 0.7f),
                                             )
                                         }
-                                        MochiLucideIcon("download", size = 18.dp, tint = LocalContentColor.current.copy(alpha = 0.72f))
+                                        SfIcon("download", size = 18.dp, tint = LocalContentColor.current.copy(alpha = 0.72f))
                                     }
                                 }
                                 if (message.text.isNotBlank()) {
@@ -2086,7 +2089,7 @@ private fun MessageBubbleBlock(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    MochiLucideIcon("mic", size = 20.dp, tint = LocalContentColor.current)
+                                    SfIcon("mic", size = 20.dp, tint = LocalContentColor.current)
                                     Text(
                                         text = "语音 ${formatDuration(att?.durationMs ?: 0L)}",
                                         style = MochiTheme.textStyles.body,

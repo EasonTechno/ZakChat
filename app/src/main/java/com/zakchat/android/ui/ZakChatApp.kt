@@ -67,7 +67,7 @@ import ui.feice.mochi.basic.rememberMochiToastState
 import ui.feice.mochi.effect.overscroll.ProvideMochiOverscroll
 import ui.feice.mochi.effect.privacy.MochiPrivacyScreen
 import ui.feice.mochi.icons.MochiIconStyle
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.ios.MochiIosTheme
 import ui.feice.mochi.navigation.MochiBackButton
 import ui.feice.mochi.navigation.MochiLazyCompactTitleScaffold
@@ -241,7 +241,7 @@ private fun ZakChatRoute(route: String) {
                 MochiEmptyState(
                     title = "找不到这个页面",
                     message = "返回上一页继续使用 ZakChat。",
-                    icon = { MochiLucideIcon("circle-alert", size = 48.dp) },
+                    icon = { SfIcon("circle-alert", size = 48.dp) },
                 )
             }
         }
@@ -260,21 +260,21 @@ fun MainTabsScreen() {
         persistentListOf(
             MochiTabItem(
                 label = "主页",
-                selectedIcon = { tint -> MochiLucideIcon("house", tint = tint, style = MochiIconStyle.Filled) },
-            ) { tint -> MochiLucideIcon("house", tint = tint) },
+                selectedIcon = { tint -> SfIcon("house", tint = tint, style = MochiIconStyle.Filled) },
+            ) { tint -> SfIcon("house", tint = tint) },
             MochiTabItem(
                 label = "消息",
-                selectedIcon = { tint -> MochiLucideIcon("message-circle", tint = tint, style = MochiIconStyle.Filled) },
+                selectedIcon = { tint -> SfIcon("message-circle", tint = tint, style = MochiIconStyle.Filled) },
                 badge = if (unread > 0) unread.coerceAtMost(99).toString() else null,
-            ) { tint -> MochiLucideIcon("message-circle", tint = tint) },
+            ) { tint -> SfIcon("message-circle", tint = tint) },
             MochiTabItem(
                 label = "朋友圈",
-                selectedIcon = { tint -> MochiLucideIcon("images", tint = tint, style = MochiIconStyle.Filled) },
-            ) { tint -> MochiLucideIcon("images", tint = tint) },
+                selectedIcon = { tint -> SfIcon("images", tint = tint, style = MochiIconStyle.Filled) },
+            ) { tint -> SfIcon("images", tint = tint) },
             MochiTabItem(
                 label = "我的",
-                selectedIcon = { tint -> MochiLucideIcon("circle-user-round", tint = tint, style = MochiIconStyle.Filled) },
-            ) { tint -> MochiLucideIcon("circle-user-round", tint = tint) },
+                selectedIcon = { tint -> SfIcon("circle-user-round", tint = tint, style = MochiIconStyle.Filled) },
+            ) { tint -> SfIcon("circle-user-round", tint = tint) },
         )
     }
 

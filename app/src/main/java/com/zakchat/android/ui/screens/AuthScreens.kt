@@ -48,7 +48,7 @@ import ui.feice.mochi.basic.MochiSheetHeader
 import ui.feice.mochi.basic.MochiTextField
 import ui.feice.mochi.basic.Text
 import ui.feice.mochi.basic.rememberMochiSheetState
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.navigation.MochiBackButton
@@ -122,7 +122,7 @@ private fun AuthErrorRow(title: String, message: String) {
         MochiListRow(
             title = title,
             subtitle = message,
-            leading = { MochiLucideIcon("circle-alert", tint = MochiTheme.colorScheme.error) },
+            leading = { SfIcon("circle-alert", tint = MochiTheme.colorScheme.error) },
         )
     }
 }
@@ -263,7 +263,7 @@ private fun LoginView(initialEmail: String, onRegister: () -> Unit, onForgot: ()
             title = "服务端地址",
             navigationIcon = {
                 MochiBarIconButton(onClick = { serverSheet.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )
@@ -276,7 +276,7 @@ private fun LoginView(initialEmail: String, onRegister: () -> Unit, onForgot: ()
                     value = url,
                     onValueChange = { url = it.trim() },
                     placeholder = BuildConfig.ZAKCHAT_DEFAULT_API_BASE_URL,
-                    leading = { MochiLucideIcon("server", size = 20.dp) },
+                    leading = { SfIcon("server", size = 20.dp) },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -908,7 +908,7 @@ fun OnboardingScreen() {
                     title = if (avatarPath == null) "选择头像" else "更换头像",
                     subtitle = "从系统相册选择",
                     leading = {
-                        MochiLucideIcon(
+                        SfIcon(
                             if (avatarPath == null) "image-plus" else "image",
                             tint = MochiTheme.colorScheme.primary,
                         )

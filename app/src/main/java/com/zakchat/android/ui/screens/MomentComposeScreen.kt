@@ -42,7 +42,7 @@ import ui.feice.mochi.basic.MochiRemovableChip
 import ui.feice.mochi.basic.MochiSegmentedControl
 import ui.feice.mochi.basic.MochiTextField
 import ui.feice.mochi.basic.Text
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiEditableGrid
 import ui.feice.mochi.list.MochiListCard
 import ui.feice.mochi.list.MochiListRow
@@ -144,7 +144,7 @@ fun MomentComposeScreen() {
                         MochiEmptyState(
                             title = "添加图片",
                             message = "从系统相册选择最多 $MAX_IMAGES 张图片，可拖动排序。",
-                            icon = { MochiLucideIcon("images", size = 48.dp) },
+                            icon = { SfIcon("images", size = 48.dp) },
                             action = {
                                 MochiButton(
                                     onClick = { pickMultiple.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
@@ -222,7 +222,7 @@ fun MomentComposeScreen() {
                 MochiListRow(
                     title = "图片上传",
                     subtitle = "压缩后直传 MinIO / S3",
-                    leading = { MochiLucideIcon("cloud-upload") },
+                    leading = { SfIcon("cloud-upload") },
                 )
             }
         }

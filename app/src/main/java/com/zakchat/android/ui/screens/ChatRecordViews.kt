@@ -22,7 +22,7 @@ import ui.feice.mochi.basic.MochiSheetContent
 import ui.feice.mochi.basic.MochiSheetHeader
 import ui.feice.mochi.basic.MochiSheetState
 import ui.feice.mochi.basic.Text
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.shape.MochiRoundedRectangle
@@ -48,7 +48,7 @@ fun ChatRecordCard(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        MochiLucideIcon("messages-square", size = 28.dp, tint = content)
+        SfIcon("messages-square", size = 28.dp, tint = content)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 text = record.title.ifBlank { "聊天记录" },
@@ -63,7 +63,7 @@ fun ChatRecordCard(
                 maxLines = 1,
             )
         }
-        MochiLucideIcon("chevron-right", size = 16.dp, tint = content.copy(alpha = 0.72f))
+        SfIcon("chevron-right", size = 16.dp, tint = content.copy(alpha = 0.72f))
     }
 }
 
@@ -79,7 +79,7 @@ fun ChatRecordViewerSheet(
             title = record.title.ifBlank { "聊天记录" },
             navigationIcon = {
                 MochiBarIconButton(onClick = { state.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )

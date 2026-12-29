@@ -64,8 +64,7 @@ import ui.feice.mochi.basic.MochiSwitch
 import ui.feice.mochi.basic.Text
 import ui.feice.mochi.chart.MochiBarChart
 import ui.feice.mochi.chart.MochiChartPoint
-import ui.feice.mochi.icons.MochiLucideIcon
-import ui.feice.mochi.icons.rememberMochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListCard
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
@@ -406,16 +405,16 @@ fun HomeTab(
         scrollState = scrollState,
         actions = {
             MochiBarIconButton(onClick = { orderSheet.show() }) {
-                MochiLucideIcon("arrow-up-down", contentDescription = "编辑卡片顺序")
+                SfIcon("arrow-up-down", contentDescription = "编辑卡片顺序")
             }
             MochiBarIconButton(onClick = { expanded = !expanded }) {
-                MochiLucideIcon(
+                SfIcon(
                     if (expanded) "chevron-up" else "chevrons-up-down",
                     contentDescription = if (expanded) "收起" else "展开",
                 )
             }
             MochiBarIconButton(onClick = { nav.push(Routes.SETTINGS_NOTIFICATIONS) }) {
-                MochiLucideIcon("bell", contentDescription = "通知设置")
+                SfIcon("bell", contentDescription = "通知设置")
             }
         },
         onRefresh = {
@@ -463,7 +462,7 @@ fun HomeTab(
                                         size = 32.dp,
                                         style = MochiButtonStyle.Tonal,
                                     ) {
-                                        MochiLucideIcon("refresh-cw", size = 15.dp, contentDescription = "换一批")
+                                        SfIcon("refresh-cw", size = 15.dp, contentDescription = "换一批")
                                     }
                                 }
                                 MochiIconButton(
@@ -471,12 +470,12 @@ fun HomeTab(
                                     size = 32.dp,
                                     style = MochiButtonStyle.Tonal,
                                 ) {
-                                    MochiLucideIcon("sliders-horizontal", size = 15.dp, contentDescription = "AI 设置")
+                                    SfIcon("sliders-horizontal", size = 15.dp, contentDescription = "AI 设置")
                                 }
                             }
                         }
                     } else null,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = if (type == HomeCardType.Advice) 300.dp else 380.dp).padding(16.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 380.dp).padding(16.dp),
                 ) { cardBody(type) }
             }
             }
@@ -488,7 +487,7 @@ fun HomeTab(
             title = "编辑卡片顺序",
             navigationIcon = {
                 MochiBarIconButton(onClick = { orderSheet.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )
@@ -499,7 +498,7 @@ fun HomeTab(
                         title = type.title,
                         leading = {
                             MochiListIconTile(containerColor = homeCardAccent(type).copy(alpha = 0.14f), contentColor = homeCardAccent(type), size = 32.dp, cornerRadius = 11.dp) {
-                                MochiLucideIcon(type.icon, size = 18.dp, tint = homeCardAccent(type))
+                                SfIcon(type.icon, size = 18.dp, tint = homeCardAccent(type))
                             }
                         },
                         trailing = {
@@ -512,7 +511,7 @@ fun HomeTab(
                                         }
                                     },
                                     enabled = index > 0,
-                                ) { MochiLucideIcon("chevron-up", contentDescription = "上移") }
+                                ) { SfIcon("chevron-up", contentDescription = "上移") }
                                 MochiBarIconButton(
                                     onClick = {
                                         if (index < baseOrder.lastIndex) {
@@ -521,7 +520,7 @@ fun HomeTab(
                                         }
                                     },
                                     enabled = index < baseOrder.lastIndex,
-                                ) { MochiLucideIcon("chevron-down", contentDescription = "下移") }
+                                ) { SfIcon("chevron-down", contentDescription = "下移") }
                             }
                         },
                     )
@@ -564,7 +563,7 @@ private fun HomeCardContent(
                 size = 32.dp,
                 cornerRadius = 11.dp,
             ) {
-                MochiLucideIcon(type.icon, size = 18.dp, tint = accent)
+                SfIcon(type.icon, size = 18.dp, tint = accent)
             }
             Text(
                 text = type.title,
@@ -621,7 +620,7 @@ private fun ScheduleBody(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                MochiLucideIcon(icon, size = 18.dp, tint = content)
+                SfIcon(icon, size = 18.dp, tint = content)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(title, style = MochiTheme.textStyles.subhead.emphasized(), color = content, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(subtitle, style = MochiTheme.textStyles.footnote, color = content.copy(alpha = 0.74f), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -663,7 +662,7 @@ private fun ReplyBody(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                MochiLucideIcon(icon, size = 18.dp, tint = content)
+                SfIcon(icon, size = 18.dp, tint = content)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(title, style = MochiTheme.textStyles.subhead.emphasized(), color = content, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(subtitle, style = MochiTheme.textStyles.footnote, color = content.copy(alpha = 0.74f), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -751,7 +750,7 @@ private fun AdviceBody(
             MochiEmptyState(
                 title = "建议生成失败",
                 message = error,
-                icon = { MochiLucideIcon("circle-alert", size = 40.dp) },
+                icon = { SfIcon("circle-alert", size = 40.dp) },
                 action = {
                     MochiButton(onClick = onRetry, style = MochiButtonStyle.Tonal) {
                         Text("重试")
@@ -763,7 +762,7 @@ private fun AdviceBody(
             MochiEmptyState(
                 title = "尚未配置 AI",
                 message = "在设置中填写 API Key 后生成建议。",
-                icon = { MochiLucideIcon("sparkles", size = 40.dp) },
+                icon = { SfIcon("sparkles", size = 40.dp) },
                 action = {
                     MochiButton(onClick = onOpenSettings, style = MochiButtonStyle.Tonal) {
                         Text("去设置")
@@ -791,7 +790,7 @@ private fun AdviceBody(
                         verticalAlignment = Alignment.Top,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        MochiLucideIcon("lightbulb", size = 18.dp, tint = MochiTheme.colorScheme.primary)
+                        SfIcon("lightbulb", size = 18.dp, tint = MochiTheme.colorScheme.primary)
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 text = item.title,
@@ -816,7 +815,7 @@ private fun AdviceBody(
             MochiEmptyState(
                 title = "暂时没有建议",
                 message = "有新消息或动态后会生成建议。",
-                icon = { MochiLucideIcon("lightbulb", size = 40.dp) },
+                icon = { SfIcon("lightbulb", size = 40.dp) },
             )
         }
         else -> {
@@ -826,7 +825,7 @@ private fun AdviceBody(
             MochiEmptyState(
                 title = "建议生成失败",
                 message = message,
-                icon = { MochiLucideIcon("circle-alert", size = 40.dp) },
+                icon = { SfIcon("circle-alert", size = 40.dp) },
                 action = {
                     MochiButton(onClick = onRetry, style = MochiButtonStyle.Tonal) {
                         Text("重试")
@@ -880,7 +879,7 @@ private fun AiSuggestionCardRow(
         animateHeight = false,
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().height(76.dp).padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+            modifier = Modifier.fillMaxWidth().height(80.dp).padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -923,7 +922,7 @@ private fun AiSuggestionCardRow(
                     size = 28.dp,
                     style = MochiButtonStyle.Tonal,
                 ) {
-                    MochiLucideIcon("refresh-cw", size = 14.dp, contentDescription = "换一个")
+                    SfIcon("refresh-cw", size = 14.dp, contentDescription = "换一个")
                 }
             }
         }
@@ -938,18 +937,9 @@ private fun AiCardLeadingIcon(icon: String?, accent: Color) {
         size = 34.dp,
         cornerRadius = 12.dp,
     ) {
-        val raw = icon?.trim().orEmpty()
-        if (aiCardIconIsEmoji(raw)) {
-            Text(
-                text = raw,
-                style = MochiTheme.textStyles.headlineSmall.emphasized(),
-                color = accent,
-            )
-        } else {
-            val requested = raw.ifBlank { "lightbulb" }
-            val vector = rememberMochiLucideIcon(requested)
-            MochiLucideIcon(if (vector != null) requested else "lightbulb", size = 18.dp, tint = accent)
-        }
+        // 仅渲染 SF Symbol（不渲染 emoji）；未知/非法图标回退默认 lightbulb
+        val resolved = com.zakchat.android.ui.icons.resolveSfSymbolName(icon) ?: "lightbulb"
+        SfIcon(resolved, size = 18.dp, tint = accent)
     }
 }
 
@@ -991,7 +981,7 @@ private fun ControlRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        MochiLucideIcon(icon, size = 18.dp, tint = content)
+        SfIcon(icon, size = 18.dp, tint = content)
         Text(
             text = title,
             style = MochiTheme.textStyles.subhead,

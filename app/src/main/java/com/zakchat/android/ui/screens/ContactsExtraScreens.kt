@@ -53,7 +53,7 @@ import ui.feice.mochi.basic.MochiSheetContent
 import ui.feice.mochi.basic.MochiSheetHeader
 import ui.feice.mochi.basic.Text
 import ui.feice.mochi.basic.rememberMochiSheetState
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListButton
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
@@ -103,7 +103,7 @@ fun FriendRequestsScreen() {
                 MochiEmptyState(
                     title = if (loading) "正在加载…" else "暂无好友申请",
                     message = "输入好友的 ZakID 或昵称发送申请",
-                    icon = { MochiLucideIcon("user-round-plus", size = 48.dp) },
+                    icon = { SfIcon("user-round-plus", size = 48.dp) },
                     action = {
                         MochiButton(onClick = { sheet.show() }) {
                             Text("添加好友")
@@ -178,7 +178,7 @@ fun FriendRequestsScreen() {
             title = "添加好友",
             navigationIcon = {
                 MochiBarIconButton(onClick = { sheet.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )
@@ -264,7 +264,7 @@ fun ContactProfileScreen(contactId: String) {
                 MochiEmptyState(
                     title = "好友不存在",
                     message = "该好友可能已被删除。",
-                    icon = { MochiLucideIcon("user-round-x", size = 48.dp) },
+                    icon = { SfIcon("user-round-x", size = 48.dp) },
                 )
             }
         }
@@ -461,7 +461,7 @@ fun GroupCreateScreen() {
                     MochiListRow(
                         title = "添加好友",
                         subtitle = "还没有联系人，先去添加好友",
-                        leading = { MochiLucideIcon("user-round-plus") },
+                        leading = { SfIcon("user-round-plus") },
                         chevron = true,
                         onClick = { nav.push(Routes.CONTACT_REQUESTS) },
                     )

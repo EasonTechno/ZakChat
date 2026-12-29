@@ -48,7 +48,7 @@ impl ToolRegistry {
             .chain(CAPABILITY_TOOL_NAMES.iter())
             .map(|name| ToolSpec {
                 name: (*name).to_string(),
-                description: format!("assistant tool: {name}"),
+                description: default_tool_description(name),
                 parameters_schema: default_tool_schema(name),
             })
             .collect();
@@ -73,6 +73,18 @@ impl ToolRegistry {
 
     pub fn baseline_tools(&self) -> Vec<ToolSpec> {
         self.tools_for(false)
+    }
+}
+
+fn default_tool_description(name: &str) -> String {
+    match name {
+        "workspace_send_file" => {
+            "把工作区中的图片/文件作为附件随回复发送到当前会话（path 为工作区相对路径；图片会按 image 消息发送，其他按 file 消息发送）".to_string()
+        }
+        "reply" => "发送最终回复文本（可附工作区附件路径列表）".to_string(),
+        "memory_save" => "保存值得长期记住的稳定事实或偏好".to_string(),
+        "memory_search" => "检索长期记忆".to_string(),
+        _ => format!("assistant tool: {name}"),
     }
 }
 

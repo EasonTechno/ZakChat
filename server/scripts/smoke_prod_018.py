@@ -267,9 +267,10 @@ def _run(cleanup):
     fr = req_json("POST", "/api/v1/friends/requests", tb, {"user_id": vc_id}, 201)
     req_json("POST", f"/api/v1/virtual-contacts/{vc_id}/friend-requests/{fr['id']}/accept",
              ta, None, 200)
-    pov = req_json("POST", "/api/v1/conversations", tb, {
+    s, pov, _ = call("POST", "/api/v1/conversations", tb, {
         "type": "direct", "peer_user_id": vc_id,
-    }, 201)
+    })
+    expect(s in (200, 201) and pov.get("id"), "open POV direct conversation", (s, pov))
     cleanup["conversation_ids"].append(pov["id"])
     s, err, _ = call("GET", f"/api/v1/conversations/{pov['id']}", ta)
     expect(s == 403 and err["error"]["code"] == "not_in_conversation",

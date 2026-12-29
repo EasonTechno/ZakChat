@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import List, Optional
 
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EMAIL_RE = re.compile(r"^smoke018-(owner|other)-[a-z0-9]+@gmail\.com$")
@@ -35,7 +36,7 @@ MC_IMAGE = os.environ.get("ZAKCHAT_MC_IMAGE", "minio/mc:RELEASE.2025-08-13T08-35
 NETWORK = os.environ.get("ZAKCHAT_DOCKER_NETWORK", "zakchat_private")
 
 
-def ssh(cmd: str, stdin: bytes | None = None) -> subprocess.CompletedProcess:
+def ssh(cmd: str, stdin: Optional[bytes] = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["ssh", "-i", KEY, "-o", "StrictHostKeyChecking=no", HOST, cmd],
         input=stdin,
@@ -79,7 +80,7 @@ def main() -> None:
     gs = ",".join(q(x) for x in groups)
     ats = ",".join(q(x) for x in atts)
     emails_sql = ",".join(f"'{e}'" for e in emails)
-    stmts: list[str] = []
+    stmts: List[str] = []
     if cs:
         stmts += [
             f"DELETE FROM vc_triggers WHERE contact_id IN ({us}) OR sender_id IN ({us}) OR trigger_message_id IN (SELECT id FROM messages WHERE conversation_id IN ({cs}));",

@@ -79,6 +79,9 @@ pub struct Config {
     pub ai_request_timeout_ms: u64,
     /// Short-lived in-memory cache for AI suggestions per user (0 = disabled).
     pub ai_suggestions_cache_secs: u64,
+    /// Per-user limit for AI card generations per 60 seconds (0 = disabled;
+    /// cache hits do not count).
+    pub ai_suggestions_rate_limit_per_min: u32,
     /// Virtual contact reply engine: `auto` (byok for stub runner, pi otherwise),
     /// `byok` (host-side BYOK LLM), `pi` (agent CLI sandbox) or `stub`.
     pub reply_engine: String,
@@ -283,6 +286,11 @@ impl Config {
             bail!("AI_REQUEST_TIMEOUT_MS must be between 1000 and 120000");
         }
         let ai_suggestions_cache_secs = parse_or(vars, "AI_SUGGESTIONS_CACHE_SECS", 120u64)?;
+        let ai_suggestions_rate_limit_per_min =
+            parse_or(vars, "AI_SUGGESTIONS_RATE_LIMIT_PER_MIN", 10u32)?;
+        if ai_suggestions_rate_limit_per_min > 120 {
+            bail!("AI_SUGGESTIONS_RATE_LIMIT_PER_MIN must be between 0 and 120");
+        }
         let reply_engine = opt(vars, "REPLY_ENGINE").unwrap_or_else(|| "auto".to_string());
         if !matches!(reply_engine.as_str(), "auto" | "byok" | "pi" | "stub") {
             bail!("REPLY_ENGINE must be auto, byok, pi or stub");
@@ -428,6 +436,7 @@ impl Config {
             ai_config_secret,
             ai_request_timeout_ms,
             ai_suggestions_cache_secs,
+            ai_suggestions_rate_limit_per_min,
             reply_engine,
             reply_worker_enabled,
             reply_poll_interval_ms,

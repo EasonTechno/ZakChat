@@ -281,16 +281,7 @@ pub async fn ai_suggestions(
     auth: AuthUser,
     ApiJson(req): ApiJson<SuggestionsRequest>,
 ) -> AppResult<Json<SuggestionsResponse>> {
-    Ok(Json(
-        state
-            .ai
-            .suggestions(
-                &auth.user,
-                req.context.as_deref(),
-                req.refresh.unwrap_or(false),
-            )
-            .await?,
-    ))
+    Ok(Json(state.ai.suggestions(&auth.user, &req).await?))
 }
 
 // ---------------------------------------------------------------------------

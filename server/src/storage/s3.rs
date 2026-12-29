@@ -213,6 +213,22 @@ impl S3Presigner {
         self.presign_with_endpoint(endpoint, "GET", bucket, key, expires_in_secs, now)
     }
 
+    /// Presigns a PUT against the internal endpoint for server-side uploads.
+    pub fn presign_put_internal_at(
+        &self,
+        bucket: &str,
+        key: &str,
+        expires_in_secs: u64,
+        now: DateTime<Utc>,
+    ) -> AppResult<PresignedRequest> {
+        let endpoint = self
+            .config
+            .internal_endpoint
+            .as_deref()
+            .unwrap_or(&self.config.endpoint);
+        self.presign_with_endpoint(endpoint, "PUT", bucket, key, expires_in_secs, now)
+    }
+
     fn presign(
         &self,
         method: &str,
@@ -339,6 +355,34 @@ impl ObjectStorage for S3Presigner {
             content_length,
             stream: Box::pin(stream),
         })
+    }
+
+    async fn put_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        content_type: &str,
+        bytes: bytes::Bytes,
+    ) -> AppResult<()> {
+        let req = self.presign_put_internal_at(bucket, key, INTERNAL_GET_TTL_SECS, Utc::now())?;
+        let resp = self
+            .client
+            .put(&req.url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|e| AppError::Unavailable {
+                code: "storage_unavailable",
+                message: format!("对象存储暂时不可用: {e}"),
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(AppError::internal(anyhow::anyhow!(
+                "object storage PUT returned HTTP {status} for {bucket}/{key}"
+            )));
+        }
+        Ok(())
     }
 }
 

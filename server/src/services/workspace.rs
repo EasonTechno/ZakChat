@@ -44,6 +44,14 @@ pub const WORKSPACE_TOOL_NAMES: &[&str] = &[
     "workspace_stat",
 ];
 
+/// Host-side media tools that piggyback on the workspace tool endpoint
+/// (executed asynchronously by `services::reply_media`, not by the file store).
+pub const WORKSPACE_MEDIA_TOOL_NAMES: &[&str] = &["workspace_send_file"];
+
+pub fn is_executable_tool(name: &str) -> bool {
+    WORKSPACE_TOOL_NAMES.contains(&name) || WORKSPACE_MEDIA_TOOL_NAMES.contains(&name)
+}
+
 pub const DEFAULT_QUOTA_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub const DEFAULT_MAX_READ_BYTES: usize = 256 * 1024;
@@ -1091,17 +1099,21 @@ pub async fn execute_tool_audited(
     if vuser.deleted_at.is_some() {
         return Err(AppError::conflict(
             "virtual_contact_deleted",
-            "虚拟联系人已注销",
+            "该账号已注销",
         ));
     }
-    let store = state.workspace.clone();
-    let tool_owned = tool.to_string();
-    let args_clone = args.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        store.execute_tool(contact_id, &tool_owned, &args_clone)
-    })
-    .await
-    .map_err(|e| AppError::internal(anyhow::anyhow!("workspace tool task failed: {e}")))?;
+    let result = if tool == "workspace_send_file" {
+        crate::services::reply_media::workspace_send_file_tool(state, contact_id, &args).await
+    } else {
+        let store = state.workspace.clone();
+        let tool_owned = tool.to_string();
+        let args_clone = args.clone();
+        tokio::task::spawn_blocking(move || {
+            store.execute_tool(contact_id, &tool_owned, &args_clone)
+        })
+        .await
+        .map_err(|e| AppError::internal(anyhow::anyhow!("workspace tool task failed: {e}")))?
+    };
 
     let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let mut detail = serde_json::Map::new();
@@ -1183,7 +1195,7 @@ pub async fn panel_delete(
     if vuser.deleted_at.is_some() {
         return Err(AppError::conflict(
             "virtual_contact_deleted",
-            "虚拟联系人已注销，控制面写操作被拒绝",
+            "该账号已注销，控制面写操作被拒绝",
         ));
     }
     execute_tool_audited(

@@ -1891,11 +1891,11 @@ async fn tool_exec(
             json!({"tool": tool}),
         );
     }
-    if !crate::services::workspace::WORKSPACE_TOOL_NAMES.contains(&tool.as_str()) {
+    if !crate::services::workspace::is_executable_tool(&tool) {
         return gw_error_details(
             StatusCode::FORBIDDEN,
             "tool_not_allowed",
-            format!("tool `{tool}` is not handled by the workspace tool endpoint"),
+            format!("tool `{tool}` is not handled by the host tool endpoint"),
             json!({"tool": tool}),
         );
     }

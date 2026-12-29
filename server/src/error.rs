@@ -169,7 +169,7 @@ impl AppError {
         details.insert("contact_id".to_string(), json!(contact_id));
         Self::Forbidden {
             code: "not_virtual_owner",
-            message: "只有虚拟联系人的创建者可以执行该操作".into(),
+            message: "只有创建者可以执行该操作".into(),
             details: Some(details),
         }
     }

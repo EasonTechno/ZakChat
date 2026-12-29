@@ -499,7 +499,7 @@ pub async fn send_message(
             if peer.is_virtual && peer.deleted_at.is_some() {
                 return Err(AppError::conflict(
                     "virtual_contact_deleted",
-                    "虚拟联系人已注销",
+                    "该账号已注销",
                 ));
             }
             if !peer.is_virtual && peer.deleted_at.is_some() {
@@ -747,7 +747,7 @@ pub async fn recall_message(
     if !allowed {
         return Err(AppError::forbidden(
             "forbidden",
-            "只有发送者（或虚拟联系人创建者）可以撤回该消息",
+            "只有发送者（或角色创建者）可以撤回该消息",
         ));
     }
     tombstone_and_publish(state, caller, conversation_id, message, "recall", now).await
@@ -838,7 +838,7 @@ pub async fn delete_message(
     if !allowed {
         return Err(AppError::forbidden(
             "forbidden",
-            "只有发送者、群主/管理员或虚拟联系人创建者可以删除该消息",
+            "只有发送者、群主/管理员或角色创建者可以删除该消息",
         ));
     }
     let now = Utc::now();

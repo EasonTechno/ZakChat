@@ -32,6 +32,7 @@ pub const CAPABILITY_TOOL_NAMES: &[&str] = &[
     "workspace_delete",
     "workspace_search",
     "workspace_stat",
+    "workspace_send_file",
     "memory_save",
 ];
 
@@ -47,7 +48,7 @@ impl ToolRegistry {
             .chain(CAPABILITY_TOOL_NAMES.iter())
             .map(|name| ToolSpec {
                 name: (*name).to_string(),
-                description: format!("virtual contact tool: {name}"),
+                description: format!("assistant tool: {name}"),
                 parameters_schema: default_tool_schema(name),
             })
             .collect();
@@ -84,7 +85,21 @@ fn default_tool_schema(name: &str) -> serde_json::Value {
         }),
         "reply" => serde_json::json!({
             "type": "object",
-            "properties": { "text": { "type": "string" } },
+            "properties": {
+                "text": { "type": "string" },
+                "attachments": {
+                    "type": "array",
+                    "description": "optional workspace files to send as attachments",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "caption": { "type": "string" }
+                        },
+                        "required": ["path"]
+                    }
+                }
+            },
             "required": ["text"]
         }),
         "bash" => serde_json::json!({
@@ -174,6 +189,14 @@ fn default_tool_schema(name: &str) -> serde_json::Value {
             "properties": { "path": { "type": "string" } },
             "required": ["path"]
         }),
+        "workspace_send_file" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "workspace-relative file path to send as the reply attachment" },
+                "caption": { "type": "string", "description": "optional caption (defaults to the reply text)" }
+            },
+            "required": ["path"]
+        }),
         "memory_save" => serde_json::json!({
             "type": "object",
             "properties": {
@@ -249,12 +272,116 @@ pub struct ReplyContext {
     /// Creator's BYOK config for this run (host-only; registered with the
     /// gateway out-of-band, never sent into the sandbox).
     pub byok: Option<ByokRunConfig>,
+    /// Workspace-relative file paths the reply engine may send as attachments
+    /// (`allow_tools = true` only; used by the BYOK structured reply prompt).
+    pub workspace_files: Vec<String>,
+}
+
+/// Attachment reference produced by a reply engine (workspace path or an
+/// already-uploaded attachment owned by the contact). The worker resolves it
+/// into a real attachment row (uploading workspace bytes when needed).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ReplyAttachmentSpec {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub attachment_id: Option<Uuid>,
+    #[serde(default)]
+    pub caption: Option<String>,
+}
+
+impl ReplyAttachmentSpec {
+    pub fn from_path(path: impl Into<String>) -> Self {
+        Self {
+            path: Some(path.into()),
+            attachment_id: None,
+            caption: None,
+        }
+    }
+    pub fn from_attachment_id(id: Uuid) -> Self {
+        Self {
+            path: None,
+            attachment_id: Some(id),
+            caption: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplyGeneration {
-    Reply { content: String },
-    NoReply { reason: String },
+    Reply {
+        content: String,
+        attachments: Vec<ReplyAttachmentSpec>,
+    },
+    NoReply {
+        reason: String,
+    },
+}
+
+/// Parses an optional structured reply payload from model/agent final text.
+///
+/// Plain text is returned unchanged with no attachments. When the text is a
+/// JSON object `{"text":"...","attachments":[{"path":"..."} | {"attachment_id":"..."} , ...]}`
+/// (or `content` instead of `text`), the text and attachment specs are
+/// extracted. Only recognized attachment entries are kept (max 9).
+pub fn parse_reply_output(text: &str) -> (String, Vec<ReplyAttachmentSpec>) {
+    let raw = text.trim();
+    let looks_json = raw.starts_with('{') || raw.starts_with("```");
+    if looks_json {
+        if let Some(value) = crate::models::persona::extract_json_object(raw) {
+            if let Some(obj) = value.as_object() {
+                let text_value = obj
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| obj.get("content").and_then(|v| v.as_str()));
+                if let Some(text_value) = text_value {
+                    let mut specs = Vec::new();
+                    if let Some(items) = obj.get("attachments").and_then(|v| v.as_array()) {
+                        for item in items.iter().take(9) {
+                            let spec = match item {
+                                serde_json::Value::String(path) => {
+                                    let p = path.trim();
+                                    (!p.is_empty()).then(|| ReplyAttachmentSpec::from_path(p))
+                                }
+                                serde_json::Value::Object(map) => {
+                                    let caption = map
+                                        .get("caption")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| s.chars().take(200).collect::<String>());
+                                    let path = map
+                                        .get("path")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty());
+                                    let attachment_id = map
+                                        .get("attachment_id")
+                                        .and_then(|v| v.as_str())
+                                        .and_then(|s| Uuid::parse_str(s.trim()).ok());
+                                    if path.is_none() && attachment_id.is_none() {
+                                        None
+                                    } else {
+                                        Some(ReplyAttachmentSpec {
+                                            path: path.map(str::to_string),
+                                            attachment_id,
+                                            caption,
+                                        })
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(spec) = spec {
+                                specs.push(spec);
+                            }
+                        }
+                    }
+                    return (text_value.to_string(), specs);
+                }
+            }
+        }
+    }
+    (text.to_string(), Vec::new())
 }
 
 #[derive(Debug, thiserror::Error)]

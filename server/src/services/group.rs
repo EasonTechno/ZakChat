@@ -121,10 +121,7 @@ pub async fn create_group(
     }
     let virtual_count = users.iter().filter(|u| u.is_virtual).count() as i64;
     if virtual_count > state.config.group_max_virtual_contacts {
-        return Err(AppError::conflict(
-            "group_full",
-            "群内虚拟联系人数量超过上限",
-        ));
+        return Err(AppError::conflict("group_full", "群内角色账号数量超过上限"));
     }
     let now = Utc::now();
     let group_id = Uuid::new_v4();
@@ -518,10 +515,7 @@ pub async fn add_members(
             && (active_virtual + added.iter().filter(|u: &&Uuid| *u == &uid).count() as i64 + 1)
                 > state.config.group_max_virtual_contacts
         {
-            return Err(AppError::conflict(
-                "group_full",
-                "群内虚拟联系人数量已达上限",
-            ));
+            return Err(AppError::conflict("group_full", "群内角色账号数量已达上限"));
         }
         let member = GroupMember {
             group_id: group.id,

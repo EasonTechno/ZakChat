@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::AppResult;
+use crate::models::attachment::AttachmentPurpose;
 use crate::models::conversation::{Conversation, ConversationMember, ConversationType};
 use crate::models::message::{Message, MessageContentType, MessageSource};
 use crate::models::virtual_contact::{
@@ -33,7 +34,9 @@ use crate::models::virtual_contact::{
 };
 use crate::repos::{NewAuditLog, NewSandboxLog};
 use crate::services::message::{persist_outgoing, OutgoingInput};
-use crate::services::reply::{ReplyContext, ReplyGeneration, ReplyProgressEvent};
+use crate::services::reply::{
+    ReplyAttachmentSpec, ReplyContext, ReplyGeneration, ReplyProgressEvent,
+};
 use crate::services::vc_queue::VcQueueKind;
 use crate::services::{effective_policy, make_sync_event, publish_realtime, ResolvedPolicy};
 use crate::state::AppState;
@@ -575,6 +578,11 @@ impl ReplyWorker {
             group_reply_mode: vcontact.group_reply_mode,
             network_allowlist: vcontact.network_allowlist.clone(),
             byok,
+            workspace_files: if primary_policy.allow_tools {
+                self.workspace_file_list(contact_id)
+            } else {
+                Vec::new()
+            },
         };
 
         let draft_run = VcRun {
@@ -670,7 +678,10 @@ impl ReplyWorker {
                 self.handle_no_reply(contact_id, &valid, &draft_run, drain, &reason, now)
                     .await?;
             }
-            Ok(ReplyGeneration::Reply { content }) => {
+            Ok(ReplyGeneration::Reply {
+                content,
+                attachments,
+            }) => {
                 if let Some(err) = drain.error.clone() {
                     self.handle_failure(
                         contact_id,
@@ -726,6 +737,7 @@ impl ReplyWorker {
                     &draft_run,
                     drain,
                     &content,
+                    &attachments,
                     now,
                 )
                 .await?;
@@ -877,6 +889,7 @@ impl ReplyWorker {
         draft: &VcRun,
         mut drain: DrainOutcome,
         content: &str,
+        attachments: &[ReplyAttachmentSpec],
         now: DateTime<Utc>,
     ) -> AppResult<()> {
         // Re-check state before writing (policy may have changed while the
@@ -980,29 +993,112 @@ impl ReplyWorker {
             .await?;
         }
         let (model, prompt_tokens, completion_tokens) = summarize_tokens(&drain.events);
-
-        let input = OutgoingInput {
-            conversation: conversation.clone(),
-            active_members: active_members.to_vec(),
-            sender_id: contact_id,
-            actor_id: None,
-            source: MessageSource::Ai,
-            attachment_owner_id: contact_id,
-            client_msg_id: draft.id,
-            content_type: MessageContentType::Text,
-            content: Some(content.to_string()),
-            attachment_ids: vec![],
-            reply_to_message_id: None,
-            mentions: vec![],
-            meta: serde_json::json!({
-                "run_id": draft.id,
-                "model": model,
-                "latency_ms": now.signed_duration_since(draft.created_at).num_milliseconds().max(0),
-            }),
-            now,
+        let mut specs: Vec<ReplyAttachmentSpec> = attachments.to_vec();
+        if draft.allow_tools_snapshot {
+            for spec in collect_tool_attachment_specs(&drain.events) {
+                let duplicate = specs.iter().any(|existing| {
+                    existing.attachment_id == spec.attachment_id
+                        || (existing.path.is_some() && existing.path == spec.path)
+                });
+                if !duplicate {
+                    specs.push(spec);
+                }
+            }
+        }
+        for spec in specs.iter_mut() {
+            if spec.caption.is_none() {
+                spec.caption = Some(content.chars().take(120).collect());
+            }
+        }
+        let resolved = if specs.is_empty() || !draft.allow_tools_snapshot {
+            Vec::new()
+        } else {
+            crate::services::reply_media::resolve_reply_attachments(&self.state, contact_id, &specs)
+                .await
         };
-        let (saved_message, _view, _created, _recipients) =
-            persist_outgoing(&self.state, input).await?;
+        let caption: Option<String> = {
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.chars().take(500).collect())
+            }
+        };
+        let mut persisted: Vec<Message> = Vec::new();
+        if resolved.is_empty() {
+            let input = OutgoingInput {
+                conversation: conversation.clone(),
+                active_members: active_members.to_vec(),
+                sender_id: contact_id,
+                actor_id: None,
+                source: MessageSource::Ai,
+                attachment_owner_id: contact_id,
+                client_msg_id: draft.id,
+                content_type: MessageContentType::Text,
+                content: Some(content.to_string()),
+                attachment_ids: vec![],
+                reply_to_message_id: None,
+                mentions: vec![],
+                meta: serde_json::json!({
+                    "run_id": draft.id,
+                    "model": model,
+                    "latency_ms": now.signed_duration_since(draft.created_at).num_milliseconds().max(0),
+                }),
+                now,
+            };
+            let (saved, _view, _created, _recipients) =
+                persist_outgoing(&self.state, input).await?;
+            persisted.push(saved);
+        } else {
+            let mut image_ids: Vec<Uuid> = Vec::new();
+            let mut file_ids: Vec<Uuid> = Vec::new();
+            for att in &resolved {
+                match att.purpose {
+                    AttachmentPurpose::ChatImage => image_ids.push(att.id),
+                    _ => file_ids.push(att.id),
+                }
+            }
+            let mut groups: Vec<(MessageContentType, Vec<Uuid>, Option<String>)> = Vec::new();
+            if !image_ids.is_empty() {
+                groups.push((MessageContentType::Image, image_ids, caption.clone()));
+            }
+            if !file_ids.is_empty() {
+                let group_caption = if groups.is_empty() {
+                    caption.clone()
+                } else {
+                    None
+                };
+                groups.push((MessageContentType::File, file_ids, group_caption));
+            }
+            for (idx, (ctype, ids, group_caption)) in groups.into_iter().enumerate() {
+                let input = OutgoingInput {
+                    conversation: conversation.clone(),
+                    active_members: active_members.to_vec(),
+                    sender_id: contact_id,
+                    actor_id: None,
+                    source: MessageSource::Ai,
+                    attachment_owner_id: contact_id,
+                    client_msg_id: if idx == 0 { draft.id } else { Uuid::new_v4() },
+                    content_type: ctype,
+                    content: group_caption,
+                    attachment_ids: ids,
+                    reply_to_message_id: None,
+                    mentions: vec![],
+                    meta: serde_json::json!({
+                        "run_id": draft.id,
+                        "model": model,
+                        "latency_ms": now.signed_duration_since(draft.created_at).num_milliseconds().max(0),
+                    }),
+                    now,
+                };
+                let (saved, _view, _created, _recipients) =
+                    persist_outgoing(&self.state, input).await?;
+                persisted.push(saved);
+            }
+        }
+        let saved_message = persisted.first().cloned().ok_or_else(|| {
+            crate::error::AppError::internal(anyhow::anyhow!("AI reply produced no message"))
+        })?;
 
         let mut run = self
             .state
@@ -1193,6 +1289,27 @@ impl ReplyWorker {
         .await;
     }
 
+    fn workspace_file_list(&self, contact_id: Uuid) -> Vec<String> {
+        let result = self.state.workspace.execute_tool(
+            contact_id,
+            "workspace_list",
+            &serde_json::json!({"path": "", "recursive": true}),
+        );
+        result
+            .pointer("/output/entries")
+            .and_then(|v| v.as_array())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|e| e.get("kind").and_then(|k| k.as_str()) == Some("file"))
+                    .filter_map(|e| e.get("path").and_then(|p| p.as_str()))
+                    .map(str::to_string)
+                    .take(30)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     async fn owner_of(&self, contact_id: Uuid) -> Option<Uuid> {
         self.state
             .repos
@@ -1236,6 +1353,52 @@ impl ReplyWorker {
             }
         }
     }
+}
+
+/// Extracts attachments published by the `workspace_send_file` tool from the
+/// run's tool_result events (successful results only).
+fn collect_tool_attachment_specs(events: &[ReplyProgressEvent]) -> Vec<ReplyAttachmentSpec> {
+    let mut out: Vec<ReplyAttachmentSpec> = Vec::new();
+    for event in events {
+        if event.kind != VcRunEventKind::ToolResult {
+            continue;
+        }
+        let ok = event
+            .payload
+            .get("ok")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !ok {
+            continue;
+        }
+        let tool = event
+            .payload
+            .get("tool")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if tool != "workspace_send_file" {
+            continue;
+        }
+        let parsed = match event.payload.get("output") {
+            Some(serde_json::Value::String(text)) => {
+                serde_json::from_str::<serde_json::Value>(text).ok()
+            }
+            Some(value) => Some(value.clone()),
+            None => None,
+        };
+        let Some(id) = parsed
+            .as_ref()
+            .and_then(|v| v.get("attachment_id"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            continue;
+        };
+        if !out.iter().any(|s| s.attachment_id == Some(id)) {
+            out.push(ReplyAttachmentSpec::from_attachment_id(id));
+        }
+    }
+    out
 }
 
 /// Maps engine/adapter error messages to the contract `error_code` values

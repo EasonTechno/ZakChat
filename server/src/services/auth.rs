@@ -374,7 +374,7 @@ pub async fn login(state: &AppState, req: LoginRequest) -> AppResult<TokenPairRe
     if user.is_virtual {
         return Err(AppError::forbidden(
             "virtual_login_forbidden",
-            "虚拟联系人账号不能登录",
+            "该账号不能登录",
         ));
     }
     if user.deleted_at.is_some() {
@@ -436,7 +436,7 @@ pub async fn refresh(state: &AppState, req: RefreshRequest) -> AppResult<TokenPa
     if user.is_virtual {
         return Err(AppError::forbidden(
             "virtual_login_forbidden",
-            "虚拟联系人账号不能登录",
+            "该账号不能登录",
         ));
     }
     if user.deleted_at.is_some() {

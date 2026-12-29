@@ -2,11 +2,9 @@ package com.zakchat.android.notification
 
 import android.content.Context
 import androidx.work.BackoffPolicy
-import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
-import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -30,8 +28,10 @@ object BackgroundSyncScheduler {
 
     fun schedulePeriodic(context: Context) {
         val appContext = context.applicationContext
+        // 不绑定 NetworkType.CONNECTED：WorkManager 会为 CONNECTED 加上 VALIDATED 能力，
+        // 在无外网校验（模拟器 / 内网 / 强制门户）环境下任务永远不会被调度；
+        // 离线时由 Worker 捕获网络错误并走指数退避重试。
         val request = PeriodicWorkRequestBuilder<BackgroundSyncWorker>(PERIOD_MINUTES, TimeUnit.MINUTES)
-            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .addTag("zakchat_bg_sync")
             .build()
@@ -46,7 +46,6 @@ object BackgroundSyncScheduler {
         val appContext = context.applicationContext
         val request = OneTimeWorkRequestBuilder<BackgroundSyncWorker>()
             .setInitialDelay(IMMEDIATE_DELAY_SECONDS, TimeUnit.SECONDS)
-            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .addTag("zakchat_bg_sync")
             .build()

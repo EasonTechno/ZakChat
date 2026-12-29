@@ -32,6 +32,7 @@ object NotificationCenter {
     private lateinit var graph: AppGraph
     private lateinit var store: NotificationStore
     private var lastSummarySignature: String? = null
+    private var lastLockScreenContent: Boolean? = null
 
     private data class Snapshot(
         val auth: AuthState,
@@ -133,6 +134,8 @@ object NotificationCenter {
             store.savePlan(myId, plan, baseline = false)
         }
         val settings = snapshot.settings.toNotificationSnapshot(snapshot.uiPrefs)
+        val lockScreenChanged = lastLockScreenContent != null && lastLockScreenContent != settings.lockScreenContent
+        lastLockScreenContent = settings.lockScreenContent
         val conversationById = snapshot.conversations.associateBy { it.id }
         val policyChanged = syncActivePolicyLocked(conversationById, settings)
         var posted = false
@@ -143,6 +146,20 @@ object NotificationCenter {
             grouped.forEach { (conversationId, messages) ->
                 postConversationLocked(conversationId, messages, conversationById[conversationId], settings)
                 posted = true
+            }
+            if (lockScreenChanged) {
+                // 锁屏内容开关切换后，已展示的通知立即按新策略重发（无需等待下一条消息）
+                store.activeNotifications().forEach { active ->
+                    if (active.conversationId in grouped) return@forEach
+                    val conversation = conversationById[active.conversationId]
+                    ZakChatNotifier.showConversation(
+                        context = appContext,
+                        active = active,
+                        settings = settings,
+                        allowReply = conversation?.impersonatorId == null && conversation?.canSend != false,
+                    )
+                    posted = true
+                }
             }
         }
         if (posted || policyChanged) refreshSummary(settings)
@@ -235,7 +252,6 @@ object NotificationCenter {
             context = appContext,
             active = active,
             settings = settings,
-            isGroup = conversation?.kind == ConversationKind.Group,
             allowReply = conversation?.impersonatorId == null && conversation?.canSend != false,
         )
     }
@@ -262,6 +278,13 @@ object NotificationCenter {
         store.removeActive(conversationId)
         ZakChatNotifier.cancelConversation(appContext, conversationId)
         refreshSummary(currentSettings())
+    }
+
+    fun onSummaryDismissed() {
+        if (!initialized.get()) return
+        store.clearActive()
+        resetSummarySignature()
+        ZakChatNotifier.cancelAll(appContext)
     }
 
     fun onQuickReplyFailed(conversationId: String, message: String) {

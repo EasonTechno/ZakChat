@@ -33,7 +33,14 @@ object NotificationRouter {
         }
         val extra = intent.getStringExtra(NotificationConstants.EXTRA_CONVERSATION_ID)
         val fromData = parseConversationId(intent.data)
-        open(extra?.takeIf { it.isNotBlank() } ?: fromData)
+        val resolved = extra?.takeIf { it.isNotBlank() } ?: fromData
+        if (com.zakchat.android.BuildConfig.DEBUG) {
+            android.util.Log.d(
+                "ZakChatNotify",
+                "openFromIntent action=$action resolved=$resolved data=${intent.data}",
+            )
+        }
+        open(resolved)
     }
 
     /** 解析 `zakchat://chat/{id}`（host=chat）或 `zakchat:///{id}` 形式，仅接受安全字符。 */
@@ -104,6 +111,22 @@ object NotificationRouter {
                 .appendPath(conversationId)
                 .build()
             putExtra(NotificationConstants.EXTRA_CONVERSATION_ID, conversationId)
+        }
+        return PendingIntent.getBroadcast(
+            context,
+            0,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    internal fun dismissAllIntent(context: Context): PendingIntent {
+        val intent = Intent(context, NotificationActionReceiver::class.java).apply {
+            action = NotificationConstants.ACTION_DISMISS
+            data = Uri.Builder()
+                .scheme(NotificationConstants.DEEP_LINK_SCHEME)
+                .authority("dismiss-all")
+                .build()
         }
         return PendingIntent.getBroadcast(
             context,

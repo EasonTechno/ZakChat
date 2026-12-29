@@ -185,6 +185,9 @@ fun ZakChatApp(graph: AppGraph) {
             val conversationId = pendingConversation ?: return@LaunchedEffect
             when (authState) {
                 is AuthState.Ready -> {
+                    if (com.zakchat.android.BuildConfig.DEBUG) {
+                        android.util.Log.d("ZakChatNotify", "route pending conversation=$conversationId")
+                    }
                     NotificationRouter.consume()
                     NotificationCenter.cancelConversationNotification(conversationId)
                     nav.popToRootImmediately()

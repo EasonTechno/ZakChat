@@ -23,6 +23,9 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (BuildConfig.DEBUG) {
+            android.util.Log.d("ZakChatNotify", "onNewIntent action=${intent.action} data=${intent.data} extra=${intent.getStringExtra(com.zakchat.android.notification.NotificationConstants.EXTRA_CONVERSATION_ID)}")
+        }
         NotificationRouter.openFromIntent(intent)
     }
 

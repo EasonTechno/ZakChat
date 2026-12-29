@@ -12,12 +12,10 @@ import android.media.RingtoneManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
-import androidx.core.app.Person
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import com.zakchat.android.MainActivity
 import com.zakchat.android.R
-import com.zakchat.android.data.model.ConversationKind
 
 /**
  * 系统通知发布：同一会话聚合（MessagingStyle + 固定对话标题）、number 未读计数、
@@ -31,7 +29,6 @@ object ZakChatNotifier {
         context: Context,
         active: ActiveNotification,
         settings: NotificationSettingsSnapshot,
-        isGroup: Boolean,
         allowReply: Boolean = true,
     ) {
         val channelId = NotificationChannels.channelId(settings.notifySound, settings.notifyVibrate)
@@ -62,16 +59,12 @@ object ZakChatNotifier {
             if (settings.notifyVibrate) builder.setVibrate(vibratePattern)
         }
 
-        val style = NotificationCompat.MessagingStyle(Person.Builder().setName("我").build())
-            .setConversationTitle(active.title)
-            .setGroupConversation(isGroup)
-        active.lines.forEach { line ->
-            style.addMessage(
-                line.text,
-                line.timestamp.takeIf { it > 0L } ?: active.updatedAt,
-                Person.Builder().setName(line.sender.ifBlank { active.title }).build(),
+        val style = NotificationCompat.BigTextStyle()
+            .bigText(
+                active.lines.joinToString("\n") { line ->
+                    if (line.sender.isBlank()) line.text else "${line.sender}：${line.text}"
+                },
             )
-        }
         builder.setStyle(style)
 
         if (allowReply && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -116,7 +109,14 @@ object ZakChatNotifier {
             .setBigContentTitle("新消息")
             .setSummaryText("${sorted.size} 个会话")
         sorted.take(5).forEach { item ->
-            inbox.addLine("${item.title}：${item.lastText}")
+            val latest = item.lines.lastOrNull()
+            val sender = latest?.sender?.trim().orEmpty()
+            val text = latest?.text?.trim().orEmpty().ifBlank { item.lastText }
+            val line = when {
+                sender.isBlank() || sender == item.title -> "${item.title}：$text"
+                else -> "${item.title} · $sender：$text"
+            }
+            inbox.addLine(line)
         }
         val totalUnread = sorted.sumOf { it.unread.coerceAtLeast(1) }
         val openApp = Intent(context, MainActivity::class.java).apply {
@@ -140,11 +140,12 @@ object ZakChatNotifier {
             .setGroupSummary(true)
             .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setAutoCancel(true)
+            .setAutoCancel(false)
             .setLocalOnly(true)
             .setWhen(sorted.first().updatedAt)
             .setShowWhen(true)
             .setContentIntent(contentIntent)
+            .setDeleteIntent(NotificationRouter.dismissAllIntent(context))
         applyLockscreenPolicy(context, builder, settings)
         safeNotify(
             context,
@@ -229,7 +230,4 @@ object ZakChatNotifier {
             builder.setPublicVersion(publicBuilder.build())
         }
     }
-
-    fun isGroup(conversation: com.zakchat.android.data.model.Conversation?): Boolean =
-        conversation?.kind == ConversationKind.Group
 }

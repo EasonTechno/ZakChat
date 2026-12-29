@@ -12,12 +12,22 @@ import kotlinx.coroutines.launch
 /** 通知动作处理：快捷回复（RemoteInput）与左滑清除。 */
 class NotificationActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == NotificationConstants.ACTION_DISMISS) {
+            val conversationId = intent.getStringExtra(NotificationConstants.EXTRA_CONVERSATION_ID)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            if (conversationId == null) {
+                NotificationCenter.onSummaryDismissed()
+            } else {
+                NotificationCenter.onNotificationDismissed(conversationId)
+            }
+            return
+        }
         val conversationId = intent.getStringExtra(NotificationConstants.EXTRA_CONVERSATION_ID)
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: return
         when (intent.action) {
-            NotificationConstants.ACTION_DISMISS -> NotificationCenter.onNotificationDismissed(conversationId)
             NotificationConstants.ACTION_REPLY -> handleReply(context, conversationId, intent)
         }
     }

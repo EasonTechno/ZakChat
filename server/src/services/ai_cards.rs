@@ -66,8 +66,11 @@ static RE_URL_ATTR: LazyLock<Regex> = LazyLock::new(|| {
         r#"(?is)\s+(?:xlink:href|href|src|srcset|srcdoc|action|formaction|poster|background|data)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#,
     )
 });
+// Inline event handler attributes (`onclick=...`) are removed entirely: HTML
+// attribute values decode character references (e.g. `&#46;`), so pattern
+// checking them is bypassable. Inline `<script>` blocks handle interactions.
 static RE_EVENT_ATTR: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"(?is)\s+(on[a-z]+\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#));
+    LazyLock::new(|| re(r#"(?is)\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#));
 static RE_CSS_IMPORT: LazyLock<Regex> = LazyLock::new(|| re(r"(?is)@import\b[^;]*;?"));
 static RE_CSS_URL: LazyLock<Regex> =
     LazyLock::new(|| re(r#"(?is)url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\)"#));
@@ -84,14 +87,13 @@ static RE_SRC_ATTR: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\bsrc\s*="));
 // Forbidden API access inside inline scripts / event handlers.
 static RE_SCRIPT_FORBIDDEN: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
-        r"(?i)\b(?:window|self|parent|top)\s*\.\s*(?:parent|top|opener|frames|frameElement|location)\b",
-        r"(?i)\bparent\s*\.",
-        r"(?i)\btop\s*\.",
-        r"(?i)\blocation\s*\.\s*(?:href|replace|assign|reload)\b",
-        r"(?i)\b(?:fetch|eval|import|Function)\s*\(",
-        r"(?i)\b(?:XMLHttpRequest|WebSocket|EventSource|Worker|SharedWorker)\b",
+        // Bare host/global identifiers catch bracket access such as
+        // `window['parent']` and entity/string payloads.
+        r"(?i)\b(?:window|self|parent|top|opener|frames|frameElement|defaultView|contentWindow|globalThis|location)\b",
+        r"(?i)\bdocument\s*\.\s*(?:cookie|write|writeln|domain|location|defaultView)\b",
+        r"(?i)\b(?:fetch|eval|import|XMLHttpRequest|WebSocket|EventSource|Worker|SharedWorker|setTimeout|setInterval)\b",
+        r"\bFunction\s*\(",
         r"(?i)\b(?:localStorage|sessionStorage|indexedDB|clipboard|postMessage|sendBeacon)\b",
-        r"(?i)\bdocument\s*\.\s*(?:cookie|write|writeln|domain|location)\b",
         r"(?i)\bnavigator\s*\.",
         r"(?i)javascript\s*:",
         r"(?i)srcdoc\s*=",
@@ -119,35 +121,10 @@ fn sanitize_script_block(caps: &regex::Captures<'_>) -> Option<String> {
     Some(body.to_string())
 }
 
-fn clean_event_attr(caps: &regex::Captures<'_>) -> String {
-    let value = caps
-        .get(2)
-        .or_else(|| caps.get(3))
-        .or_else(|| caps.get(4))
-        .map(|m| m.as_str())
-        .unwrap_or("");
-    if forbidden_in_code(value) {
-        String::new()
-    } else {
-        caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
-    }
-}
-
-fn sanitize_css_url(caps: &regex::Captures<'_>) -> String {
-    let raw = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("http://")
-        || lower.contains("https://")
-        || lower.contains("//")
-        || lower.contains("javascript:")
-        || lower.contains("data:text/html")
-        || lower.contains("expression")
-        || lower.contains("behavior:")
-    {
-        "none".to_string()
-    } else {
-        raw.to_string()
-    }
+fn sanitize_css_url(_caps: &regex::Captures<'_>) -> String {
+    // All CSS url(...) references are dropped: external resources are
+    // forbidden, and CSS escape sequences make allow-listing fragile.
+    "none".to_string()
 }
 
 fn strip_code_fence(raw: &str) -> &str {
@@ -203,11 +180,10 @@ pub fn sanitize_card_html(raw: &str) -> Result<String, &'static str> {
     // Strip every URL-bearing attribute (href/src/action/...). Anchors without
     // href remain harmless; interactive cards use inline JS.
     html = RE_URL_ATTR.replace_all(&html, "").into_owned();
-    // Event handler attributes are kept only when they pass the same forbidden
-    // API checks as inline scripts.
-    html = RE_EVENT_ATTR
-        .replace_all(&html, clean_event_attr)
-        .into_owned();
+    // Event handler attributes are always stripped (entity-encoding makes
+    // regex inspection of attribute JS unsafe); inline <script> remains the
+    // interaction mechanism.
+    html = RE_EVENT_ATTR.replace_all(&html, "").into_owned();
 
     // CSS: drop imports, external url(), expression(), behavior bindings.
     html = RE_CSS_IMPORT.replace_all(&html, "").into_owned();
@@ -553,14 +529,36 @@ mod tests {
     }
 
     #[test]
-    fn event_handlers_are_checked_like_scripts() {
+    fn event_handlers_are_stripped_but_safe_scripts_survive() {
+        // Inline handlers are stripped even when harmless (entity encoding
+        // makes attribute JS inspection unsafe).
         let safe =
             sanitize_card_html(r#"<button onclick="this.classList.toggle('a')">点</button>"#)
                 .unwrap();
-        assert!(safe.contains("onclick"));
-        let dirty =
-            sanitize_card_html(r#"<button onclick="fetch('https://x')">点</button>"#).unwrap();
-        assert!(!dirty.contains("onclick"));
-        assert!(!dirty.contains("fetch"));
+        assert!(!safe.contains("onclick"));
+        assert!(safe.contains("<button"));
+        let encoded =
+            sanitize_card_html(r#"<div onclick="window&#46;parent&#46;alert(1)">x</div>"#).unwrap();
+        assert!(!encoded.contains("onclick"));
+        // Safe inline script interactions remain available.
+        let script = sanitize_card_html(
+            r#"<div class="x">hi</div><script>const b=document.querySelector('.x'); b.addEventListener('click', ()=>b.classList.toggle('on'));</script>"#,
+        )
+        .unwrap();
+        assert!(script.contains("<script>"));
+        assert!(script.contains("querySelector"));
+        // Bracket/string access to host objects is rejected too.
+        for bad in [
+            r#"<div>x</div><script>window['parent'].postMessage('x','*')</script>"#,
+            r#"<div>x</div><script>window.parent.alert(1)</script>"#,
+            r#"<div>x</div><script>setTimeout('alert(1)', 10)</script>"#,
+            r#"<div>x</div><script>location.href='//evil.example'</script>"#,
+        ] {
+            let clean = sanitize_card_html(bad).unwrap();
+            assert!(
+                !clean.contains("<script>"),
+                "script must be removed: {clean}"
+            );
+        }
     }
 }

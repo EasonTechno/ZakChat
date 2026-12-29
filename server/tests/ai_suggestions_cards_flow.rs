@@ -18,7 +18,7 @@ fn batch_cards(tag: &str) -> String {
             },
             {
                 "id": "mood",
-                "html": format!("<section>{tag} 今日也要开心</section><button onclick=\"this.classList.toggle('on')\">点我</button>"),
+                "html": format!("<section>{tag} 今日也要开心</section><button class=\"mood-btn\">点我</button><script>document.querySelector('.mood-btn').addEventListener('click', function(){{this.classList.toggle('on')}})</script>"),
                 "height": 160
             },
             {
@@ -105,8 +105,10 @@ async fn cards_generation_sanitization_cache_refresh_replace_and_legacy_compat()
     assert!(focus_html.contains("classList.add('ready')"));
     assert_eq!(cards[0]["height"], 800);
     let mood_html = cards[1]["html"].as_str().unwrap();
-    assert!(mood_html.contains("onclick=\"this.classList.toggle('on')\""));
+    assert!(!mood_html.contains("onclick="));
     assert!(mood_html.contains("<button"));
+    assert!(mood_html.contains("<script>"));
+    assert!(mood_html.contains("addEventListener"));
     assert_eq!(cards[1]["height"], 160);
     assert_eq!(first.body["items"].as_array().unwrap().len(), 3);
     assert!(!first.body.to_string().contains(secret_key));

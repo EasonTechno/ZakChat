@@ -1,5 +1,13 @@
 package com.zakchat.android.ui.screens
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -15,9 +23,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -34,18 +44,31 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.zakchat.android.BuildConfig
 import com.zakchat.android.data.model.Appearance
 import com.zakchat.android.data.remote.ApiException
 import com.zakchat.android.data.repository.SyncStatus
+import com.zakchat.android.platform.ChatBackgrounds
+import com.zakchat.android.platform.FontSizeOption
+import com.zakchat.android.platform.UiPreferences
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
 import com.zakchat.android.ui.glue.LocalToast
 import com.zakchat.android.ui.glue.Routes
 import com.zakchat.android.ui.glue.formatBytes
 import com.zakchat.android.ui.glue.hostOf
+import com.zakchat.android.ui.settings.ChatBackgroundPreview
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.launch
 import ui.feice.mochi.basic.MochiAvatar
 import ui.feice.mochi.basic.MochiButton
@@ -53,6 +76,7 @@ import ui.feice.mochi.basic.MochiButtonStyle
 import ui.feice.mochi.basic.MochiListTextFieldRow
 import ui.feice.mochi.basic.MochiLoadingButton
 import ui.feice.mochi.basic.MochiMiniature
+import ui.feice.mochi.basic.MochiSegmentedControl
 import ui.feice.mochi.basic.MochiSelectionCheck
 import ui.feice.mochi.basic.MochiSelectFrame
 import ui.feice.mochi.basic.MochiSwitch
@@ -76,9 +100,16 @@ import ui.feice.mochi.utils.MochiPrerendered
 @Composable
 fun AppearanceScreen() {
     val graph = LocalGraph.current
-    val nav = LocalNav.current
+    val context = LocalContext.current
     val settings by graph.settings.settings.collectAsState()
     val systemDark = isSystemInDarkTheme()
+    val uiPreferences = remember { UiPreferences.of(context) }
+    val uiState by uiPreferences.state.collectAsState()
+    val darkMode = when (settings.appearance) {
+        Appearance.System -> systemDark
+        Appearance.Light -> false
+        Appearance.Dark -> true
+    }
 
     MochiLazyCompactTitleScaffold(
         title = "外观",
@@ -156,6 +187,78 @@ fun AppearanceScreen() {
                 )
             }
         }
+        item(key = "appearance-font") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "字体大小",
+                    style = MochiTheme.textStyles.subhead,
+                    color = MochiTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(start = 4.dp, top = 6.dp),
+                )
+                MochiSegmentedControl(
+                    selectedIndex = FontSizeOption.entries.indexOf(uiState.fontSize),
+                    onSelect = { index ->
+                        FontSizeOption.entries.getOrNull(index)?.let { uiPreferences.setFontSize(it) }
+                    },
+                    items = FontSizeOption.entries.map { it.label }.toImmutableList(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                MochiListSection {
+                    MochiListRow(
+                        title = "收到的消息",
+                        subtitle = "你好，欢迎使用 ZakChat",
+                        value = "12:30",
+                        leading = { MochiLucideIcon("message-circle") },
+                    )
+                }
+            }
+        }
+        item(key = "appearance-chat-background") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "聊天背景",
+                    style = MochiTheme.textStyles.subhead,
+                    color = MochiTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(start = 4.dp, top = 6.dp),
+                )
+                ChatBackgrounds.options.chunked(4).forEach { rowOptions ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        rowOptions.forEach { option ->
+                            val selected = uiState.chatBackground == option.id
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                MochiSelectFrame(
+                                    selected = selected,
+                                    onClick = { uiPreferences.setChatBackground(option.id) },
+                                    modifier = Modifier.fillMaxWidth().aspectRatio(0.78f),
+                                    cornerRadius = 18.dp,
+                                ) {
+                                    ChatBackgroundPreview(
+                                        option = option,
+                                        dark = darkMode,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
+                                Text(
+                                    text = option.label,
+                                    style = MochiTheme.textStyles.footnote,
+                                    color = if (selected) MochiTheme.colorScheme.primary else MochiTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                                MochiSelectionCheck(selected = selected)
+                            }
+                        }
+                        repeat(4 - rowOptions.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                }
+            }
+        }
         item(key = "appearance-material") {
             MochiListSection(header = "材质", footer = "默认开启 AGSL 液态玻璃（MochiGlassDefaults.Regular + MochiScrollEdge.Default，API 33+ 硬件 GPU）；模拟器 / 软件 GPU 运行时自动回退为实色，真机保持液态玻璃。") {
                 MochiListRow(
@@ -228,14 +331,69 @@ private fun AppearancePreviewContent() {
 @Composable
 fun NotificationsScreen() {
     val graph = LocalGraph.current
+    val context = LocalContext.current
     val settings by graph.settings.settings.collectAsState()
+    val uiPreferences = remember { UiPreferences.of(context) }
+    val uiState by uiPreferences.state.collectAsState()
+    var resumeTick by remember { mutableIntStateOf(0) }
+    val lifecycleOwner = context as? androidx.lifecycle.LifecycleOwner
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) resumeTick += 1
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+    }
+    val runtimePermissionGranted = remember(resumeTick) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+    val notificationsEnabled = remember(resumeTick) { NotificationManagerCompat.from(context).areNotificationsEnabled() }
+    val canNotify = runtimePermissionGranted && notificationsEnabled
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
+        resumeTick += 1
+        uiPreferences.markNotificationPrompted()
+    }
 
     MochiLazyCompactTitleScaffold(
         title = "通知",
         navigationIcon = { MochiBackButton() },
     ) {
+        item(key = "notify-permission") {
+            MochiListSection(header = "通知权限") {
+                MochiListRow(
+                    title = "系统通知",
+                    subtitle = when {
+                        !notificationsEnabled -> "已在系统设置中关闭"
+                        Build.VERSION.SDK_INT >= 33 && !runtimePermissionGranted -> "未授予通知权限"
+                        else -> "已允许发送新消息通知"
+                    },
+                    value = if (canNotify) "已开启" else "未开启",
+                    leading = { MochiLucideIcon(if (canNotify) "bell" else "bell-off") },
+                )
+            }
+        }
+        if (!canNotify) {
+            item(key = "notify-permission-actions") {
+                MochiListSection {
+                    if (Build.VERSION.SDK_INT >= 33 && !runtimePermissionGranted) {
+                        MochiListButton(
+                            text = "允许通知",
+                            onClick = { permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
+                        )
+                    }
+                    MochiListButton(
+                        text = "系统通知设置",
+                        onClick = { openAppNotificationSettings(context) },
+                    )
+                }
+            }
+        }
         item(key = "notify-messages") {
-            MochiListSection(header = "消息通知", footer = "本地设置，接入服务端推送后生效。") {
+            MochiListSection(header = "消息通知") {
                 MochiListRow(
                     title = "新消息通知",
                     subtitle = "收到新消息时提醒",
@@ -273,6 +431,19 @@ fun NotificationsScreen() {
                         )
                     },
                 )
+                MochiListRow(
+                    title = "锁屏显示消息内容",
+                    subtitle = "关闭后锁屏仅显示通用新消息提示",
+                    leading = { MochiLucideIcon("eye-off") },
+                    enabled = settings.notifyMessages,
+                    trailing = {
+                        MochiSwitch(
+                            checked = uiState.lockScreenContent,
+                            onCheckedChange = { uiPreferences.setLockScreenContent(it) },
+                            enabled = settings.notifyMessages,
+                        )
+                    },
+                )
             }
         }
         item(key = "notify-groups") {
@@ -290,12 +461,22 @@ fun NotificationsScreen() {
                 )
             }
         }
-        item(key = "notify-note") {
-            MochiListSection {
-                MochiListRow(title = "系统通知权限", subtitle = "通知权限将在接入推送时通过系统弹窗申请", leading = { MochiLucideIcon("shield") })
-            }
+    }
+}
+
+private fun openAppNotificationSettings(context: android.content.Context) {
+    val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    } else {
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:${context.packageName}")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
+    runCatching { context.startActivity(intent) }
 }
 
 @Composable

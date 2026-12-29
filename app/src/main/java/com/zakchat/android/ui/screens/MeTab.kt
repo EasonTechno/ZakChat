@@ -32,6 +32,7 @@ import com.zakchat.android.ui.glue.MochiAvatarFor
 import com.zakchat.android.ui.glue.Routes
 import com.zakchat.android.ui.glue.formatBytes
 import com.zakchat.android.ui.glue.hostOf
+import com.zakchat.android.ui.settings.SettingsRoutes
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import ui.feice.mochi.basic.MochiBarIconButton
@@ -297,7 +298,7 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                 )
                 MochiListRow(
                     title = "外观",
-                    subtitle = "深浅色、系统壁纸配色与种子色",
+                    subtitle = "深浅色、字体大小、聊天背景与主题色",
                     value = settings.appearance.label,
                     leading = { MochiLucideIcon("palette") },
                     chevron = true,
@@ -305,7 +306,7 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                 )
                 MochiListRow(
                     title = "通知",
-                    subtitle = "消息提醒、声音与群聊免打扰",
+                    subtitle = "消息提醒、权限、声音与群聊免打扰",
                     value = if (settings.notifyMessages) "已开启" else "已关闭",
                     leading = { MochiLucideIcon("bell") },
                     chevron = true,
@@ -357,6 +358,13 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
         }
         item(key = "me-account") {
             MochiListSection(header = "账号", footer = "退出登录会清空本账号的本地缓存与媒体文件，并停止同步与实时连接。") {
+                MochiListRow(
+                    title = "账号安全",
+                    subtitle = "设备管理、修改密码与注销账号",
+                    leading = { MochiLucideIcon("shield") },
+                    chevron = true,
+                    onClick = { nav.push(SettingsRoutes.ACCOUNT_SECURITY) },
+                )
                 MochiListRow(
                     title = "邮箱",
                     value = profile.email.ifBlank { "旧版本地账号" },

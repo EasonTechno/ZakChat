@@ -3322,7 +3322,7 @@ components:
           enum: [admin, member, owner]
           description: 'owner 仅可由当前 owner 转让；admin/member 仅 owner 可设置'
         group_nickname: {type: [string, 'null'], maxLength: 32}
-        muted_until: {type: [string, 'null'], format: date-time}
+        muted_until: {type: [string, 'null'], format: date-time, description: '设置禁言截止时间（owner/admin 可操作）；显式 null 解除禁言；被禁言成员的普通发送/代发/虚拟联系人 AI 回复均按 OD-08 拦截（403 muted 或 trigger skipped muted）'}
 
     # ───────────── Moments ─────────────
     MomentMediaInput:

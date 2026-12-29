@@ -44,7 +44,7 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
   - `POST /api/v1/virtual-contacts/{contact_id}/impersonate` 支持群会话与 `text/image/file`（`image/file` 使用创建者上传完成的 `chat_image`/`chat_file` 附件）；`sender_id=contact_id`、`source="impersonation"`、`actor_id=创建者`、`group_id=群 id`、`meta.impersonated_by=创建者`，群成员通过正常消息列表/同步可见并可下载附件。
   - 权限：仅创建者可调用（非创建者 403 `not_virtual_owner`）；虚拟联系人须为会话活跃成员；**群聊时创建者（调用者）也必须是该群活跃成员**（双方在群），否则 403 `not_in_conversation`。直连 POV 会话（创建者非成员）仍允许代发。请求/响应字段无新增。
 - **文案中性化**：普通聊天系统消息与服务端面向用户的错误文案不再出现「虚拟联系人」字样（改为「该账号」「角色创建者」「角色账号」等中性表述；错误码 `not_virtual_owner` / `virtual_contact_deleted` 等契约保持不变）。
-- **新增环境变量**：`AI_SUGGESTIONS_RATE_LIMIT_PER_MIN`（默认 10，0 关闭；每用户 60s 窗口，缓存命中不计）。
+- **新增环境变量 / 部署要点**：`AI_SUGGESTIONS_RATE_LIMIT_PER_MIN`（默认 10，0 关闭；每用户 60s 窗口，缓存命中不计）；`worker.env` 需配置 `S3_INTERNAL_ENDPOINT=http://minio:9000`（生产 worker 仅在内网网络，AI 附件服务端上传走内部 MinIO 端点；与 `api.env` 一致）。
 - **测试**：`ai_suggestions_cards_flow.rs`（3 张卡生成与脏 HTML 清洗/外链/iframe/script/parent/height 截断/id 归一化、legacy items 回退、缓存、refresh 不同批次、replace 单卡保留其他卡、无 key 降级、全非法重试降级、429 限流/Retry-After、参数校验、旧 items 兼容）；`services/ai_cards.rs` 单测（清洗/超限/事件属性/单卡替换）；`vc_media_flow.rs`（BYOK 结构化输出发送工作区图片/文件并可下载、`workspace_send_file` 内部工具端点、tool_result 事件附件、越界路径清理）；`impersonation_group_media_flow.rs`（群聊代发 text/image/file、群成员可见与下载、非创建者/创建者离群 403、私聊 POV 仍可用）；公网冒烟 `scripts/smoke_prod_018.py`。
 
 ## 0.1.7（BYOK 配置修复 + 头像稳定加载 + 代发/AI 记忆来源区分）

@@ -481,25 +481,13 @@ impl WorkspaceStore {
         offset: u64,
         length: Option<u64>,
     ) -> WorkspaceResult<Value> {
-        let (_root, rel, full) = self.resolve(contact_id, raw_path, false)?;
-        let meta = fs::symlink_metadata(&full).map_err(|_| {
-            WorkspaceError::new("not_found", format!("file `{raw_path}` not found"))
-        })?;
-        if meta.is_dir() {
-            return Err(WorkspaceError::new("is_directory", "path is a directory"));
-        }
-        if !meta.is_file() {
-            return Err(WorkspaceError::new(
-                "not_a_file",
-                "path is not a regular file",
-            ));
-        }
+        let (root, rel, _full) = self.resolve(contact_id, raw_path, false)?;
+        let (mut file, meta) = open_beneath_entry(&root, &rel, false)?;
         let size = meta.len();
         let max = self.settings.max_read_bytes as u64;
         let want = length.unwrap_or(max).min(max);
         let start = offset.min(size);
         let to_read = want.min(size - start);
-        let mut file = fs::File::open(&full).map_err(|e| WorkspaceError::io("open file", e))?;
         file.seek(SeekFrom::Start(start))
             .map_err(|e| WorkspaceError::io("seek file", e))?;
         let mut buf = vec![0u8; to_read as usize];
@@ -638,26 +626,18 @@ impl WorkspaceStore {
                 "`old` must not be empty",
             ));
         }
-        let (_root, rel, full) = self.resolve(contact_id, raw_path, false)?;
-        let meta = fs::symlink_metadata(&full).map_err(|_| {
-            WorkspaceError::new("not_found", format!("file `{raw_path}` not found"))
-        })?;
-        if meta.is_dir() {
-            return Err(WorkspaceError::new("is_directory", "path is a directory"));
-        }
-        if !meta.is_file() {
-            return Err(WorkspaceError::new(
-                "not_a_file",
-                "path is not a regular file",
-            ));
-        }
+        let (root, rel, full) = self.resolve(contact_id, raw_path, false)?;
+        let (mut file, meta) = open_beneath_entry(&root, &rel, false)?;
         if meta.len() > self.settings.max_file_bytes {
             return Err(WorkspaceError::new(
                 "too_large",
                 "file exceeds the edit size limit",
             ));
         }
-        let content = fs::read_to_string(&full).map_err(|_| {
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw)
+            .map_err(|e| WorkspaceError::io("read file", e))?;
+        let content = String::from_utf8(raw).map_err(|_| {
             WorkspaceError::new(
                 "binary_file",
                 "workspace_edit supports UTF-8 text files only",
@@ -887,10 +867,8 @@ impl WorkspaceStore {
                     continue;
                 }
             }
-            let file_full = root.join(&file_rel);
-            let meta = match fs::symlink_metadata(&file_full) {
-                Ok(m) if m.is_file() && !m.file_type().is_symlink() => m,
-                _ => continue,
+            let Ok((mut file, meta)) = open_beneath_entry(&root, &file_rel, false) else {
+                continue;
             };
             if meta.len() > self.settings.max_search_file_bytes {
                 continue;
@@ -900,9 +878,18 @@ impl WorkspaceStore {
                 break;
             }
             scanned_bytes += meta.len();
-            let Ok(bytes) = fs::read(&file_full) else {
+            let limit = self.settings.max_search_file_bytes.saturating_add(1);
+            let mut bytes = Vec::new();
+            if std::io::Read::by_ref(&mut file)
+                .take(limit)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
                 continue;
-            };
+            }
+            if bytes.len() as u64 > self.settings.max_search_file_bytes {
+                continue;
+            }
             if bytes.contains(&0) {
                 continue;
             }
@@ -934,16 +921,8 @@ impl WorkspaceStore {
     }
 
     fn op_stat(&self, contact_id: Uuid, raw_path: &str) -> WorkspaceResult<Value> {
-        let (_root, rel, full) = self.resolve(contact_id, raw_path, true)?;
-        let meta = fs::symlink_metadata(&full).map_err(|_| {
-            WorkspaceError::new("not_found", format!("path `{raw_path}` not found"))
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(WorkspaceError::new(
-                "path_escape",
-                "symbolic links are not allowed inside the workspace",
-            ));
-        }
+        let (root, rel, full) = self.resolve(contact_id, raw_path, true)?;
+        let (mut file, meta) = open_beneath_entry(&root, &rel, true)?;
         let kind = if meta.is_dir() {
             "dir"
         } else if meta.is_file() {
@@ -958,7 +937,6 @@ impl WorkspaceStore {
             "modified_at": system_time_to_rfc3339(meta.modified().ok()),
         });
         if meta.is_file() {
-            let mut file = fs::File::open(&full).map_err(|e| WorkspaceError::io("open file", e))?;
             let mut hasher = Sha256::new();
             let mut buf = [0u8; 64 * 1024];
             loop {
@@ -991,19 +969,8 @@ impl WorkspaceStore {
     pub fn read_file(&self, contact_id: Uuid, raw_path: &str) -> WorkspaceResult<WorkspaceFile> {
         let lock = self.lock_for(contact_id);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (_root, rel, full) = self.resolve(contact_id, raw_path, false)?;
-        let meta = fs::symlink_metadata(&full).map_err(|_| {
-            WorkspaceError::new("not_found", format!("file `{raw_path}` not found"))
-        })?;
-        if meta.is_dir() {
-            return Err(WorkspaceError::new("is_directory", "path is a directory"));
-        }
-        if !meta.is_file() {
-            return Err(WorkspaceError::new(
-                "not_a_file",
-                "path is not a regular file",
-            ));
-        }
+        let (root, rel, _full) = self.resolve(contact_id, raw_path, false)?;
+        let (mut file, meta) = open_beneath_entry(&root, &rel, false)?;
         if meta.len() > self.settings.max_file_bytes {
             return Err(WorkspaceError::new(
                 "too_large",
@@ -1014,7 +981,21 @@ impl WorkspaceStore {
                 ),
             ));
         }
-        let bytes = fs::read(&full).map_err(|e| WorkspaceError::io("read file", e))?;
+        let mut bytes = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take(self.settings.max_file_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| WorkspaceError::io("read file", e))?;
+        if bytes.len() as u64 > self.settings.max_file_bytes {
+            return Err(WorkspaceError::new(
+                "too_large",
+                format!(
+                    "file is {} bytes (download limit {} bytes)",
+                    bytes.len(),
+                    self.settings.max_file_bytes
+                ),
+            ));
+        }
         Ok(WorkspaceFile {
             path: rel,
             size: meta.len(),
@@ -1334,6 +1315,143 @@ pub fn normalize_rel_path(raw: &str) -> WorkspaceResult<String> {
         return Err(WorkspaceError::new("invalid_path", "path is too deep"));
     }
     Ok(parts.join("/"))
+}
+
+/// Opens a workspace entry by walking components with `openat(..., O_NOFOLLOW)`
+/// relative to an already-open parent directory fd. This closes symlink TOCTOU
+/// races (an attacker swapping a directory for a symlink makes `openat` fail
+/// with `ELOOP` instead of following it). Returns the opened fd + `fstat`
+/// metadata; when `allow_dir` is false only regular files are accepted.
+#[cfg(unix)]
+fn open_beneath_entry(
+    root: &Path,
+    rel: &str,
+    allow_dir: bool,
+) -> WorkspaceResult<(fs::File, fs::Metadata)> {
+    use std::ffi::CString;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let root_meta =
+        fs::symlink_metadata(root).map_err(|e| WorkspaceError::io("stat workspace root", e))?;
+    if root_meta.file_type().is_symlink() {
+        return Err(WorkspaceError::new(
+            "path_escape",
+            "symbolic links are not allowed inside the workspace",
+        ));
+    }
+    let root_file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                WorkspaceError::new(
+                    "path_escape",
+                    "symbolic links are not allowed inside the workspace",
+                )
+            } else {
+                WorkspaceError::io("open workspace root", e)
+            }
+        })?;
+    if rel.is_empty() {
+        if allow_dir {
+            let meta = root_file
+                .metadata()
+                .map_err(|e| WorkspaceError::io("stat workspace root", e))?;
+            return Ok((root_file, meta));
+        }
+        return Err(WorkspaceError::new(
+            "invalid_path",
+            "a file path inside the workspace is required",
+        ));
+    }
+    let comps: Vec<&str> = rel.split('/').collect();
+    let mut dir = root_file;
+    for (idx, comp) in comps.iter().enumerate() {
+        let cstr = CString::new(*comp)
+            .map_err(|_| WorkspaceError::new("invalid_path", "path contains NUL"))?;
+        let last = idx + 1 == comps.len();
+        let flags = if last {
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK
+        } else {
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW
+        };
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), cstr.as_ptr(), flags) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(match err.raw_os_error() {
+                Some(libc::ELOOP) => WorkspaceError::new(
+                    "path_escape",
+                    "symbolic links are not allowed inside the workspace",
+                ),
+                Some(libc::ENOENT) => {
+                    WorkspaceError::new("not_found", format!("file `{rel}` not found"))
+                }
+                Some(libc::ENOTDIR) => {
+                    WorkspaceError::new("not_a_directory", "path component is not a directory")
+                }
+                _ => WorkspaceError::io("open workspace entry", err),
+            });
+        }
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        if last {
+            let meta = file
+                .metadata()
+                .map_err(|e| WorkspaceError::io("stat workspace entry", e))?;
+            if meta.is_dir() {
+                if allow_dir {
+                    return Ok((file, meta));
+                }
+                return Err(WorkspaceError::new("is_directory", "path is a directory"));
+            }
+            if !meta.file_type().is_file() {
+                return Err(WorkspaceError::new(
+                    "not_a_file",
+                    "path is not a regular file",
+                ));
+            }
+            return Ok((file, meta));
+        }
+        dir = file;
+    }
+    Err(WorkspaceError::new(
+        "invalid_path",
+        "a file path inside the workspace is required",
+    ))
+}
+
+#[cfg(not(unix))]
+fn open_beneath_entry(
+    root: &Path,
+    rel: &str,
+    allow_dir: bool,
+) -> WorkspaceResult<(fs::File, fs::Metadata)> {
+    let full = if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    let meta = fs::symlink_metadata(&full)
+        .map_err(|_| WorkspaceError::new("not_found", format!("file `{rel}` not found")))?;
+    if meta.file_type().is_symlink() {
+        return Err(WorkspaceError::new(
+            "path_escape",
+            "symbolic links are not allowed inside the workspace",
+        ));
+    }
+    if meta.is_dir() {
+        if !allow_dir {
+            return Err(WorkspaceError::new("is_directory", "path is a directory"));
+        }
+    } else if !meta.is_file() {
+        return Err(WorkspaceError::new(
+            "not_a_file",
+            "path is not a regular file",
+        ));
+    }
+    let file = fs::File::open(&full).map_err(|e| WorkspaceError::io("open file", e))?;
+    Ok((file, meta))
 }
 
 fn check_no_symlinks(root: &Path, rel: &str) -> WorkspaceResult<()> {

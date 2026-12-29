@@ -1,39 +1,78 @@
-//! Free-form AI suggestion cards: strict server-side sanitization + parsing.
+//! Structured AI suggestion cards: validation + parsing.
 //!
-//! The model is allowed to author small self-contained HTML fragments (inline
-//! CSS/JS, micro-interactions) rendered by the client in a sandboxed WebView.
-//! This module is the security boundary:
+//! Owner decision (2026-12-29): AI suggestions are **structured, simple
+//! suggestions rendered by the client with native Compose + Mochi components**
+//! (one card = one suggestion). The server never asks the model for HTML/CSS/
+//! JS/SVG and never returns AI-authored markup, so there is no HTML sanitizer
+//! attack surface (the earlier free-form HTML card path was removed entirely).
 //!
-//! - size: raw <= 64 KiB, sanitized <= 12 KiB; oversized cards are rejected;
-//! - no external resources/URLs: `<script src>`, `<iframe>/<object>/<embed>/
-//!   <link>/<base>/<meta>/<form>/...`, `src`/`href`/`srcset`/`srcdoc` attrs,
-//!   CSS `@import`/`url(http...)`, `http(s)://` URLs are stripped or rejected;
-//! - inline `<script>` is allowed for card interactions, but any script block
-//!   using `window.parent`/`window.top`/`parent.`/`document.cookie`/storage/
-//!   network APIs (`fetch`, `XMLHttpRequest`, `WebSocket`, ...)/`eval`/
-//!   `import`/`postMessage`/navigation is removed; other inline handlers are
-//!   checked with the same rules;
-//! - `id` is normalized to `[a-z0-9][a-z0-9_-]{0,63}` and deduplicated;
-//! - `height` is clamped to 64..=800 if present.
-//!
-//! Malformed output never becomes a broken card: invalid cards are skipped,
-//! and if every card is rejected we fall back to legacy `items` (or None so
-//! the caller retries / degrades safely without fabricating content).
+//! The parser is still defensive: it validates/clamps `id`, `title`, `body`,
+//! `icon`, `accent` and `action.route`, drops invalid cards, keeps legacy
+//! `items` compatibility, and returns `None` when nothing valid remains so the
+//! caller retries / degrades without fabricating content.
 
-use std::sync::LazyLock;
-
-use regex::Regex;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::models::ai::{SuggestionCard, SuggestionItem};
+use crate::models::ai::{SuggestionAction, SuggestionCard, SuggestionItem};
 use crate::models::persona;
 
-pub const MAX_CARD_HTML_BYTES: usize = 12 * 1024;
-pub const MAX_CARD_RAW_BYTES: usize = 64 * 1024;
 pub const MAX_CARDS: usize = 5;
 pub const MAX_ITEMS: usize = 3;
-pub const MIN_CARD_HEIGHT: u32 = 64;
-pub const MAX_CARD_HEIGHT: u32 = 800;
+pub const MAX_TITLE_CHARS: usize = 30;
+pub const MAX_BODY_CHARS: usize = 160;
+pub const MAX_ID_CHARS: usize = 64;
+pub const MAX_ICON_CHARS: usize = 32;
+pub const MAX_ACTION_LABEL_CHARS: usize = 20;
+
+/// Accent tokens the client maps to theme colors; unknown values are dropped.
+pub const ALLOWED_ACCENTS: &[&str] = &["accent", "accent2", "neutral"];
+
+/// Client allow-listed routes / actions for card CTA buttons.
+pub const ALLOWED_ROUTES: &[&str] = &[
+    "open_chats",
+    "chats",
+    "zk://chats",
+    "zk://chat",
+    "zk://messages",
+    "zk://home/chats",
+    "open_contacts",
+    "contacts",
+    "zk://contacts",
+    "zk://home/contacts",
+    "open_moments",
+    "moments",
+    "zk://moments",
+    "zk://home/moments",
+    "open_me",
+    "me",
+    "zk://me",
+    "zk://profile",
+    "zk://home/me",
+    "compose_moment",
+    "new_moment",
+    "zk://moments/compose",
+    "zk://compose",
+    "open_ai_settings",
+    "ai_settings",
+    "zk://settings/ai",
+    "open_notifications",
+    "notifications",
+    "zk://settings/notifications",
+    "open_appearance",
+    "appearance",
+    "zk://settings/appearance",
+    "open_about",
+    "about",
+    "zk://settings/about",
+    "open_storage",
+    "storage",
+    "zk://settings/storage",
+    "refresh_suggestions",
+    "refresh",
+    "zk://refresh",
+    "zk://suggestions/refresh",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedSuggestions {
@@ -41,196 +80,37 @@ pub struct ParsedSuggestions {
     pub items: Vec<SuggestionItem>,
 }
 
-fn re(pattern: &str) -> Regex {
-    Regex::new(pattern).expect("static regex")
-}
-
-static RE_COMMENT: LazyLock<Regex> = LazyLock::new(|| re(r"(?is)<!--.*?-->"));
-static RE_SCRIPT_SRC: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"(?is)<\s*script\b[^>]*\bsrc\s*=[^>]*>.*?<\s*/\s*script\s*>"#));
-static RE_SCRIPT_SRC_OPEN: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"(?is)<\s*script\b[^>]*\bsrc\s*=[^>]*/?>"#));
-static RE_SCRIPT_BLOCK: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?is)<\s*script\b([^>]*)>(.*?)<\s*/\s*script\s*>"));
-static RE_SCRIPT_TAG: LazyLock<Regex> = LazyLock::new(|| re(r"(?is)<\s*/?\s*script\b[^>]*>"));
-// Elements that can embed documents, auto-load resources, submit forms or
-// inject meta refresh/base URLs. All opening/closing tags are stripped.
-static RE_DANGEROUS_TAG: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r"(?is)<\s*/?\s*(iframe|frame|frameset|object|embed|applet|base|link|meta|form|input|textarea|select|option|video|audio|source|track|param|portal|template|noscript)\b[^>]*>",
-    )
-});
-static RE_IMG_TAG: LazyLock<Regex> = LazyLock::new(|| re(r"(?is)<\s*img\b[^>]*>"));
-static RE_URL_ATTR: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r#"(?is)\s+(?:xlink:href|href|src|srcset|srcdoc|action|formaction|poster|background|data)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#,
-    )
-});
-// Inline event handler attributes (`onclick=...`) are removed entirely: HTML
-// attribute values decode character references (e.g. `&#46;`), so pattern
-// checking them is bypassable. Inline `<script>` blocks handle interactions.
-static RE_EVENT_ATTR: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"(?is)\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#));
-static RE_CSS_IMPORT: LazyLock<Regex> = LazyLock::new(|| re(r"(?is)@import\b[^;]*;?"));
-static RE_CSS_URL: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"(?is)url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\)"#));
-static RE_CSS_EXPRESSION: LazyLock<Regex> = LazyLock::new(|| re(r"(?is)expression\s*\([^)]*\)"));
-static RE_CSS_BINDING: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"(?is)(?:behavior|-moz-binding)\s*:\s*[^;}"']+;?"#));
-static RE_EXTERNAL_URL: LazyLock<Regex> = LazyLock::new(|| re(r#"(?is)https?://[^\s"'<>)]+"#));
-static RE_HTML_TAG: LazyLock<Regex> = LazyLock::new(|| re(r"(?is)<[a-z][a-z0-9-]*(\s|>|/)"));
-static RE_STYLE_BLOCK: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?is)<\s*style\b[^>]*>.*?<\s*/\s*style\s*>"));
-static RE_ANY_TAG: LazyLock<Regex> = LazyLock::new(|| re(r"(?is)<[^>]+>"));
-static RE_SRC_ATTR: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\bsrc\s*="));
-
-// Forbidden API access inside inline scripts / event handlers.
-static RE_SCRIPT_FORBIDDEN: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    [
-        // Bare host/global identifiers catch bracket access such as
-        // `window['parent']` and entity/string payloads.
-        r"(?i)\b(?:window|self|parent|top|opener|frames|frameElement|defaultView|contentWindow|globalThis|location)\b",
-        r"(?i)\bdocument\s*\.\s*(?:cookie|write|writeln|domain|location|defaultView)\b",
-        r"(?i)\b(?:fetch|eval|import|XMLHttpRequest|WebSocket|EventSource|Worker|SharedWorker|setTimeout|setInterval)\b",
-        r"\bFunction\s*\(",
-        r"(?i)\b(?:localStorage|sessionStorage|indexedDB|clipboard|postMessage|sendBeacon)\b",
-        r"(?i)\bnavigator\s*\.",
-        r"(?i)javascript\s*:",
-        r"(?i)srcdoc\s*=",
-        r"(?i)<\s*iframe\b",
-        r"(?i)https?://",
-        r"(?i)(?:^|[^:])//[a-z0-9.-]+\.[a-z]{2,}",
-    ]
-    .iter()
-    .map(|p| re(p))
-    .collect()
-});
-
-fn forbidden_in_code(code: &str) -> bool {
-    RE_SCRIPT_FORBIDDEN.iter().any(|r| r.is_match(code))
-}
-
-fn sanitize_script_block(caps: &regex::Captures<'_>) -> Option<String> {
-    let attrs = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-    let body = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-    // Opening tags with src (or odd embedding attrs) are already removed, but
-    // keep this guard in case of unusual casing/nesting.
-    if RE_SRC_ATTR.is_match(attrs) || forbidden_in_code(attrs) || forbidden_in_code(body) {
-        return None;
-    }
-    Some(body.to_string())
-}
-
-fn sanitize_css_url(_caps: &regex::Captures<'_>) -> String {
-    // All CSS url(...) references are dropped: external resources are
-    // forbidden, and CSS escape sequences make allow-listing fragile.
-    "none".to_string()
-}
-
-fn strip_code_fence(raw: &str) -> &str {
-    let t = raw.trim();
-    if let Some(rest) = t.strip_prefix("```") {
-        let rest = match rest.find('\n') {
-            Some(idx) => &rest[idx + 1..],
-            None => rest,
+fn clean_text(raw: &str, max_chars: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut last_space = false;
+    for ch in raw.trim().chars() {
+        let c = if ch == '\u{0}' || ch.is_control() {
+            ' '
+        } else {
+            ch
         };
-        return rest.trim().trim_end_matches("```").trim();
-    }
-    t
-}
-
-/// Sanitizes one card HTML fragment. Returns the cleaned HTML or a short
-/// rejection reason (used for unit tests / diagnostics; never leaked raw HTML).
-pub fn sanitize_card_html(raw: &str) -> Result<String, &'static str> {
-    let mut html = strip_code_fence(raw).to_string();
-    if html.is_empty() {
-        return Err("empty");
-    }
-    if html.len() > MAX_CARD_RAW_BYTES {
-        return Err("too_large");
-    }
-
-    html = RE_COMMENT.replace_all(&html, "").into_owned();
-
-    // Scripts: remove any script with src; sanitize inline script blocks; then
-    // drop any stray/unclosed script tags so raw JS cannot leak as markup.
-    html = RE_SCRIPT_SRC.replace_all(&html, "").into_owned();
-    html = RE_SCRIPT_SRC_OPEN.replace_all(&html, "").into_owned();
-    let mut kept_scripts: Vec<String> = Vec::new();
-    html = RE_SCRIPT_BLOCK
-        .replace_all(
-            &html,
-            |caps: &regex::Captures<'_>| match sanitize_script_block(caps) {
-                Some(body) => {
-                    let idx = kept_scripts.len();
-                    kept_scripts.push(body);
-                    format!("\u{1}ZKS{idx}\u{2}")
-                }
-                None => String::new(),
-            },
-        )
-        .into_owned();
-    html = RE_SCRIPT_TAG.replace_all(&html, "").into_owned();
-
-    // Remove dangerous elements and all img tags (no image URLs are allowed;
-    // cards should use emoji/CSS/inline SVG instead).
-    html = RE_DANGEROUS_TAG.replace_all(&html, "").into_owned();
-    html = RE_IMG_TAG.replace_all(&html, "").into_owned();
-
-    // Strip every URL-bearing attribute (href/src/action/...). Anchors without
-    // href remain harmless; interactive cards use inline JS.
-    html = RE_URL_ATTR.replace_all(&html, "").into_owned();
-    // Event handler attributes are always stripped (entity-encoding makes
-    // regex inspection of attribute JS unsafe); inline <script> remains the
-    // interaction mechanism.
-    html = RE_EVENT_ATTR.replace_all(&html, "").into_owned();
-
-    // CSS: drop imports, external url(), expression(), behavior bindings.
-    html = RE_CSS_IMPORT.replace_all(&html, "").into_owned();
-    html = RE_CSS_URL.replace_all(&html, sanitize_css_url).into_owned();
-    html = RE_CSS_EXPRESSION.replace_all(&html, "").into_owned();
-    html = RE_CSS_BINDING.replace_all(&html, "").into_owned();
-
-    // Remaining external URLs in visible text are removed as well.
-    html = RE_EXTERNAL_URL.replace_all(&html, "").into_owned();
-    // Restore sanitized inline scripts (bodies already passed forbidden-API
-    // checks); everything else around them has been cleaned.
-    for (idx, body) in kept_scripts.iter().enumerate() {
-        html = html.replace(
-            &format!("\u{1}ZKS{idx}\u{2}"),
-            &format!("<script>{body}</script>"),
-        );
-    }
-    html = html.trim().to_string();
-
-    if html.is_empty() || !RE_HTML_TAG.is_match(&html) {
-        return Err("not_html");
-    }
-    if html.len() > MAX_CARD_HTML_BYTES {
-        return Err("too_large");
-    }
-    // Defense in depth: final scan over the whole fragment for dangerous
-    // constructs that might have survived unusual markup.
-    let lower = html.to_ascii_lowercase();
-    for needle in [
-        "<iframe",
-        "<object",
-        "<embed",
-        "<script src",
-        "window.parent",
-        "window.top",
-        "document.cookie",
-        "javascript:",
-        "srcdoc",
-    ] {
-        if lower.contains(needle) {
-            return Err("forbidden_markup");
+        if c.is_whitespace() {
+            if !last_space && !out.is_empty() {
+                out.push(' ');
+            }
+            last_space = true;
+        } else {
+            out.push(c);
+            last_space = false;
+        }
+        if out.chars().count() >= max_chars {
+            break;
         }
     }
-    Ok(html)
+    let trimmed = out.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
 }
 
-fn normalize_id(raw: &str, used: &mut Vec<String>) -> Option<String> {
+fn normalize_id(raw: &str, used: &mut Vec<String>) -> String {
     let mut id = String::new();
     for ch in raw.trim().to_ascii_lowercase().chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
@@ -246,7 +126,7 @@ fn normalize_id(raw: &str, used: &mut Vec<String>) -> Option<String> {
     let mut id = if id.is_empty() {
         "card".to_string()
     } else {
-        id.chars().take(56).collect::<String>()
+        id.chars().take(MAX_ID_CHARS - 8).collect::<String>()
     };
     if !id
         .chars()
@@ -259,32 +139,122 @@ fn normalize_id(raw: &str, used: &mut Vec<String>) -> Option<String> {
     let base = id.clone();
     let mut suffix = 2;
     while used.contains(&id) {
-        id = format!("{}-{}", base.chars().take(50).collect::<String>(), suffix);
+        id = format!(
+            "{}-{suffix}",
+            base.chars().take(MAX_ID_CHARS - 8).collect::<String>()
+        );
         suffix += 1;
     }
     used.push(id.clone());
-    Some(id)
+    id
 }
 
-fn parse_height(value: &Value) -> Option<u32> {
-    let n = match value {
-        Value::Number(n) => n.as_f64()?,
-        Value::String(s) => s.trim().parse::<f64>().ok()?,
-        _ => return None,
-    };
-    if !n.is_finite() || n <= 0.0 {
+/// Icon: Lucide/Mochi kebab-case name (<= 32 ASCII chars) or a single emoji /
+/// short symbol (<= 4 non-control chars, no URL/HTML punctuation).
+pub fn sanitize_icon(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    if value.is_empty() {
         return None;
     }
-    Some((n.round() as u32).clamp(MIN_CARD_HEIGHT, MAX_CARD_HEIGHT))
+    if value
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | '&' | '"' | '\'' | '/' | '\\' | ';'))
+    {
+        return None;
+    }
+    if value.len() <= MAX_ICON_CHARS
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Some(value.to_ascii_lowercase());
+    }
+    if value.chars().count() <= 4 && !value.chars().any(|c| c.is_whitespace()) {
+        return Some(value.to_string());
+    }
+    None
 }
 
-fn sanitize_card_value(value: &Value, used_ids: &mut Vec<String>) -> Option<SuggestionCard> {
-    let html_raw = value.get("html").and_then(Value::as_str)?;
-    let html = sanitize_card_html(html_raw).ok()?;
-    let raw_id = value.get("id").and_then(Value::as_str).unwrap_or("");
-    let id = normalize_id(raw_id, used_ids)?;
-    let height = value.get("height").and_then(parse_height);
-    Some(SuggestionCard { id, html, height })
+pub fn sanitize_accent(raw: &str) -> Option<String> {
+    let v = raw.trim().to_ascii_lowercase();
+    let mapped = match v.as_str() {
+        "accent" | "primary" | "default" => "accent",
+        "accent2" | "accent-2" | "secondary" => "accent2",
+        "neutral" | "muted" | "surface" => "neutral",
+        _ => return None,
+    };
+    ALLOWED_ACCENTS
+        .contains(&mapped)
+        .then(|| mapped.to_string())
+}
+
+pub fn sanitize_route(raw: &str) -> Option<&'static str> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    let normalized = normalized.trim_end_matches('/');
+    ALLOWED_ROUTES.iter().find(|r| **r == normalized).copied()
+}
+
+fn parse_action(value: &Value) -> Option<SuggestionAction> {
+    match value {
+        Value::String(s) => {
+            let label = clean_text(s, MAX_ACTION_LABEL_CHARS)?;
+            Some(SuggestionAction { label, route: None })
+        }
+        Value::Object(map) => {
+            let raw_label = map
+                .get("label")
+                .or_else(|| map.get("title"))
+                .and_then(Value::as_str)?;
+            let label = clean_text(raw_label, MAX_ACTION_LABEL_CHARS)?;
+            let route = map
+                .get("route")
+                .or_else(|| map.get("action"))
+                .and_then(Value::as_str)
+                .and_then(sanitize_route)
+                .map(str::to_string);
+            Some(SuggestionAction { label, route })
+        }
+        _ => None,
+    }
+}
+
+fn sanitize_card_value(
+    value: &Value,
+    used_ids: &mut Vec<String>,
+    now: DateTime<Utc>,
+) -> Option<SuggestionCard> {
+    let obj = value.as_object()?;
+    let title = obj
+        .get("title")
+        .or_else(|| obj.get("heading"))
+        .and_then(Value::as_str)
+        .and_then(|s| clean_text(s, MAX_TITLE_CHARS))?;
+    let body = obj
+        .get("body")
+        .or_else(|| obj.get("detail"))
+        .or_else(|| obj.get("description"))
+        .and_then(Value::as_str)
+        .and_then(|s| clean_text(s, MAX_BODY_CHARS))?;
+    let raw_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+    let id = normalize_id(raw_id, used_ids);
+    let icon = obj
+        .get("icon")
+        .and_then(Value::as_str)
+        .and_then(sanitize_icon);
+    let accent = obj
+        .get("accent")
+        .and_then(Value::as_str)
+        .and_then(sanitize_accent);
+    let action = obj.get("action").and_then(parse_action);
+    Some(SuggestionCard {
+        id,
+        title,
+        body,
+        icon,
+        accent,
+        action,
+        created_at: now,
+    })
 }
 
 fn parse_items_from(parsed: &Value) -> Vec<SuggestionItem> {
@@ -321,51 +291,21 @@ fn parse_items_from(parsed: &Value) -> Vec<SuggestionItem> {
     out
 }
 
-/// Extracts compact plain text from an HTML card (for legacy `items` fallback).
-pub fn card_plain_text(html: &str) -> String {
-    let no_style = RE_STYLE_BLOCK.replace_all(html, " ");
-    let no_script = RE_SCRIPT_BLOCK.replace_all(&no_style, " ");
-    let text = RE_ANY_TAG.replace_all(&no_script, " ");
-    let decoded = text
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'");
-    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 pub fn derive_item(card: &SuggestionCard) -> SuggestionItem {
-    let text = card_plain_text(&card.html);
-    let chars: Vec<char> = text.chars().collect();
-    let title: String = chars.iter().take(18).collect();
-    let detail: String = chars
-        .iter()
-        .skip(18)
-        .take(60)
-        .collect::<String>()
-        .trim()
-        .to_string();
     SuggestionItem {
-        title: if title.trim().is_empty() {
-            "AI 灵感卡片".to_string()
-        } else {
-            title.trim().to_string()
-        },
-        detail: if detail.is_empty() {
-            text.chars().take(80).collect()
-        } else {
-            detail
-        },
-        action: None,
+        title: card.title.chars().take(60).collect(),
+        detail: card.body.chars().take(200).collect(),
+        action: card
+            .action
+            .as_ref()
+            .map(|a| a.label.chars().take(80).collect()),
     }
 }
 
-/// Parses + sanitizes model output. `cards` may be empty (legacy items-only
-/// output still succeeds for old clients), but at least one valid card or item
-/// must exist; otherwise `None` (caller retries / degrades, never fabricates).
-pub fn parse_ai_output(text: &str) -> Option<ParsedSuggestions> {
+/// Parses + validates structured model output. Returns `None` when neither a
+/// valid card nor a legacy item exists (caller retries / degrades; never
+/// fabricates content).
+pub fn parse_ai_output(text: &str, now: DateTime<Utc>) -> Option<ParsedSuggestions> {
     let parsed = persona::extract_json_object(text)?;
     let mut used_ids: Vec<String> = Vec::new();
     let mut cards: Vec<SuggestionCard> = Vec::new();
@@ -374,7 +314,7 @@ pub fn parse_ai_output(text: &str) -> Option<ParsedSuggestions> {
             if cards.len() >= MAX_CARDS {
                 break;
             }
-            if let Some(card) = sanitize_card_value(raw, &mut used_ids) {
+            if let Some(card) = sanitize_card_value(raw, &mut used_ids, now) {
                 cards.push(card);
             }
         }
@@ -391,16 +331,20 @@ pub fn parse_ai_output(text: &str) -> Option<ParsedSuggestions> {
 }
 
 /// Parses the first valid card from a single-card replace response.
-pub fn parse_ai_single_card(text: &str) -> Option<SuggestionCard> {
+pub fn parse_ai_single_card(text: &str, now: DateTime<Utc>) -> Option<SuggestionCard> {
     let parsed = persona::extract_json_object(text)?;
-    let raw_cards = parsed.get("cards").and_then(Value::as_array)?;
+    let raw_cards = parsed.get("cards").and_then(Value::as_array);
     let mut used_ids = Vec::new();
-    for raw in raw_cards {
-        if let Some(card) = sanitize_card_value(raw, &mut used_ids) {
-            return Some(card);
+    if let Some(raw_cards) = raw_cards {
+        for raw in raw_cards {
+            if let Some(card) = sanitize_card_value(raw, &mut used_ids, now) {
+                return Some(card);
+            }
         }
+        return None;
     }
-    None
+    // Also accept a bare single card object (no `cards` wrapper).
+    sanitize_card_value(&parsed, &mut used_ids, now)
 }
 
 /// Legacy parser kept for tests/back-compat: extracts only `items`.
@@ -415,150 +359,150 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn now() -> DateTime<Utc> {
+        Utc::now()
+    }
+
     #[test]
-    fn sanitizes_valid_cards_and_derives_legacy_items() {
+    fn parses_structured_cards_and_derives_items() {
         let out = json!({
             "cards": [
                 {
                     "id": "Unread Focus!",
-                    "html": "<style>.x{color:var(--zk-fg)}</style><div class=\"x\">有 2 条未读消息</div><script>document.querySelector('.x').onclick=()=>this.classList.toggle('on')</script>",
-                    "height": 120
+                    "title": "回复未读消息",
+                    "body": "有 2 条未读消息，回一句就好",
+                    "icon": "message-circle",
+                    "accent": "accent",
+                    "action": {"label": "查看会话", "route": "open_chats"},
+                    "html": "<script>alert(1)</script>",
+                    "height": 999
                 },
                 {
                     "id": "unread-focus",
-                    "html": "<section>今天也要开心</section>"
+                    "title": "处理好友申请",
+                    "body": "有 1 个好友申请等待处理",
+                    "icon": "👋",
+                    "accent": "secondary",
+                    "action": "打开"
                 },
                 {
                     "id": "bad",
-                    "html": "<iframe src=\"https://evil.example\"></iframe>"
+                    "title": "  ",
+                    "body": "缺少标题会被丢弃"
                 }
             ]
         });
-        let parsed = parse_ai_output(&out.to_string()).unwrap();
+        let parsed = parse_ai_output(&out.to_string(), now()).unwrap();
         assert_eq!(parsed.cards.len(), 2);
         assert_eq!(parsed.cards[0].id, "unread-focus");
         assert_eq!(parsed.cards[1].id, "unread-focus-2");
-        assert_eq!(parsed.cards[0].height, Some(120));
-        assert!(parsed.cards[0].html.contains("<script>"));
-        assert!(!parsed.cards[0].html.contains("iframe"));
-        assert_eq!(parsed.items.len(), 2);
-        assert!(!parsed.items[0].title.is_empty());
-    }
-
-    #[test]
-    fn strips_external_scripts_iframes_urls_and_dangerous_scripts() {
-        let dirty = r#"
-            <link rel="stylesheet" href="https://cdn.example/x.css">
-            <iframe src="https://evil.example/frame"></iframe>
-            <img src="https://cdn.example/a.png">
-            <script src="https://cdn.example/x.js"></script>
-            <script>
-              fetch('https://evil.example/steal');
-              window.parent.postMessage('x','*');
-            </script>
-            <script>const ok = 1; document.querySelector('.tab').classList.add('ready');</script>
-            <style>
-              @import url("https://cdn.example/a.css");
-              .hero { background: url(https://cdn.example/bg.png); color: var(--zk-fg); }
-            </style>
-            <a href="https://evil.example/">link text</a>
-            <div class="card">安全内容 https://evil.example/x</div>
-        "#;
-        let clean = sanitize_card_html(dirty).unwrap();
-        assert!(!clean.contains("https://"));
-        assert!(!clean.contains("http://"));
-        assert!(!clean.contains("<iframe"));
-        assert!(!clean.contains("<img"));
-        assert!(!clean.contains("<link"));
-        assert!(!clean.contains("@import"));
-        assert!(!clean.contains("fetch("));
-        assert!(!clean.contains("window.parent"));
-        assert!(!clean.contains("evil.example"));
-        assert!(clean.contains("const ok = 1"));
-        assert!(clean.contains("class=\"card\""));
-        assert!(clean.contains("安全内容"));
-    }
-
-    #[test]
-    fn rejects_oversize_non_html_and_empty_cards() {
-        let big = format!("<div>{}</div>", "x".repeat(MAX_CARD_HTML_BYTES + 10));
-        assert_eq!(sanitize_card_html(&big), Err("too_large"));
-        let huge_raw = format!("<div>{}</div>", "x".repeat(MAX_CARD_RAW_BYTES + 10));
-        assert_eq!(sanitize_card_html(&huge_raw), Err("too_large"));
-        assert_eq!(sanitize_card_html("just plain text"), Err("not_html"));
-        assert_eq!(sanitize_card_html("   "), Err("empty"));
+        assert_eq!(parsed.cards[0].title, "回复未读消息");
+        assert_eq!(parsed.cards[0].body, "有 2 条未读消息，回一句就好");
+        assert_eq!(parsed.cards[0].icon.as_deref(), Some("message-circle"));
+        assert_eq!(parsed.cards[0].accent.as_deref(), Some("accent"));
         assert_eq!(
-            sanitize_card_html("<script>window.parent.location='https://x'</script>"),
-            Err("not_html")
+            parsed.cards[0].action,
+            Some(SuggestionAction {
+                label: "查看会话".into(),
+                route: Some("open_chats".into())
+            })
         );
+        assert_eq!(parsed.cards[1].icon.as_deref(), Some("👋"));
+        assert_eq!(parsed.cards[1].accent.as_deref(), Some("accent2"));
+        assert_eq!(parsed.cards[1].action.as_ref().unwrap().label, "打开");
+        assert!(parsed.cards[1].action.as_ref().unwrap().route.is_none());
+        assert!(parsed.cards[0].created_at <= now());
+        // No HTML field exists on structured cards (owner pivot).
+        let serialized = serde_json::to_value(&parsed.cards[0]).unwrap();
+        assert!(serialized.get("html").is_none());
+        assert!(serialized.get("height").is_none());
+        assert_eq!(parsed.items.len(), 2);
+        assert_eq!(parsed.items[0].title, "回复未读消息");
+        assert_eq!(parsed.items[0].action.as_deref(), Some("查看会话"));
     }
 
     #[test]
-    fn rejects_all_dirty_cards_then_falls_back_to_legacy_items() {
-        let dirty_only = json!({
-            "cards": [{"id": "x", "html": "<iframe src='https://evil.example'></iframe>"}],
-            "items": [{"title": "回消息", "detail": "有未读"}]
-        });
-        let parsed = parse_ai_output(&dirty_only.to_string()).unwrap();
-        assert!(parsed.cards.is_empty());
-        assert_eq!(parsed.items.len(), 1);
-        assert_eq!(parsed.items[0].title, "回消息");
-
-        let legacy = r#"{"items":[{"title":"回复未读","detail":"有 2 条"}]}"#;
-        let parsed = parse_ai_output(legacy).unwrap();
-        assert!(parsed.cards.is_empty());
-        assert_eq!(parsed.items.len(), 1);
-
-        assert!(parse_ai_output("not json").is_none());
-        assert!(parse_ai_output(r#"{"cards":[{"id":"x","html":"plain"}]}"#).is_none());
-    }
-
-    #[test]
-    fn single_card_replace_parses_and_sanitizes() {
+    fn clamps_fields_and_rejects_bad_icons_accents_routes() {
+        let long_title = "标".repeat(50);
+        let long_body = "文".repeat(300);
         let out = json!({
             "cards": [
-                {"id": "new", "html": "<div>替换卡片</div><script>let n=1;</script>", "height": "9999"},
-                {"id": "second", "html": "<div>ignored</div>"}
+                {"title": long_title, "body": long_body, "icon": "<img src=x>", "accent": "rainbow", "action": {"label": "打开", "route": "javascript:alert(1)"}}
             ]
         });
-        let card = parse_ai_single_card(&out.to_string()).unwrap();
-        assert_eq!(card.id, "new");
-        assert_eq!(card.height, Some(MAX_CARD_HEIGHT));
-        assert!(card.html.contains("替换卡片"));
-        assert!(parse_ai_single_card("nope").is_none());
+        let parsed = parse_ai_output(&out.to_string(), now()).unwrap();
+        let card = &parsed.cards[0];
+        assert_eq!(card.title.chars().count(), MAX_TITLE_CHARS);
+        assert_eq!(card.body.chars().count(), MAX_BODY_CHARS);
+        assert!(card.icon.is_none());
+        assert!(card.accent.is_none());
+        let action = card.action.as_ref().unwrap();
+        assert_eq!(action.label, "打开");
+        assert!(action.route.is_none());
+        // Invalid / missing body or title cards are skipped.
+        let bad = json!({"cards": [{"id": "x", "title": "只有标题"}, {"id": "y", "body": "只有正文"}, {"id": "z", "title": "ok", "body": "ok"}]});
+        let parsed = parse_ai_output(&bad.to_string(), now()).unwrap();
+        assert_eq!(parsed.cards.len(), 1);
+        assert_eq!(parsed.cards[0].id, "z");
     }
 
     #[test]
-    fn event_handlers_are_stripped_but_safe_scripts_survive() {
-        // Inline handlers are stripped even when harmless (entity encoding
-        // makes attribute JS inspection unsafe).
-        let safe =
-            sanitize_card_html(r#"<button onclick="this.classList.toggle('a')">点</button>"#)
-                .unwrap();
-        assert!(!safe.contains("onclick"));
-        assert!(safe.contains("<button"));
-        let encoded =
-            sanitize_card_html(r#"<div onclick="window&#46;parent&#46;alert(1)">x</div>"#).unwrap();
-        assert!(!encoded.contains("onclick"));
-        // Safe inline script interactions remain available.
-        let script = sanitize_card_html(
-            r#"<div class="x">hi</div><script>const b=document.querySelector('.x'); b.addEventListener('click', ()=>b.classList.toggle('on'));</script>"#,
-        )
-        .unwrap();
-        assert!(script.contains("<script>"));
-        assert!(script.contains("querySelector"));
-        // Bracket/string access to host objects is rejected too.
-        for bad in [
-            r#"<div>x</div><script>window['parent'].postMessage('x','*')</script>"#,
-            r#"<div>x</div><script>window.parent.alert(1)</script>"#,
-            r#"<div>x</div><script>setTimeout('alert(1)', 10)</script>"#,
-            r#"<div>x</div><script>location.href='//evil.example'</script>"#,
+    fn all_unknown_routes_and_duplicate_ids_are_handled() {
+        for allowed in [
+            "open_chats",
+            "open_moments",
+            "open_ai_settings",
+            "refresh_suggestions",
+            "zk://chats",
+            "zk://settings/ai",
         ] {
-            let clean = sanitize_card_html(bad).unwrap();
-            assert!(
-                !clean.contains("<script>"),
-                "script must be removed: {clean}"
-            );
+            assert_eq!(sanitize_route(allowed), Some(allowed));
         }
+        assert!(sanitize_route("javascript:alert(1)").is_none());
+        assert!(sanitize_route("open_nuke").is_none());
+        assert_eq!(sanitize_accent("primary"), Some("accent".into()));
+        assert!(sanitize_accent("hotpink").is_none());
+        assert_eq!(sanitize_icon("Bell"), Some("bell".into()));
+        assert_eq!(sanitize_icon("✨"), Some("✨".into()));
+        assert!(sanitize_icon("<script>").is_none());
+    }
+
+    #[test]
+    fn legacy_items_still_parse_and_all_invalid_returns_none() {
+        let legacy = r#"{"items":[{"title":"回复未读","detail":"有 2 条","action":"打开会话"}]}"#;
+        let parsed = parse_ai_output(legacy, now()).unwrap();
+        assert!(parsed.cards.is_empty());
+        assert_eq!(parsed.items.len(), 1);
+        assert!(parse_legacy_items(legacy).is_some());
+        assert!(parse_ai_output("not json", now()).is_none());
+        assert!(parse_ai_output(r#"{"cards":[{"id":"x"}]}"#, now()).is_none());
+        assert!(parse_ai_output("{}", now()).is_none());
+    }
+
+    #[test]
+    fn single_card_replace_parses_structured_card() {
+        let out = json!({"cards":[{"id":"new","title":"换个建议","body":"试试给朋友点个赞","icon":"heart","accent":"accent2","action":{"label":"去朋友圈","route":"open_moments"}}]});
+        let card = parse_ai_single_card(&out.to_string(), now()).unwrap();
+        assert_eq!(card.id, "new");
+        assert_eq!(card.title, "换个建议");
+        assert_eq!(card.body, "试试给朋友点个赞");
+        assert_eq!(card.icon.as_deref(), Some("heart"));
+        assert_eq!(
+            card.action.as_ref().unwrap().route.as_deref(),
+            Some("open_moments")
+        );
+        // Bare card object is accepted too.
+        let bare = json!({"title":"单卡","body":"直接返回一个卡片对象"});
+        assert!(parse_ai_single_card(&bare.to_string(), now()).is_some());
+        assert!(parse_ai_single_card("nope", now()).is_none());
+    }
+
+    #[test]
+    fn at_most_five_cards() {
+        let cards: Vec<Value> = (0..8)
+            .map(|i| json!({"id": format!("c{i}"), "title": format!("建议{i}"), "body": "做一件小事"}))
+            .collect();
+        let parsed = parse_ai_output(&json!({"cards": cards}).to_string(), now()).unwrap();
+        assert_eq!(parsed.cards.len(), MAX_CARDS);
     }
 }

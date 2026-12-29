@@ -476,6 +476,9 @@ pub async fn delete_virtual_contact(
             "该账号已注销",
         ));
     }
+    // Orphan cleanup: unlinked AI media attachments uploaded by the contact.
+    let _ =
+        crate::services::reply_media::cleanup_unlinked_attachments(state, contact_id, None).await;
     // Best-effort Docker cleanup: remove the sandbox container + workspace
     // volume (sessions are also marked removed by `soft_delete_virtual_contact`).
     if let Err(err) = state.sandbox_orchestrator.remove(contact_id).await {
@@ -849,6 +852,28 @@ pub async fn impersonate(
         ));
     }
     let now = Utc::now();
+    // OD-08: a muted virtual contact cannot be impersonated, and a muted
+    // creator cannot impersonate on its behalf either.
+    if conversation.conversation_type == crate::models::conversation::ConversationType::Group {
+        if let Some(gid) = conversation.group_id {
+            crate::services::group::ensure_member_not_muted(
+                state,
+                gid,
+                contact_id,
+                now,
+                "该账号已被禁言，无法代发",
+            )
+            .await?;
+            crate::services::group::ensure_member_not_muted(
+                state,
+                gid,
+                caller.id,
+                now,
+                "你已被禁言，无法代发",
+            )
+            .await?;
+        }
+    }
     let input = OutgoingInput {
         conversation,
         active_members,

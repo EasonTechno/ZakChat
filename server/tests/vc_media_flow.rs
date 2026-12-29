@@ -148,7 +148,7 @@ async fn ai_reply_sends_workspace_image_and_file_downloadable_by_friend() {
 
     let mock_llm = MockLlm::start(vec![
         MockLlmResponse::openai_text(
-            r#"{"text":"给你看看图片","attachments":[{"path":"assets/cat.png"}]}"#,
+            r#"{"text":"","attachments":[{"path":"assets/cat.png","caption":"图片说明"}]}"#,
         ),
         MockLlmResponse::openai_text(
             r#"{"text":"文件也给你","attachments":[{"path":"docs/report.txt"}]}"#,
@@ -193,7 +193,7 @@ async fn ai_reply_sends_workspace_image_and_file_downloadable_by_friend() {
     assert_eq!(latest["content_type"], "image", "{}", latest);
     assert_eq!(latest["source"], "ai");
     assert_eq!(latest["sender_id"], contact_id);
-    assert_eq!(latest["content"], "给你看看图片");
+    assert_eq!(latest["content"], "图片说明");
     let att = &latest["attachments"][0];
     assert_eq!(att["purpose"], "chat_image");
     assert_eq!(att["filename"], "cat.png");
@@ -237,6 +237,17 @@ async fn ai_reply_sends_workspace_image_and_file_downloadable_by_friend() {
     let _ = std::fs::remove_dir_all(&app.state.config.workspace_root);
 }
 
+fn tool_call_event(caption: &str) -> ReplyProgressEvent {
+    ReplyProgressEvent {
+        kind: VcRunEventKind::ToolCall,
+        payload: json!({
+            "id": "call-1",
+            "tool": "workspace_send_file",
+            "args": {"path": "pics/evt.png", "caption": caption}
+        }),
+    }
+}
+
 fn tool_event_spec(att_id: Uuid) -> ReplyProgressEvent {
     ReplyProgressEvent {
         kind: VcRunEventKind::ToolResult,
@@ -262,10 +273,11 @@ impl ReplyEngine for EventEngine {
     ) -> Result<ReplyGeneration, ReplyEngineError> {
         let att_id = *self.att_id.lock().unwrap();
         if let (Some(tx), Some(att_id)) = (&context.progress, att_id) {
+            let _ = tx.send(tool_call_event("工具说明")).await;
             let _ = tx.send(tool_event_spec(att_id)).await;
         }
         Ok(ReplyGeneration::Reply {
-            content: "工具发来的图片".into(),
+            content: String::new(),
             attachments: vec![],
         })
     }
@@ -287,6 +299,22 @@ async fn workspace_send_file_tool_and_tool_events_attach_media() {
         .tools_for(false)
         .iter()
         .any(|t| t.name == "workspace_send_file"));
+    let reply_tool = registry
+        .tools_for(false)
+        .into_iter()
+        .find(|t| t.name == "reply")
+        .expect("reply tool");
+    assert!(reply_tool.parameters_schema["properties"]
+        .get("attachments")
+        .is_none());
+    let send_tool = registry
+        .tools_for(true)
+        .into_iter()
+        .find(|t| t.name == "workspace_send_file")
+        .expect("workspace_send_file tool");
+    assert!(send_tool.parameters_schema["properties"]
+        .get("path")
+        .is_some());
 
     // Part A: worker internal tool endpoint executes workspace_send_file.
     let (mock_s3, _store) = spawn_mock_s3().await;
@@ -401,7 +429,11 @@ async fn workspace_send_file_tool_and_tool_events_attach_media() {
     assert_eq!(latest["content_type"], "image", "{}", latest);
     assert_eq!(latest["source"], "ai");
     assert_eq!(latest["sender_id"], contact_id_b);
-    assert_eq!(latest["content"], "工具发来的图片");
+    assert_eq!(
+        latest["content"], "工具说明",
+        "tool caption becomes message caption when text is empty: {}",
+        latest
+    );
     assert_eq!(latest["attachments"][0]["id"], att_b.id.to_string());
     let url = latest["attachments"][0]["url"].as_str().unwrap();
     let (status, bytes) = raw_download(&app_b, path_and_query(url), Some(&friend_b.token)).await;

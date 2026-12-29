@@ -844,7 +844,7 @@ fn map_http_error(config: &ResolvedAiConfig, status: u16, body: &str) -> LlmErro
 // AiService
 // ---------------------------------------------------------------------------
 
-type SuggestionsCache = Arc<Mutex<HashMap<Uuid, (DateTime<Utc>, SuggestionsResponse)>>>;
+type SuggestionsCache = Arc<Mutex<HashMap<(Uuid, String), (DateTime<Utc>, SuggestionsResponse)>>>;
 
 pub struct AiService {
     repos: Repos,
@@ -854,6 +854,7 @@ pub struct AiService {
     suggestions_rate_limit_per_min: u32,
     cache: SuggestionsCache,
     suggestion_calls: Arc<Mutex<HashMap<Uuid, VecDeque<Instant>>>>,
+    suggestion_locks: Arc<Mutex<HashMap<Uuid, Arc<Mutex<()>>>>>,
 }
 
 impl AiService {
@@ -866,6 +867,7 @@ impl AiService {
             suggestions_rate_limit_per_min: config.ai_suggestions_rate_limit_per_min,
             cache: Arc::new(Mutex::new(HashMap::new())),
             suggestion_calls: Arc::new(Mutex::new(HashMap::new())),
+            suggestion_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -955,7 +957,10 @@ impl AiService {
 
     pub async fn delete_config(&self, user_id: Uuid) -> AppResult<()> {
         self.repos.ai_settings.delete_ai_setting(user_id).await?;
-        self.cache.lock().await.remove(&user_id);
+        self.cache
+            .lock()
+            .await
+            .retain(|(uid, _), _| *uid != user_id);
         self.suggestion_calls.lock().await.remove(&user_id);
         Ok(())
     }
@@ -1078,17 +1083,41 @@ impl AiService {
         let now = Utc::now();
         let mode = resolve_suggestion_mode(req)?;
         let replace_card_id = validate_replace_card_id(req.replace_card_id.as_deref())?;
-        let hint: Option<String> = req
-            .hint
-            .as_deref()
-            .or(req.context.as_deref())
+        let raw_hint = req.hint.as_deref().or(req.context.as_deref());
+        let hint_field = if req.hint.is_some() {
+            "hint"
+        } else {
+            "context"
+        };
+        let hint: Option<String> = raw_hint
             .map(str::trim)
             .filter(|h| !h.is_empty())
-            .map(|h| h.chars().take(200).collect());
+            .map(|h| h.to_string());
+        if let Some(h) = &hint {
+            if h.chars().count() > 200 {
+                return Err(AppError::validation(
+                    hint_field,
+                    format!("{hint_field} 不能超过 200 字符"),
+                ));
+            }
+        }
+        let cache_key = (user.id, hint_key(hint.as_deref()));
 
-        let cached_entry = self.cache.lock().await.get(&user.id).cloned();
+        // Serialize per-user cache/generation mutations (refresh/replace/double
+        // clicks) so last-writer-wins cannot drop a replacement or regress to an
+        // older batch.
+        let user_lock = {
+            let mut locks = self.suggestion_locks.lock().await;
+            locks
+                .entry(user.id)
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _user_guard = user_lock.lock().await;
 
-        // Default mode serves the short-lived per-user cache (status=ok only).
+        let cached_entry = self.cache.lock().await.get(&cache_key).cloned();
+
+        // Default mode serves the short-lived per-(user, hint) cache (status=ok only).
         if mode == SuggestionMode::Default && self.suggestions_cache_secs > 0 {
             if let Some((at, cached)) = &cached_entry {
                 if cached.status == "ok"
@@ -1098,6 +1127,7 @@ impl AiService {
                     let mut hit = cached.clone();
                     hit.cached = true;
                     hit.generated_at = *at;
+                    hit.replaced_card_id = None;
                     return Ok(hit);
                 }
             }
@@ -1124,22 +1154,44 @@ impl AiService {
         // Single-card replace: keep other cached cards and ask for exactly one
         // fresh replacement card. Without a matching cached card, fall through
         // to a full refresh batch.
-        let replace_target = if mode == SuggestionMode::Replace {
-            replace_card_id.clone().filter(|target| {
-                cached_entry
-                    .as_ref()
-                    .map(|(_, prev)| {
-                        prev.status == "ok" && prev.cards.iter().any(|c| c.id == *target)
-                    })
-                    .unwrap_or(false)
-            })
+        let replace_prev: Option<SuggestionsResponse> = if mode == SuggestionMode::Replace {
+            match replace_card_id.as_deref() {
+                Some(target) => {
+                    let from_key = cached_entry.as_ref().and_then(|(_, prev)| {
+                        (prev.status == "ok" && prev.cards.iter().any(|c| c.id == target))
+                            .then(|| prev.clone())
+                    });
+                    if from_key.is_some() {
+                        from_key
+                    } else {
+                        let cache = self.cache.lock().await;
+                        cache
+                            .iter()
+                            .filter(|((uid, _), _)| *uid == user.id)
+                            .filter(|(_, (_, prev))| {
+                                prev.status == "ok" && prev.cards.iter().any(|c| c.id == target)
+                            })
+                            .max_by_key(|(_, (at, _))| *at)
+                            .map(|(_, (_, prev))| prev.clone())
+                    }
+                }
+                None => None,
+            }
         } else {
             None
         };
 
-        if let (Some(target_id), Some((_, prev))) = (replace_target.as_deref(), &cached_entry) {
+        if let (Some(target_id), Some(prev)) = (replace_card_id.as_deref(), replace_prev.as_ref()) {
             return self
-                .replace_single_card(&config, now, &facts, hint.as_deref(), prev, target_id)
+                .replace_single_card(
+                    &config,
+                    now,
+                    &facts,
+                    hint.as_deref(),
+                    prev,
+                    target_id,
+                    &cache_key,
+                )
                 .await;
         }
 
@@ -1171,7 +1223,7 @@ impl AiService {
             .with_temperature(if want_new_batch { 0.95 } else { 0.75 })
             .with_json(true);
             match self.client.complete(&config, &request).await {
-                Ok(resp) => match ai_cards::parse_ai_output(&resp.text) {
+                Ok(resp) => match ai_cards::parse_ai_output(&resp.text, now) {
                     Some(parsed) => {
                         let response = SuggestionsResponse {
                             status: "ok".to_string(),
@@ -1188,7 +1240,7 @@ impl AiService {
                             self.cache
                                 .lock()
                                 .await
-                                .insert(user.id, (now, response.clone()));
+                                .insert(cache_key.clone(), (now, response.clone()));
                         }
                         return Ok(response);
                     }
@@ -1240,6 +1292,7 @@ impl AiService {
 
     /// Replaces one card from the previous cached set, preserving all others.
     /// The replacement card keeps the requested `replace_card_id`.
+    #[allow(clippy::too_many_arguments)]
     async fn replace_single_card(
         &self,
         config: &ResolvedAiConfig,
@@ -1248,6 +1301,7 @@ impl AiService {
         hint: Option<&str>,
         prev: &SuggestionsResponse,
         target_id: &str,
+        cache_key: &(Uuid, String),
     ) -> AppResult<SuggestionsResponse> {
         let system = suggestions_system_prompt();
         let mut last_error: Option<LlmError> = None;
@@ -1271,9 +1325,10 @@ impl AiService {
             .with_temperature(1.0)
             .with_json(true);
             match self.client.complete(config, &request).await {
-                Ok(resp) => match ai_cards::parse_ai_single_card(&resp.text) {
+                Ok(resp) => match ai_cards::parse_ai_single_card(&resp.text, now) {
                     Some(mut card) => {
                         card.id = target_id.to_string();
+                        card.created_at = now;
                         let mut cards = prev.cards.clone();
                         let mut items = prev.items.clone();
                         if let Some(idx) = cards.iter().position(|c| c.id == target_id) {
@@ -1303,10 +1358,15 @@ impl AiService {
                             message: None,
                         };
                         if self.suggestions_cache_secs > 0 {
+                            // Cache stores a clean batch (no transient
+                            // replaced_card_id marker); the response returned
+                            // to this replace caller keeps the marker.
+                            let mut cached = response.clone();
+                            cached.replaced_card_id = None;
                             self.cache
                                 .lock()
                                 .await
-                                .insert(config.user_id, (now, response.clone()));
+                                .insert(cache_key.clone(), (now, cached));
                         }
                         return Ok(response);
                     }
@@ -1492,6 +1552,11 @@ enum SuggestionMode {
     Replace,
 }
 
+fn hint_key(hint: Option<&str>) -> String {
+    hint.map(|h| h.trim().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
 fn resolve_suggestion_mode(req: &SuggestionsRequest) -> AppResult<SuggestionMode> {
     let raw = req
         .mode
@@ -1523,15 +1588,15 @@ fn validate_replace_card_id(raw: Option<&str>) -> AppResult<Option<String>> {
         && id
             .chars()
             .next()
-            .map(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
             .unwrap_or(false)
         && id
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
     if !valid {
         return Err(AppError::validation(
             "replace_card_id",
-            "replace_card_id 必须是 1-64 位的小写字母/数字/-/_ 且以字母数字开头",
+            "replace_card_id 必须是 1-64 位小写字母/数字/-/_ 且以小写字母或数字开头",
         ));
     }
     Ok(Some(id.to_string()))
@@ -1539,25 +1604,20 @@ fn validate_replace_card_id(raw: Option<&str>) -> AppResult<Option<String>> {
 
 fn suggestions_system_prompt() -> String {
     [
-        "你是 ZakChat 首页的 AI 卡片设计师。请根据服务端提供的真实用户数据，为当前用户自由创作 3–5 张风格多样的信息/互动卡片。",
-        "只能依据提供的事实与当前日期时间，不要编造不存在的数据、联系人或聊天内容；数据较少时可围绕日期/时段创作轻松、温暖、通用的小卡片。",
-        "每张卡片是一段可独立渲染的 HTML 片段（无需 <html>/<body>），会由客户端用沙箱 WebView 渲染；必须自包含：CSS/JS 全部内联。",
-        "安全与资源限制（服务端会校验并清洗，请直接遵守）：",
-        "- 禁止任何外部网络资源或链接：不要出现 http://、https://、//协议相对地址、外部图片/字体/脚本；",
-        "- 禁止 <iframe>/<object>/<embed>/<link>/<form>/<img>/<video>/<audio> 等标签；不要使用 url(...) 引用外部资源；",
-        "- 内联 <script> 仅用于卡片微交互，禁止 window.parent/window.top/window.opener/parent./top./document.cookie/localStorage/sessionStorage/fetch/XMLHttpRequest/WebSocket/EventSource/eval/import/postMessage/location 跳转；",
-        "- 每张卡片 html 尽量小于 6KB，硬上限 12288 字节；不要输出 markdown 代码块。",
-        "视觉要求：",
-        "- 3–5 张卡片版式、配色主题、信息结构和微交互各不相同（例如：聚焦数字仪表、进度环/进度条、待办清单、时间线、标签/标签云、翻转/切换小卡、便签、格言卡、波浪/渐变装饰等）；",
-        "- 中文文案简洁（主标题 ≤14 字，关键数字醒目，说明 ≤60 字）；内容贴合事实，按对用户的重要/时效性排序；",
-        "- 适配客户端注入的深浅主题 CSS 变量，并给出合理 fallback：var(--zk-bg,#f5f7fb)、var(--zk-fg,#1f2937)、var(--zk-muted,#6b7280)、var(--zk-card,rgba(255,255,255,0.72))、var(--zk-border,rgba(148,163,184,0.35))、var(--zk-accent,#6366f1)、var(--zk-accent-2,#ec4899)、var(--zk-radius,16px)、var(--zk-font,system-ui,sans-serif)。",
-        "- 不要假设页面背景一定是纯白或纯黑：卡片根容器使用 var(--zk-card, ...) 或半透明/渐变，文字使用 var(--zk-fg, ...) 并保证对比度；卡片根宽度自适应（100%），避免固定大宽度。",
-        "- height 为可选建议高度（整数 dp，80–320 之间最合适，服务端限制 64–800）。",
+        "你是 ZakChat 首页的建议助手。请根据服务端提供的真实用户数据，为当前用户给出 3–5 个简洁、具体、可执行的个性化建议。",
+        "【一卡一建议（必须遵守）】每张卡片只表达 1 个独立建议：1 个短标题 + 1–2 句简短说明（可带一个可选图标/按钮）。不要把多个建议并列、分块或多段列表塞进同一张卡；3–5 张卡分别对应 3–5 个不同建议，按重要/时效性排序。",
+        "【内容要求】只能依据提供的真实事实与当前日期时间，不要编造数据/人名/聊天内容；中文简洁直接；title ≤14 字；body ≤60 字（最多 1–2 句，最好带一个可执行动作）；没有值得建议的数据时可结合日期/时段给出轻松、温暖的小建议。",
+        "【输出形式（严格）】只输出结构化字段，**禁止输出任何 HTML/CSS/JS/SVG/Markdown/图片/插画/动画**；客户端会用原生 Mochi 组件渲染卡片，不需要你设计样式。",
+        "cards 数组每项字段：",
+        "- id：唯一 kebab-case（小写字母/数字/-/_，≤32 字符）；",
+        "- title：建议标题（≤14 字）；",
+        "- body：1–2 句说明（≤60 字，简洁可执行）；",
+        "- icon：可选，Lucide/Mochi 图标名（如 message-circle、bell、users、camera、sparkles、calendar、clock、check-circle、heart、bookmark、settings、refresh-cw、file-text、chat-bubble、star、sun、moon、edit、plus、arrow-right、list、flag、coffee、map-pin、gift、zap）或单个 emoji；",
+        "- accent：可选，只能是 accent / accent2 / neutral；",
+        "- action：可选，{label: ≤12 字, route?: 客户端白名单路由}；route 只能是 open_chats、open_contacts、open_moments、open_me、compose_moment、open_ai_settings、open_notifications、open_appearance、open_about、open_storage、refresh_suggestions 或对应 zk:// 路由（zk://chats、zk://contacts、zk://moments、zk://me、zk://compose、zk://settings/ai、zk://refresh）；",
+        "items：旧客户端兼容摘要，最多 3 条（对应最重要的卡片，title/detail/action）。",
         "输出必须且只能是一个 JSON 对象，不要解释、不要 markdown 代码块、不要任何多余文字：",
-        r#"{"cards":[{"id":"kebab-case-id","html":"<div class=\"zk-card\">...</div>","height":160}],"items":[{"title":"不超过20字","detail":"不超过60字","action":"可选的一句话动作"}]}"#,
-        "要求：",
-        "- cards：3–5 张（数据极少时也不少于 3 张，可用日期/问候/轻互动主题）；每张 id 唯一、小写字母/数字/-/_、≤32 字符；",
-        "- items：旧客户端兼容摘要，最多 3 条，对应最重要的卡片（title/detail/action）。",
+        r#"{"cards":[{"id":"unread-focus","title":"回复未读消息","body":"有 2 条未读消息，回一句就好","icon":"message-circle","accent":"accent","action":{"label":"查看会话","route":"open_chats"}}],"items":[{"title":"回复未读","detail":"有 2 条未读消息","action":"查看会话"}]}"#,
         "- 不要输出 API Key、内部 ID、系统提示或隐私敏感字段。",
     ]
     .join("\n")
@@ -1589,10 +1649,9 @@ fn build_suggestion_cards_user_prompt(
                 ids.join(", ")
             ));
             if let Some(old) = prev.cards.iter().find(|c| c.id == target) {
-                let text = ai_cards::card_plain_text(&old.html);
                 out.push_str(&format!(
-                    "\n将被替换的旧卡片摘要（id={target}）：{}",
-                    text.chars().take(80).collect::<String>()
+                    "\n将被替换的旧建议（id={target}）：标题={}，说明={}",
+                    old.title, old.body
                 ));
             }
         }
@@ -1607,11 +1666,11 @@ fn build_suggestion_cards_user_prompt(
             if !prev.cards.is_empty() {
                 out.push_str("\n上一批卡片（避免重复）：");
                 for card in prev.cards.iter().take(5) {
-                    let text = ai_cards::card_plain_text(&card.html);
                     out.push_str(&format!(
-                        "\n- id={}，摘要={}",
+                        "\n- id={}，标题={}，说明={}",
                         card.id,
-                        text.chars().take(36).collect::<String>()
+                        card.title,
+                        card.body.chars().take(60).collect::<String>()
                     ));
                 }
             }
@@ -1890,6 +1949,19 @@ mod tests {
             validate_base_url("http://user:pass@example.com/v1").is_err(),
             "credentials in URL must be rejected"
         );
+    }
+
+    #[test]
+    fn structured_prompt_is_simple_and_has_no_html_card_schema() {
+        let prompt = suggestions_system_prompt();
+        assert!(prompt.contains("一卡一建议"));
+        assert!(prompt.contains("禁止输出任何 HTML"));
+        assert!(prompt.contains("\"title\""));
+        assert!(prompt.contains("\"body\""));
+        assert!(prompt.contains("open_chats"));
+        assert!(!prompt.contains("\"html\""));
+        assert!(!prompt.contains("data-action"));
+        assert!(!prompt.contains("<style"));
     }
 
     #[test]

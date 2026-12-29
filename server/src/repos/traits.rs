@@ -327,6 +327,7 @@ pub trait AttachmentRepo: Send + Sync {
     async fn create(&self, attachment: Attachment) -> AppResult<Attachment>;
     async fn find(&self, id: Uuid) -> AppResult<Option<Attachment>>;
     async fn find_many(&self, ids: &[Uuid]) -> AppResult<Vec<Attachment>>;
+    async fn list_by_uploader(&self, uploader_id: Uuid) -> AppResult<Vec<Attachment>>;
     async fn complete(
         &self,
         id: Uuid,
@@ -520,11 +521,15 @@ pub trait VirtualContactRepo: Send + Sync {
 
     /// Idempotent by `(trigger_message_id, contact_id)`; returns existing row.
     async fn insert_trigger(&self, trigger: VcTrigger) -> AppResult<VcTrigger>;
+    /// Claims due triggers. Stale `running` (and any queued) triggers whose
+    /// `attempt >= max_attempts` are marked `failed` (`max_attempts_exceeded`)
+    /// instead of being claimed again, bounding lock-timeout retries.
     async fn claim_triggers(
         &self,
         limit: i64,
         now: DateTime<Utc>,
         stale_before: DateTime<Utc>,
+        max_attempts: i32,
     ) -> AppResult<Vec<VcTrigger>>;
     async fn update_trigger(
         &self,

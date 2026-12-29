@@ -11,7 +11,9 @@ the two throwaway test emails (MAIL_ENABLED=true):
 
   SMOKE_SUFFIX=<hex> API_BASE=https://82.156.99.214 python3 smoke_prod_018.py
 
-Prints TEST_IDS json for the DB/MinIO cleanup step; never touches real users.
+Requires an explicit API_BASE. Uses a per-run random password and always
+prints TEST_IDS json (also on failure) for `cleanup_prod_018.py`; never touches
+real users.
 """
 import json
 import os
@@ -20,8 +22,9 @@ import urllib.error
 import urllib.request
 import uuid
 
-BASE = os.environ.get("API_BASE", "https://82.156.99.214").rstrip("/")
+BASE = (os.environ.get("API_BASE") or "").rstrip("/")
 SUFFIX = os.environ.get("SMOKE_SUFFIX") or uuid.uuid4().hex[:10]
+PASSWORD = f"Smoke018-{uuid.uuid4().hex[:14]}!"
 CODE = os.environ.get("SMOKE_CODE", "123456")
 PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
@@ -69,7 +72,7 @@ def req_json(method, path, token, body, expected):
 
 def register(email, name):
     s, b, _ = call("POST", "/api/v1/auth/register", body={
-        "email": email, "password": "Smoke018Pass123!", "display_name": name,
+        "email": email, "password": PASSWORD, "display_name": name,
         "code": CODE,
         "device": {"device_id": f"smoke018-{SUFFIX}-{name}", "platform": "android",
                    "name": "Smoke 018", "app_version": "0.1.8"},
@@ -93,16 +96,15 @@ def upload_ready(token, purpose, filename, data, mime):
     return comp
 
 
-def main():
+def _run(cleanup):
     owner_email = f"smoke018-owner-{SUFFIX}@gmail.com"
     other_email = f"smoke018-other-{SUFFIX}@gmail.com"
     a = register(owner_email, "Smoke018 Owner")
     b = register(other_email, "Smoke018 Other")
     ta, tb = a["access_token"], b["access_token"]
     ida, idb = a["user"]["id"], b["user"]["id"]
-    cleanup = {"suffix": SUFFIX, "emails": [owner_email, other_email],
-               "user_ids": [ida, idb], "group_ids": [], "conversation_ids": [],
-               "attachment_ids": [], "vc_ids": []}
+    cleanup["emails"] = [owner_email, other_email]
+    cleanup["user_ids"] = [ida, idb]
 
     # ---- AI suggestion cards: no-key degrade + validation + failure path ----
     # New response shape is present even when degraded; never fabricates cards.
@@ -170,6 +172,20 @@ def main():
     group_conv = group["conversation_id"]
     cleanup["group_ids"].append(group_id)
     cleanup["conversation_ids"].append(group_conv)
+
+    # OD-08: muted virtual contact cannot be impersonated; null lifts mute.
+    mute = req_json("PATCH", f"/api/v1/groups/{group_id}/members/{vc_id}", ta,
+                    {"muted_until": "2030-01-01T00:00:00Z"}, 200)
+    expect(mute.get("muted_until") == "2030-01-01T00:00:00Z", "contact muted", mute)
+    s, err, _ = call("POST", f"/api/v1/virtual-contacts/{vc_id}/impersonate", ta, {
+        "client_msg_id": str(uuid.uuid4()), "conversation_id": group_conv,
+        "content_type": "text", "content": "muted must fail",
+    })
+    expect(s == 403 and err["error"]["code"] == "muted",
+           "muted contact impersonation -> 403 muted", (s, err))
+    unmute = req_json("PATCH", f"/api/v1/groups/{group_id}/members/{vc_id}", ta,
+                      {"muted_until": None}, 200)
+    expect(unmute.get("muted_until") is None, "null lifts mute", unmute)
 
     img = upload_ready(ta, "chat_image", "smoke018.png", PNG, "image/png")
     file_data = b"smoke018 file payload\n"
@@ -245,27 +261,54 @@ def main():
     expect(s == 403 and err["error"]["code"] == "not_in_conversation",
            "creator not in group -> 403 not_in_conversation", (s, err))
 
-    # Direct POV conversation (creator not a member) still allows impersonation.
-    pov = req_json("POST", "/api/v1/conversations", ta, {
+    # Real non-member POV: other becomes friend with the VC, opens a direct
+    # conversation (member = other + VC, creator owner is NOT a member), and
+    # the creator can still impersonate there.
+    fr = req_json("POST", "/api/v1/friends/requests", tb, {"user_id": vc_id}, 201)
+    req_json("POST", f"/api/v1/virtual-contacts/{vc_id}/friend-requests/{fr['id']}/accept",
+             ta, None, 200)
+    pov = req_json("POST", "/api/v1/conversations", tb, {
         "type": "direct", "peer_user_id": vc_id,
     }, 201)
     cleanup["conversation_ids"].append(pov["id"])
+    s, err, _ = call("GET", f"/api/v1/conversations/{pov['id']}", ta)
+    expect(s == 403 and err["error"]["code"] == "not_in_conversation",
+           "creator is not a member of the POV conversation", (s, err))
     imp_pov = req_json("POST", f"/api/v1/virtual-contacts/{vc_id}/impersonate", ta, {
         "client_msg_id": str(uuid.uuid4()), "conversation_id": pov["id"],
         "content_type": "text", "content": "smoke018 private pov",
     }, 201)
     expect(imp_pov["source"] == "impersonation" and imp_pov["sender_id"] == vc_id,
-           "private POV impersonation still works", imp_pov)
+           "private POV impersonation still works (creator non-member)", imp_pov)
     print("PASS group impersonation text/image/file + member download + creator/group permissions")
 
-    # Best-effort API cleanup; DB/MinIO final cleanup uses TEST_IDS below.
     try:
         call("DELETE", f"/api/v1/virtual-contacts/{vc_id}", ta)
     except Exception:
         pass
 
-    print("TEST_IDS " + json.dumps(cleanup))
-    print("SMOKE_PROD_018_OK")
+
+def main():
+    if not BASE:
+        print("FAIL: API_BASE must be set explicitly, e.g. API_BASE=https://82.156.99.214", flush=True)
+        sys.exit(2)
+    cleanup = {"suffix": SUFFIX, "emails": [], "user_ids": [], "group_ids": [],
+               "conversation_ids": [], "attachment_ids": [], "vc_ids": []}
+    ok = False
+    try:
+        _run(cleanup)
+        ok = True
+    except SystemExit as exc:
+        if exc.code not in (0, None):
+            raise
+    finally:
+        # Always emit TEST_IDS even on failure so cleanup_prod_018.py can remove
+        # throwaway accounts/groups/attachments deterministically.
+        print("TEST_IDS " + json.dumps(cleanup), flush=True)
+        if ok:
+            print("SMOKE_PROD_018_OK", flush=True)
+        else:
+            print("SMOKE_PROD_018_FAILED", flush=True)
 
 
 if __name__ == "__main__":

@@ -25,8 +25,8 @@ info:
       生产需注入私有环境变量 `AI_CONFIG_SECRET`（≥32 字符）；缺失时保存 key 返回 503 `ai_config_secret_not_configured`。
     - 0.1.5 消息撤回/删除：`DELETE /conversations/{cid}/messages/{mid}` 为**撤回**（发送者 `MESSAGE_RECALL_WINDOW_SECS` 默认 120 秒内，或虚拟联系人创建者撤回其消息）；`POST /conversations/{cid}/messages/{mid}/delete` 为**删除**（发送者随时删除自己的消息；虚拟联系人创建者；群主/管理员可删除群内非系统消息）。两者均落软墓碑（`deleted=true`, `content=null`, `attachments=[]`, `mentions=[]`, `meta={}`），新增 `delete_kind`（`recall`|`delete`）与 `deleted_by`，向会话活跃成员写入 `message.deleted` sync 事件（payload `{message, action, actor_id}`）并实时唤醒；重复操作幂等返回 200。
     - 0.1.5 客户端内更新：`GET /app/latest`（匿名，`Cache-Control: public, max-age=300` + `ETag`/304）返回 `{versionName, versionCode, apk_url, sha256, size, notes, published_at}`；`apk_url` 为 `{PUBLIC_BASE_URL}/downloads/zakchat/latest.apk`（同 IP HTTPS，仅保留最新 APK，支持 HEAD/Range）。
-    - 0.1.8 AI 自由创作卡片：`POST /ai/suggestions` 新增 `cards:[{id,html,height?}]`（自包含 HTML 片段，3–5 张，单张 ≤12KB，内联 CSS/JS，不含外部资源/iframe/外链；可用 `var(--zk-bg)`/`var(--zk-fg)`/`var(--zk-muted)`/`var(--zk-card)`/`var(--zk-border)`/`var(--zk-accent)`/`var(--zk-accent-2)`/`var(--zk-radius)` 主题变量），同时保留旧 `items` 兼容；`mode=refresh` 换一批、`mode=replace`+`replace_card_id` 单卡替换并保留其他卡（替换卡沿用所请求的 `replace_card_id`）；成功结果短时缓存，refresh/replace 强制绕过并刷新缓存；无 key/失败明确降级 `cards:[]`+`items:[]`，绝不造假；按用户限流 429 `rate_limited`。
-    - 0.1.8 AI 媒体消息：虚拟联系人 AI 回复除文本外可发送图片/文件消息（`content_type=image|file`、`source=ai`、`sender_id=虚拟联系人`、`attachments` 与普通图片/文件消息相同结构，`url` 为稳定内容地址可直接下载）；消息 DTO 无新增字段。Pi 工具新增 `workspace_send_file`（`{path,caption?}`，将工作区文件发布为本条 AI 消息附件）；BYOK/结构化回复可输出 `{"text":"...","attachments":[{"path":"...","caption":"..."}]}`（也兼容纯文本回复）。
+    - 0.1.8 AI 智能建议（结构化建议卡片，2026-12-29 owner 最终方向）：`POST /ai/suggestions` 返回 `cards:[{id,title,body,icon?,accent?,action?:{label,route?},created_at}]`（3–5 张，**一卡一建议**：每张只表达 1 个简洁可执行建议，1–2 句；**无 `html` 字段**，服务端不再让 AI 创作 HTML/CSS/JS/SVG/图片/动画，客户端用原生 Compose/Mochi 组件渲染；原自由 HTML 卡片路径与清洗器已移除，原 P0-1 HTML 清洗攻击面消除）；`icon` 可选 Lucide/Mochi 图标名或单个 emoji；`accent` 可选 `accent|accent2|neutral`；`action.route` 仅客户端白名单路由（open_chats/open_contacts/open_moments/open_me/compose_moment/open_ai_settings/open_notifications/open_appearance/open_about/open_storage/refresh_suggestions 或 zk:// 对应路由）；同时保留旧 `items` 兼容；`mode=refresh` 换一批、`mode=replace`+`replace_card_id`（小写 `[a-z0-9][a-z0-9_-]{0,63}`）单卡替换/换一个建议并保留其他卡（替换卡沿用所请求 id）；`hint`/`context` 参与缓存键且 >200 字返回 422；成功结果短时缓存，refresh/replace 强制绕过并刷新缓存，缓存命中 `replaced_card_id=null`；无 key/失败明确降级 `cards:[]`+`items:[]`，绝不造假；按用户+缓存键串行化；按用户限流 429 `rate_limited`。
+    - 0.1.8 AI 媒体消息：虚拟联系人 AI 回复除文本外可发送图片/文件消息（`content_type=image|file`、`source=ai`、`sender_id=虚拟联系人`、`attachments` 与普通图片/文件消息相同结构，`url` 为稳定内容地址可直接下载）；消息 DTO 无新增字段。Pi 工具新增 `workspace_send_file`（`{path,caption?}`，将工作区文件发布为本条 AI 消息附件；仍受 allow_tools 且仅创建者触发时可发送工作区附件）；BYOK/结构化回复可输出 `{"text":"...","attachments":[{"path":"...","caption":"..."}]}`（纯文本回复仍支持；附件 caption 在 text 为空时作为消息说明）；Pi `reply` 工具仅传文本，附件统一走 `workspace_send_file`。
     - 0.1.8 群聊代发：`POST /virtual-contacts/{contact_id}/impersonate` 支持群会话（创建者与虚拟联系人均须为群活跃成员，`sender_id=contact_id`、`source=impersonation`、`actor_id=创建者`、`group_id=群 id`），支持 text/image/file 与 owner 的 `chat_image`/`chat_file` 附件；请求/响应字段无新增。
     - 0.1.3 immortal-skill 七维人格蒸馏：`closeness/initiative/stability/expressiveness/humor/boundaries/routine`（0..1）
       + `quirks/catchphrases/topics/summary`，仅读创建者 `source='impersonation'` 文字消息（不读 `ai`）；每条新消息落库后
@@ -257,7 +257,7 @@ paths:
               examples:
                 virtualLoginForbidden:
                   value:
-                    error: {code: virtual_login_forbidden, message: 虚拟联系人账号不能登录, details: {user_id: '0193b8f2-0000-7000-8000-000000000001'}, request_id: req_02}
+                    error: {code: virtual_login_forbidden, message: 该账号不能登录, details: {user_id: '0193b8f2-0000-7000-8000-000000000001'}, request_id: req_02}
                 accountDisabled:
                   value:
                     error: {code: account_disabled, message: 账号已注销或停用, details: {}, request_id: req_03}
@@ -456,17 +456,16 @@ paths:
     post:
       tags: [AI]
       operationId: createAiSuggestions
-      summary: 使用当前用户 BYOK 自由创作可更换的个性化卡片（兼容旧 items）
+      summary: 使用当前用户 BYOK 生成结构化个性化建议卡片（可换一批/换一个；兼容旧 items）
       description: |
         服务端收集当前用户真实数据（未读消息/会话计数、待处理好友申请、好友数量与昵称、今日动态、虚拟联系人、当前日期时间等，不泄露会话/用户 ID 或敏感字段），
-        使用当前用户 BYOK key 让模型自由创作 3–5 张风格多样的 HTML 卡片（`cards:[{id,html,height?}]`，每张自包含内联 CSS/JS、≤12KB、无外部网络资源/图片外链/iframe/危险跳转；
-        可用 CSS 变量 `--zk-bg/--zk-fg/--zk-muted/--zk-card/--zk-border/--zk-accent/--zk-accent-2/--zk-radius` 由客户端注入主题）。
-        服务端对每张卡片做白名单清洗与校验（剥离/拒绝外部 script src、iframe/object/embed/link、外链 URL、`window.parent`/`top`/`document.cookie`/网络 API/`eval` 等），无法解析或全部非法时回退旧 `items`
-        （`status:"ok"`、卡空但 items 可用）或安全空态；同时保留旧 `items`（≤3 条）兼容旧客户端。
-        刷新/换一批：`mode="refresh"`（或旧字段 `refresh=true`）绕过缓存并生成全新一批（随机种子/更高温度/避免重复）；单卡替换：`mode="replace"` + `replace_card_id`（在缓存/上一次结果中替换该卡并保留其他卡，新卡沿用该 id；若无可替换上下文则等同 refresh 返回全新一批）。
-        `hint`（旧字段 `context`，≤200 字）为用户补充关注点。成功结果默认短时缓存 120s（`AI_SUGGESTIONS_CACHE_SECS`）；refresh/replace 强制绕过并刷新缓存。
-        无 key 返回 200 `{status:"ai_not_configured", degraded:true, items:[], cards:[]}`；模型/解析失败返回 `{status:"ai_error", degraded:true, items:[], cards:[], error_code, message}`，绝不造假数据/卡片。
-        每用户限流（默认 10 次/60s，`AI_SUGGESTIONS_RATE_LIMIT_PER_MIN`，缓存命中不计数），超出返回 429 `rate_limited` + `Retry-After`。
+        使用当前用户 BYOK key 给出 3–5 个 **简洁、可执行的个性化建议**：每张卡片只表达 **1 个建议**（one suggestion per card，不并列多个建议块/不长文），输出结构化字段 `cards:[{id,title,body,icon?,accent?,action?,created_at}]`；
+        **服务端不再让 AI 创作 HTML/CSS/JS/SVG/图片/动画，响应不包含 `html` 字段**（原自由 HTML 卡片路径已整体移除，客户端用原生 Compose/Mochi 组件渲染 → 原 HTML 清洗攻击面消除）。
+        服务端对模型输出做校验/裁剪：`id` 归一化并去重；`title` ≤30 字、`body` ≤160 字；`icon` 仅允许 Lucide/Mochi 名称（≤32 字符）或单个 emoji；`accent` 仅 `accent|accent2|neutral`；`action.label` ≤20 字、`action.route` 仅客户端白名单路由；非法卡片跳过，全部非法时回退旧 `items` 或安全空态。
+        无法解析时重试一次，仍失败返回 `{status:"ai_error", degraded:true, items:[], cards:[], error_code, message}`，绝不造假数据/卡片；同时保留旧 `items`（≤3 条）兼容旧客户端。
+        刷新/换一批：`mode="refresh"`（或旧字段 `refresh=true`）绕过缓存并生成全新一批（随机种子/更高温度/避免重复）；单卡替换（换一个建议）：`mode="replace"` + `replace_card_id`（在缓存/上一次结果中替换该卡并保留其他卡，新卡沿用该 id；若无可替换上下文则等同 refresh 返回全新一批）。
+        `hint`（旧字段 `context`，≤200 字）为用户补充关注点并参与缓存键；成功结果短时缓存 120s（`AI_SUGGESTIONS_CACHE_SECS`）；refresh/replace 强制绕过并刷新缓存，缓存命中 `replaced_card_id=null`。
+        无 key 返回 200 `{status:"ai_not_configured", degraded:true, items:[], cards:[]}`；每用户限流（默认 10 次/60s，`AI_SUGGESTIONS_RATE_LIMIT_PER_MIN`，缓存命中不计数），超出返回 429 `rate_limited` + `Retry-After`。
       requestBody:
         required: false
         content:
@@ -933,7 +932,7 @@ paths:
               examples:
                 virtualContactDeleted:
                   value:
-                    error: {code: virtual_contact_deleted, message: 该虚拟联系人已注销, details: {contact_id: '0193b8f2-0000-7000-8000-000000000001'}, request_id: req_12}
+                    error: {code: virtual_contact_deleted, message: 该账号已注销, details: {contact_id: '0193b8f2-0000-7000-8000-000000000001'}, request_id: req_12}
         '413': {$ref: '#/components/responses/PayloadTooLarge'}
         '422': {$ref: '#/components/responses/ValidationError'}
         '429': {$ref: '#/components/responses/RateLimited'}
@@ -2029,9 +2028,10 @@ paths:
       description: |
         以虚拟联系人身份在指定会话（直接或群）发送消息：`sender_id=contact_id`、`source="impersonation"`、`actor_id=当前创建者`，落库 `meta.impersonated_by=创建者`，`group_id` 为群会话所属群 id。
         要求：调用者是创建者；虚拟联系人未注销；虚拟联系人是目标会话的活跃成员；**群聊**时创建者（调用者）也必须是该群的活跃成员（双方在群）。
+        **群禁言（OD-08）**：虚拟联系人在群内被禁言（`muted_until > now`）时不可代发；创建者被禁言时同样不可代发；返回 403 `muted`。AI 自动回复同样在入队/触发校验/写前复核与 `persist_outgoing` 统一拦截。
         创建者无需是直接会话成员——支持 POV 模式下在虚拟联系人↔好友的直达会话中代发（0.1.2 起）。
         `content_type=text|image|file`：image/file 需提供 `attachment_ids`（由创建者上传完成、purpose 分别为 `chat_image`/`chat_file` 的附件），消息结构与普通图片/文件消息完全一致（含稳定可下载 `attachments[].url`），群成员通过正常消息列表/同步即可看到。
-        请求与响应字段相对旧版无新增。非创建者返回 403 `not_virtual_owner`；虚拟联系人不在会话中，或群聊中创建者不在群内返回 403 `not_in_conversation`。
+        请求与响应字段相对旧版无新增。非创建者返回 403 `not_virtual_owner`；虚拟联系人不在会话中、群聊中创建者不在群内或任一方向被禁言返回 403（`not_in_conversation`/`muted`/`group_dissolved`）。
       parameters:
         - {$ref: '#/components/parameters/ContactIdPath'}
       requestBody:
@@ -2051,7 +2051,11 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Message'}
         '401': {$ref: '#/components/responses/Unauthorized'}
-        '403': {$ref: '#/components/responses/NotVirtualOwner'}
+        '403':
+          description: '非创建者（`not_virtual_owner`）、虚拟联系人/创建者不在群或不在会话（`not_in_conversation`）、群已解散（`group_dissolved`）或群内被禁言（`muted`）'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409':
           description: 虚拟联系人已注销（`virtual_contact_deleted`）
@@ -2651,7 +2655,7 @@ components:
           example:
             error:
               code: not_virtual_owner
-              message: 只有虚拟联系人的创建者可以执行该操作
+              message: 只有创建者可以执行该操作
               details: {contact_id: '0193b8f2-0000-7000-8000-000000000001'}
               request_id: req_40
     NotInConversation:
@@ -3664,18 +3668,32 @@ components:
       type: object
       description: 所有字段可选；旧客户端 `{refresh, context}` 完全兼容。
       properties:
-        mode: {type: string, enum: [default, refresh, replace], default: default, description: 'default=取缓存/生成；refresh=换一批（等价旧 refresh=true）；replace=单卡替换（配合 replace_card_id；未提供则等同 refresh）'}
+        mode: {type: string, enum: [default, refresh, replace], default: default, description: 'default=按 (user,hint) 取缓存/生成；refresh=换一批（等价旧 refresh=true，绕过并刷新缓存）；replace=单卡替换/换一个建议（配合 replace_card_id；未提供或缓存无此卡则等同 refresh）'}
         refresh: {type: boolean, default: false, description: 旧字段：true 等价 mode=refresh（忽略缓存重新生成）'}
         replace_card_id: {type: [string, 'null'], maxLength: 64, description: 'mode=replace 时要替换的卡片 id（来自上一次响应 cards[].id）；替换卡沿用该 id，其他卡保留'}
-        hint: {type: [string, 'null'], maxLength: 200, description: '可选用户补充关注点（如风格/主题偏好）；与旧 context 等价，hint 优先'}
-        context: {type: [string, 'null'], maxLength: 200, description: '旧字段：hint 的别名；敏感数据由服务端收集，不接收'}
+        hint: {type: [string, 'null'], maxLength: 200, description: '可选用户补充关注点（如风格/主题偏好）；与旧 context 等价，hint 优先；参与缓存键；>200 字返回 422 validation_error(field=hint)'}
+        context: {type: [string, 'null'], maxLength: 200, description: '旧字段：hint 的别名；参与缓存键；>200 字返回 422 validation_error(field=context)；敏感数据由服务端收集，不接收'}
+    AiSuggestionAction:
+      type: object
+      required: [label]
+      properties:
+        label: {type: string, minLength: 1, maxLength: 20, description: 按钮文案（客户端用 Mochi 原生按钮渲染）}
+        route:
+          type: [string, 'null']
+          enum: [open_chats, chats, 'zk://chats', 'zk://chat', 'zk://messages', 'zk://home/chats', open_contacts, contacts, 'zk://contacts', 'zk://home/contacts', open_moments, moments, 'zk://moments', 'zk://home/moments', open_me, me, 'zk://me', 'zk://profile', 'zk://home/me', compose_moment, new_moment, 'zk://moments/compose', 'zk://compose', open_ai_settings, ai_settings, 'zk://settings/ai', open_notifications, notifications, 'zk://settings/notifications', open_appearance, appearance, 'zk://settings/appearance', open_about, about, 'zk://settings/about', open_storage, storage, 'zk://settings/storage', refresh_suggestions, refresh, 'zk://refresh', 'zk://suggestions/refresh', null]
+          description: 客户端白名单应用内路由（可选）
     AiSuggestionCard:
       type: object
-      required: [id, html]
+      description: 结构化建议卡片（一卡一建议；客户端原生 Compose/Mochi 渲染；服务端不返回 AI HTML）
+      required: [id, title, body, created_at]
       properties:
         id: {type: string, minLength: 1, maxLength: 64, pattern: '^[a-z0-9][a-z0-9_-]*$', description: 卡片稳定 id（客户端 key / 单卡替换标识）}
-        html: {type: string, maxLength: 12288, description: '自包含 HTML 片段（内联 CSS/JS；客户端用沙箱 WebView 渲染；无外部网络资源/图片外链/iframe；可用 --zk-* CSS 变量）'}
-        height: {type: [integer, 'null'], minimum: 64, maximum: 800, description: '建议卡片高度（dp，客户端可自适应）'}
+        title: {type: string, minLength: 1, maxLength: 30, description: '建议标题（Prompt 要求 ≤14 字）'}
+        body: {type: string, minLength: 1, maxLength: 160, description: '1–2 句简洁可执行的建议说明（Prompt 要求 ≤60 字）'}
+        icon: {type: [string, 'null'], maxLength: 32, description: '可选：Lucide/Mochi 图标名（kebab-case）或单个 emoji；客户端用原生图标/文本渲染'}
+        accent: {type: [string, 'null'], enum: [accent, accent2, neutral, null], description: '可选：客户端 Mochi 主题强调色 token（未知值服务端丢弃）'}
+        action: {anyOf: [{$ref: '#/components/schemas/AiSuggestionAction'}, {type: 'null'}], description: '可选：卡片操作按钮（label + 白名单 route）'}
+        created_at: {type: string, format: date-time, description: 服务端生成时间}
     AiSuggestionItem:
       type: object
       required: [title, detail]
@@ -3697,11 +3715,11 @@ components:
         cards:
           type: array
           maxItems: 5
-          description: AI 自由创作卡片（正常 3–5 张；降级时为空数组）
+          description: 结构化建议卡片（一卡一建议，正常 3–5 张；降级时为空数组；不含 html 字段）
           items: {$ref: '#/components/schemas/AiSuggestionCard'}
         generated_at: {type: string, format: date-time}
         cached: {type: boolean}
-        replaced_card_id: {type: [string, 'null'], description: '成功执行单卡替换时为被替换的卡片 id；否则为 null'}
+        replaced_card_id: {type: [string, 'null'], description: '仅当本次请求成功执行单卡替换时为被替换的卡片 id；缓存命中/默认/刷新均为 null（缓存不保留该标记）'}
         error_code: {type: [string, 'null']}
         message: {type: [string, 'null']}
     PersonaDims:

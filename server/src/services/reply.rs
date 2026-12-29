@@ -81,7 +81,7 @@ fn default_tool_description(name: &str) -> String {
         "workspace_send_file" => {
             "把工作区中的图片/文件作为附件随回复发送到当前会话（path 为工作区相对路径；图片会按 image 消息发送，其他按 file 消息发送）".to_string()
         }
-        "reply" => "发送最终回复文本（可附工作区附件路径列表）".to_string(),
+        "reply" => "发送最终回复文本（附件请用 workspace_send_file 工具发送）".to_string(),
         "memory_save" => "保存值得长期记住的稳定事实或偏好".to_string(),
         "memory_search" => "检索长期记忆".to_string(),
         _ => format!("assistant tool: {name}"),
@@ -97,21 +97,7 @@ fn default_tool_schema(name: &str) -> serde_json::Value {
         }),
         "reply" => serde_json::json!({
             "type": "object",
-            "properties": {
-                "text": { "type": "string" },
-                "attachments": {
-                    "type": "array",
-                    "description": "optional workspace files to send as attachments",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string" },
-                            "caption": { "type": "string" }
-                        },
-                        "required": ["path"]
-                    }
-                }
-            },
+            "properties": { "text": { "type": "string" } },
             "required": ["text"]
         }),
         "bash" => serde_json::json!({

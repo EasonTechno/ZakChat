@@ -115,15 +115,35 @@ pub struct SuggestionsRequest {
     pub hint: Option<String>,
 }
 
-/// One AI-authored, self-contained HTML card rendered by the client in a
-/// sandboxed WebView. `html` is sanitized server-side (<= 12 KiB, inline CSS/JS
-/// only, no external resources/URLs/iframes/parent access).
+/// Optional call-to-action on a structured suggestion card. `route` is one of
+/// the client's allow-listed in-app routes (open_chats/... or zk://...).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuggestionAction {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+}
+
+/// One structured suggestion card (one card = one simple, actionable
+/// suggestion). The client renders `title`/`body`/`icon`/`accent`/`action`
+/// with native Compose + Mochi components; the server never returns AI-authored
+/// HTML/CSS/JS/SVG (the former free-form HTML card path was removed).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SuggestionCard {
     pub id: String,
-    pub html: String,
+    /// Short heading (<= 30 chars; prompt asks <= 14).
+    pub title: String,
+    /// Concise 1-2 sentence suggestion (<= 160 chars; prompt asks <= 60).
+    pub body: String,
+    /// Optional Lucide/Mochi icon name (kebab-case) or a single emoji.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub height: Option<u32>,
+    pub icon: Option<String>,
+    /// Optional theme accent token: `accent` | `accent2` | `neutral`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<SuggestionAction>,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

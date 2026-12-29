@@ -650,7 +650,7 @@ async fn smart_suggestions_use_byok_with_cache_and_never_fabricate() {
         .post(
             "/api/v1/ai/suggestions",
             Some(&alice.token),
-            Some(json!({})),
+            Some(json!({"context": "关注未读消息"})),
         )
         .await;
     assert_eq!(cached.status, StatusCode::OK);

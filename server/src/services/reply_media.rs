@@ -12,7 +12,7 @@
 //! contact so `persist_outgoing` / media access checks work unchanged (stable
 //! `/api/v1/media/{id}/content?token=...` download URL).
 
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -24,14 +24,17 @@ use crate::state::AppState;
 use crate::validation::{sanitize_file_name, validate_filename, validate_mime_type};
 
 pub const MAX_REPLY_ATTACHMENTS: usize = 9;
+/// Max unlinked ready attachments a contact may accumulate before new ones are
+/// rejected (orphans from failed/cancelled runs are also GC'd after 24h).
+const MAX_UNLINKED_PER_CONTACT: usize = 32;
+const ORPHAN_GC_AGE_SECS: i64 = 24 * 3600;
 
 fn mime_and_purpose(rel_path: &str) -> (&'static str, AttachmentPurpose) {
-    let ext = rel_path
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let file_name = rel_path.rsplit('/').next().unwrap_or("");
+    let ext = match file_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext.trim().to_ascii_lowercase(),
+        _ => String::new(),
+    };
     match ext.as_str() {
         "png" => ("image/png", AttachmentPurpose::ChatImage),
         "jpg" | "jpeg" => ("image/jpeg", AttachmentPurpose::ChatImage),
@@ -66,6 +69,95 @@ async fn ensure_active_contact(state: &AppState, contact_id: Uuid) -> AppResult<
     }
 }
 
+/// Marks unlinked ready `chat_*` attachments of `contact_id` as deleted
+/// (orphan GC on virtual-contact deletion or after 24h). Returns cleaned count.
+pub async fn cleanup_unlinked_attachments(
+    state: &AppState,
+    contact_id: Uuid,
+    older_than: Option<DateTime<Utc>>,
+) -> usize {
+    let now = Utc::now();
+    let mut cleaned = 0usize;
+    let Ok(list) = state.repos.attachments.list_by_uploader(contact_id).await else {
+        return 0;
+    };
+    for att in list {
+        if att.status != AttachmentStatus::Ready
+            || att.deleted_at.is_some()
+            || !matches!(
+                att.purpose,
+                AttachmentPurpose::ChatImage | AttachmentPurpose::ChatFile
+            )
+        {
+            continue;
+        }
+        if let Some(cutoff) = older_than {
+            if att.created_at >= cutoff {
+                continue;
+            }
+        }
+        if state
+            .repos
+            .attachments
+            .is_linked(att.id)
+            .await
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        if state
+            .repos
+            .attachments
+            .mark_deleted(att.id, now)
+            .await
+            .is_ok()
+        {
+            cleaned += 1;
+        }
+    }
+    cleaned
+}
+
+async fn enforce_unlinked_quota(state: &AppState, contact_id: Uuid) -> AppResult<()> {
+    cleanup_unlinked_attachments(
+        state,
+        contact_id,
+        Some(Utc::now() - Duration::seconds(ORPHAN_GC_AGE_SECS)),
+    )
+    .await;
+    let Ok(list) = state.repos.attachments.list_by_uploader(contact_id).await else {
+        return Ok(());
+    };
+    let mut unlinked = 0usize;
+    for att in list {
+        if att.status != AttachmentStatus::Ready
+            || att.deleted_at.is_some()
+            || !matches!(
+                att.purpose,
+                AttachmentPurpose::ChatImage | AttachmentPurpose::ChatFile
+            )
+        {
+            continue;
+        }
+        if !state
+            .repos
+            .attachments
+            .is_linked(att.id)
+            .await
+            .unwrap_or(true)
+        {
+            unlinked += 1;
+        }
+    }
+    if unlinked >= MAX_UNLINKED_PER_CONTACT {
+        return Err(AppError::validation(
+            "path",
+            "附件数量过多，请稍后重试或清理未发送的附件",
+        ));
+    }
+    Ok(())
+}
+
 /// Reads `rel_path` from the contact workspace and publishes it as a ready
 /// attachment owned by the contact. Returns the stored attachment row.
 pub async fn publish_workspace_file(
@@ -78,6 +170,7 @@ pub async fn publish_workspace_file(
     if rel_path.trim().is_empty() {
         return Err(AppError::validation("path", "工作区路径不能为空"));
     }
+    enforce_unlinked_quota(state, contact_id).await?;
     let store = state.workspace.clone();
     let path_owned = rel_path.trim().to_string();
     let file = tokio::task::spawn_blocking(move || store.read_file(contact_id, &path_owned))

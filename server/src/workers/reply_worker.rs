@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::error::AppResult;
 use crate::models::attachment::AttachmentPurpose;
-use crate::models::conversation::{Conversation, ConversationMember, ConversationType};
+use crate::models::conversation::{Conversation, ConversationType};
 use crate::models::message::{Message, MessageContentType, MessageSource};
 use crate::models::virtual_contact::{
     Memory, MemorySource, SandboxLogStream, VcRun, VcRunEventKind, VcRunStatus, VcRunView,
@@ -56,7 +56,7 @@ pub struct ReplyWorker {
     lock_ttl_secs: i64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct DrainOutcome {
     run_created: bool,
     events: Vec<ReplyProgressEvent>,
@@ -137,7 +137,7 @@ impl ReplyWorker {
             .state
             .repos
             .virtual_contacts
-            .claim_triggers(self.batch_size, now, stale_before)
+            .claim_triggers(self.batch_size, now, stale_before, self.max_attempts)
             .await?;
         let claimed = triggers.len();
         let mut by_contact: Vec<(Uuid, Vec<VcTrigger>)> = Vec::new();
@@ -387,6 +387,27 @@ impl ReplyWorker {
             }
             return Ok(());
         }
+        // OD-08: a muted virtual contact stops AI replies in the group.
+        if conversation.conversation_type == ConversationType::Group {
+            if let Some(gid) = conversation.group_id {
+                if crate::services::group::is_member_muted(&self.state, gid, contact_id, now)
+                    .await?
+                {
+                    for t in &triggers {
+                        self.mark_trigger(
+                            t,
+                            VcTriggerStatus::Skipped,
+                            Some("muted"),
+                            None,
+                            Some("muted"),
+                            now,
+                        )
+                        .await?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
 
         // Validate triggers individually; skip ones that no longer apply.
         let mut valid: Vec<ValidTrigger> = Vec::new();
@@ -579,7 +600,7 @@ impl ReplyWorker {
             network_allowlist: vcontact.network_allowlist.clone(),
             byok,
             workspace_files: if primary_policy.allow_tools {
-                self.workspace_file_list(contact_id)
+                self.workspace_file_list(contact_id).await
             } else {
                 Vec::new()
             },
@@ -731,7 +752,6 @@ impl ReplyWorker {
                 self.handle_reply(
                     contact_id,
                     &conversation,
-                    &active_members,
                     &valid,
                     primary_sender_id,
                     &draft_run,
@@ -883,7 +903,6 @@ impl ReplyWorker {
         &self,
         contact_id: Uuid,
         conversation: &Conversation,
-        active_members: &[ConversationMember],
         valid: &[ValidTrigger],
         primary_sender_id: Uuid,
         draft: &VcRun,
@@ -922,6 +941,36 @@ impl ReplyWorker {
                 None
             } else {
                 Some("group_dissolved")
+            }
+        } else {
+            None
+        };
+        let current_members = self
+            .state
+            .repos
+            .conversations
+            .list_members(conversation.id, true)
+            .await?;
+        let contact_still_active = current_members.iter().any(|m| m.user_id == contact_id);
+        let requester_still_active = current_members
+            .iter()
+            .any(|m| m.user_id == primary_sender_id);
+        let cancel_reason = if cancel_reason.is_some() {
+            cancel_reason
+        } else if !contact_still_active || !requester_still_active {
+            Some("conversation_unavailable")
+        } else if conversation.conversation_type == ConversationType::Group {
+            match conversation.group_id {
+                Some(gid) => {
+                    if crate::services::group::is_member_muted(&self.state, gid, contact_id, now)
+                        .await?
+                    {
+                        Some("muted")
+                    } else {
+                        None
+                    }
+                }
+                None => None,
             }
         } else {
             None
@@ -993,6 +1042,7 @@ impl ReplyWorker {
             .await?;
         }
         let (model, prompt_tokens, completion_tokens) = summarize_tokens(&drain.events);
+        let media_allowed = draft.allow_tools_snapshot;
         let mut specs: Vec<ReplyAttachmentSpec> = attachments.to_vec();
         if draft.allow_tools_snapshot {
             for spec in collect_tool_attachment_specs(&drain.events) {
@@ -1010,25 +1060,62 @@ impl ReplyWorker {
                 spec.caption = Some(content.chars().take(120).collect());
             }
         }
-        let resolved = if specs.is_empty() || !draft.allow_tools_snapshot {
+        let resolved = if specs.is_empty() || !media_allowed {
             Vec::new()
         } else {
             crate::services::reply_media::resolve_reply_attachments(&self.state, contact_id, &specs)
                 .await
         };
+        let fallback_caption = specs.iter().find_map(|s| {
+            s.caption
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(|c| c.chars().take(500).collect::<String>())
+        });
         let caption: Option<String> = {
             let trimmed = content.trim();
             if trimmed.is_empty() {
-                None
+                fallback_caption
             } else {
                 Some(trimmed.chars().take(500).collect())
             }
         };
-        let mut persisted: Vec<Message> = Vec::new();
+
+        // P1-2: empty text + no valid attachments must terminate the trigger
+        // (never persist an empty text message / loop on lock timeout).
+        if resolved.is_empty() && content.trim().is_empty() {
+            self.cleanup_spec_attachments(contact_id, &specs).await;
+            if drain.run_created {
+                let _ = self
+                    .cancel_run(
+                        draft,
+                        VcRunStatus::Cancelled,
+                        "empty_reply",
+                        Some("empty_reply".to_string()),
+                        now,
+                    )
+                    .await;
+            }
+            let run_id = drain.run_created.then_some(draft.id);
+            for v in valid {
+                self.mark_trigger(
+                    &v.trigger,
+                    VcTriggerStatus::Skipped,
+                    Some("empty_reply"),
+                    run_id,
+                    Some("empty_reply"),
+                    now,
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+        let mut inputs: Vec<OutgoingInput> = Vec::new();
         if resolved.is_empty() {
-            let input = OutgoingInput {
+            inputs.push(OutgoingInput {
                 conversation: conversation.clone(),
-                active_members: active_members.to_vec(),
+                active_members: current_members.clone(),
                 sender_id: contact_id,
                 actor_id: None,
                 source: MessageSource::Ai,
@@ -1045,10 +1132,7 @@ impl ReplyWorker {
                     "latency_ms": now.signed_duration_since(draft.created_at).num_milliseconds().max(0),
                 }),
                 now,
-            };
-            let (saved, _view, _created, _recipients) =
-                persist_outgoing(&self.state, input).await?;
-            persisted.push(saved);
+            });
         } else {
             let mut image_ids: Vec<Uuid> = Vec::new();
             let mut file_ids: Vec<Uuid> = Vec::new();
@@ -1071,9 +1155,9 @@ impl ReplyWorker {
                 groups.push((MessageContentType::File, file_ids, group_caption));
             }
             for (idx, (ctype, ids, group_caption)) in groups.into_iter().enumerate() {
-                let input = OutgoingInput {
+                inputs.push(OutgoingInput {
                     conversation: conversation.clone(),
-                    active_members: active_members.to_vec(),
+                    active_members: current_members.clone(),
                     sender_id: contact_id,
                     actor_id: None,
                     source: MessageSource::Ai,
@@ -1090,10 +1174,58 @@ impl ReplyWorker {
                         "latency_ms": now.signed_duration_since(draft.created_at).num_milliseconds().max(0),
                     }),
                     now,
-                };
-                let (saved, _view, _created, _recipients) =
-                    persist_outgoing(&self.state, input).await?;
-                persisted.push(saved);
+                });
+            }
+        }
+        let mut persisted: Vec<Message> = Vec::new();
+        for input in inputs {
+            match persist_outgoing(&self.state, input).await {
+                Ok((saved, _view, _created, _recipients)) => persisted.push(saved),
+                Err(err) => {
+                    // P1-2: persistence failures must never leave the trigger
+                    // `running` for infinite lock-timeout reclaims.
+                    self.cleanup_resolved_attachments(contact_id, &resolved)
+                        .await;
+                    let err_code = err.code();
+                    let message = err.body(crate::error::current_request_id()).error.message;
+                    if err_code == "muted" {
+                        if drain.run_created {
+                            let _ = self
+                                .cancel_run(
+                                    draft,
+                                    VcRunStatus::Cancelled,
+                                    "muted",
+                                    Some(message),
+                                    now,
+                                )
+                                .await;
+                        }
+                        let run_id = drain.run_created.then_some(draft.id);
+                        for v in valid {
+                            self.mark_trigger(
+                                &v.trigger,
+                                VcTriggerStatus::Cancelled,
+                                Some("muted"),
+                                run_id,
+                                Some("muted"),
+                                now,
+                            )
+                            .await?;
+                        }
+                        return Ok(());
+                    }
+                    self.handle_failure(
+                        contact_id,
+                        conversation,
+                        valid,
+                        draft,
+                        drain.clone(),
+                        &format!("reply persist failed: {err_code}: {message}"),
+                        now,
+                    )
+                    .await?;
+                    return Ok(());
+                }
             }
         }
         let saved_message = persisted.first().cloned().ok_or_else(|| {
@@ -1289,12 +1421,17 @@ impl ReplyWorker {
         .await;
     }
 
-    fn workspace_file_list(&self, contact_id: Uuid) -> Vec<String> {
-        let result = self.state.workspace.execute_tool(
-            contact_id,
-            "workspace_list",
-            &serde_json::json!({"path": "", "recursive": true}),
-        );
+    async fn workspace_file_list(&self, contact_id: Uuid) -> Vec<String> {
+        let store = self.state.workspace.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            store.execute_tool(
+                contact_id,
+                "workspace_list",
+                &serde_json::json!({"path": "", "recursive": true}),
+            )
+        })
+        .await
+        .unwrap_or(serde_json::Value::Null);
         result
             .pointer("/output/entries")
             .and_then(|v| v.as_array())
@@ -1303,11 +1440,74 @@ impl ReplyWorker {
                     .iter()
                     .filter(|e| e.get("kind").and_then(|k| k.as_str()) == Some("file"))
                     .filter_map(|e| e.get("path").and_then(|p| p.as_str()))
-                    .map(str::to_string)
+                    .filter(|p| {
+                        !p.chars().any(|c| c.is_control())
+                            && crate::services::workspace::normalize_rel_path(p)
+                                .map(|rel| !rel.is_empty() && rel.len() <= 200)
+                                .unwrap_or(false)
+                    })
                     .take(30)
+                    .map(str::to_string)
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    async fn cleanup_spec_attachments(&self, contact_id: Uuid, specs: &[ReplyAttachmentSpec]) {
+        let mut ids: Vec<Uuid> = specs.iter().filter_map(|s| s.attachment_id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        ids.sort();
+        ids.dedup();
+        for id in ids {
+            if let Ok(Some(att)) = self.state.repos.attachments.find(id).await {
+                if att.uploader_id == contact_id {
+                    let linked = self
+                        .state
+                        .repos
+                        .attachments
+                        .is_linked(id)
+                        .await
+                        .unwrap_or(true);
+                    if !linked {
+                        let _ = self
+                            .state
+                            .repos
+                            .attachments
+                            .mark_deleted(id, Utc::now())
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn cleanup_resolved_attachments(
+        &self,
+        contact_id: Uuid,
+        resolved: &[crate::models::attachment::Attachment],
+    ) {
+        for att in resolved {
+            if att.uploader_id != contact_id {
+                continue;
+            }
+            let linked = self
+                .state
+                .repos
+                .attachments
+                .is_linked(att.id)
+                .await
+                .unwrap_or(true);
+            if !linked {
+                let _ = self
+                    .state
+                    .repos
+                    .attachments
+                    .mark_deleted(att.id, Utc::now())
+                    .await;
+            }
+        }
     }
 
     async fn owner_of(&self, contact_id: Uuid) -> Option<Uuid> {
@@ -1358,6 +1558,28 @@ impl ReplyWorker {
 /// Extracts attachments published by the `workspace_send_file` tool from the
 /// run's tool_result events (successful results only).
 fn collect_tool_attachment_specs(events: &[ReplyProgressEvent]) -> Vec<ReplyAttachmentSpec> {
+    let mut captions: HashMap<String, String> = HashMap::new();
+    for event in events {
+        if event.kind != VcRunEventKind::ToolCall {
+            continue;
+        }
+        if event.payload.get("tool").and_then(|v| v.as_str()) != Some("workspace_send_file") {
+            continue;
+        }
+        let Some(id) = event.payload.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if let Some(caption) = event
+            .payload
+            .get("args")
+            .and_then(|a| a.get("caption"))
+            .and_then(|c| c.as_str())
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            captions.insert(id.to_string(), caption.chars().take(200).collect());
+        }
+    }
     let mut out: Vec<ReplyAttachmentSpec> = Vec::new();
     for event in events {
         if event.kind != VcRunEventKind::ToolResult {
@@ -1395,7 +1617,11 @@ fn collect_tool_attachment_specs(events: &[ReplyProgressEvent]) -> Vec<ReplyAtta
             continue;
         };
         if !out.iter().any(|s| s.attachment_id == Some(id)) {
-            out.push(ReplyAttachmentSpec::from_attachment_id(id));
+            let mut spec = ReplyAttachmentSpec::from_attachment_id(id);
+            if let Some(call_id) = event.payload.get("id").and_then(|v| v.as_str()) {
+                spec.caption = captions.get(call_id).cloned();
+            }
+            out.push(spec);
         }
     }
     out

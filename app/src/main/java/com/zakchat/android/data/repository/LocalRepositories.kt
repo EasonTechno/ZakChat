@@ -408,7 +408,7 @@ class LocalAuthRepository(
     private fun mergeProfile(local: UserProfile, remote: UserProfile): UserProfile {
         val keepLocalAvatar = local.avatarPath?.takeIf { it.startsWith("/") && File(it).exists() }
         val nickname = remote.nickname.ifBlank { local.nickname }
-        val avatar = keepLocalAvatar ?: remote.avatarPath ?: local.avatarPath
+        val avatar = keepLocalAvatar ?: remote.avatarPath
         return remote.copy(
             id = remote.id.ifBlank { local.id },
             zakId = remote.zakId.ifBlank { local.zakId },
@@ -515,7 +515,7 @@ class LocalChatRepository(
             val merged = r.copy(
                 draft = local?.draft.orEmpty(),
                 title = r.title.ifBlank { local?.title.orEmpty() },
-                avatarPath = local?.avatarPath?.takeIf { it.startsWith("/") } ?: r.avatarPath ?: local?.avatarPath,
+                avatarPath = local?.avatarPath?.takeIf { it.startsWith("/") } ?: r.avatarPath,
             )
             persist(merged)
             accepted += merged
@@ -1164,7 +1164,7 @@ class LocalContactRepository(
             val local = existing[remote.id]
             val merged = remote.copy(
                 note = local?.note.orEmpty(),
-                avatarPath = local?.avatarPath?.takeIf { it.startsWith("/") } ?: remote.avatarPath ?: local?.avatarPath,
+                avatarPath = local?.avatarPath?.takeIf { it.startsWith("/") } ?: remote.avatarPath,
                 createdAt = remote.createdAt.takeIf { it > 0 } ?: (local?.createdAt ?: 0L),
             )
             persist(merged)
@@ -1711,7 +1711,7 @@ class LocalVirtualContactRepository(
     private fun mergeRemote(remote: VirtualContact): VirtualContact {
         val local = _virtualContacts.value.firstOrNull { it.id == remote.id }
         val merged = remote.copy(
-            avatarPath = remote.avatarPath ?: local?.avatarPath,
+            avatarPath = remote.avatarPath ?: local?.avatarPath?.takeIf { it.startsWith("/") },
             note = local?.note.orEmpty(),
             persona = remote.persona.ifBlank { local?.persona.orEmpty() },
             replyStyle = local?.replyStyle ?: ReplyStyle.Balanced,
@@ -1731,7 +1731,7 @@ class LocalVirtualContactRepository(
             val local = existing[r.id]
             loadPrefs(
                 r.copy(
-                    avatarPath = r.avatarPath ?: local?.avatarPath,
+                    avatarPath = r.avatarPath ?: local?.avatarPath?.takeIf { it.startsWith("/") },
                     note = local?.note.orEmpty(),
                     persona = r.persona.ifBlank { local?.persona.orEmpty() },
                     replyStyle = local?.replyStyle ?: ReplyStyle.Balanced,
@@ -2253,6 +2253,7 @@ class LocalVirtualSocialRepository(
                     direction = VirtualRequestDirection.Outgoing,
                     status = status,
                     createdAt = friendship.createdAt.takeIf { it > 0 } ?: now(),
+                    avatarUrl = other.avatarUrl,
                 )
                 mutex.withLock {
                     _requests.value = (_requests.value.filterNot { it.id == created.id } + created).sortedByDescending { it.createdAt }

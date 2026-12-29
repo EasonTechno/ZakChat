@@ -735,7 +735,8 @@ class HttpZakChatApi(
         val body = JSONObject().apply {
             put("provider", provider)
             put("model", model)
-            if (!baseUrl.isNullOrBlank()) put("base_url", baseUrl.trim()) else put("base_url", JSONObject.NULL)
+            // 契约为 base_url?/api_key? 可选：留空时省略，由服务端使用预设默认地址 / 保留旧 key
+            if (!baseUrl.isNullOrBlank()) put("base_url", baseUrl.trim())
             if (!apiKey.isNullOrBlank()) put("api_key", apiKey.trim())
         }
         parseAiConfig(execute("PUT", "/api/v1/me/ai-config", body = body))
@@ -746,7 +747,8 @@ class HttpZakChatApi(
     }
 
     override suspend fun testAiConfig(): AiConfigTestResult = withContext(Dispatchers.IO) {
-        parseAiConfigTest(execute("POST", "/api/v1/me/ai-config/test", body = JSONObject(), readTimeoutMs = 65000))
+        // 契约：POST /me/ai-config/test 无请求体（使用已保存配置），仅需 Bearer 鉴权
+        parseAiConfigTest(execute("POST", "/api/v1/me/ai-config/test", readTimeoutMs = 65000))
     }
 
     override suspend fun createAiSuggestions(refresh: Boolean, context: String?): AiSuggestionsResult = withContext(Dispatchers.IO) {
@@ -1017,6 +1019,7 @@ class HttpZakChatApi(
             direction = direction,
             status = status,
             createdAt = parseIsoTime(json.textOrNull("created_at")).takeIf { it > 0 } ?: System.currentTimeMillis(),
+            avatarUrl = other?.textOrNull("avatar_url")?.takeIf { it.isNotBlank() },
         )
     }
 

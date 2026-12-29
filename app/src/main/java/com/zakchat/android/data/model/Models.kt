@@ -165,6 +165,7 @@ data class FriendRequest(
     val createdAt: Long = 0L,
     val outgoing: Boolean = false,
     val userId: String? = null,
+    val avatarUrl: String? = null,
 )
 
 data class GroupMemberInfo(
@@ -199,6 +200,7 @@ data class MomentComment(
     val replyToName: String? = null,
     val authorId: String = "",
     val replyToId: String? = null,
+    val authorAvatarPath: String? = null,
 )
 
 data class Moment(
@@ -256,12 +258,15 @@ data class VirtualContact(
 
 enum class MemorySource(val label: String, val displayName: String) {
     Manual("manual", "手动"),
-    Impersonation("impersonation", "代它说话"),
-    Ai("ai", "自动");
+    Impersonation("impersonation", "代发"),
+    Ai("ai", "AI 生成");
 
     companion object {
-        fun fromLabel(label: String?): MemorySource =
-            entries.firstOrNull { it.label == label } ?: Manual
+        fun fromLabel(label: String?): MemorySource = when (label?.trim()?.lowercase()) {
+            "impersonation", "impersonate" -> Impersonation
+            "ai", "auto", "assistant" -> Ai
+            else -> Manual
+        }
     }
 }
 
@@ -598,6 +603,7 @@ data class VirtualFriendRequest(
     val direction: VirtualRequestDirection = VirtualRequestDirection.Incoming,
     val status: FriendRequestStatus = FriendRequestStatus.Pending,
     val createdAt: Long = 0L,
+    val avatarUrl: String? = null,
 )
 
 // ---------------------------------------------------------------- BYOK AI

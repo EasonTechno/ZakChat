@@ -1,7 +1,13 @@
 package com.zakchat.android
 
 import android.app.Application
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Build
+import android.os.SystemClock
 import coil.ImageLoader
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
 import com.zakchat.android.data.local.LocalStore
 import com.zakchat.android.data.media.LocalMediaRepository
 import com.zakchat.android.data.media.MediaUrlResolver
@@ -42,11 +48,17 @@ import com.zakchat.android.domain.VirtualContactEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** 聊天输入框待发送附件（内存草稿，发送或清空后释放）。 */
 class ChatDraftStore {
@@ -191,9 +203,20 @@ class AppGraph(val application: Application) {
         imSidecar = imSidecar,
     )
 
-    // G2：Coil 仅作为非 UI 图片加载基础设施（默认内存缓存 + 磁盘缓存），图片展示仍由 mochi 内容槽承载
+    // G2：Coil 仅作为非 UI 图片加载基础设施（内存缓存 + 本地磁盘缓存），图片展示仍由 mochi 内容槽承载
     val imageLoader: ImageLoader = ImageLoader.Builder(application)
         .okHttpClient(com.zakchat.android.data.ServerPolicy.mediaClient())
+        .memoryCache {
+            MemoryCache.Builder(application)
+                .maxSizePercent(0.25)
+                .build()
+        }
+        .diskCache {
+            DiskCache.Builder()
+                .directory(application.cacheDir.resolve("image_cache"))
+                .maxSizePercent(0.05)
+                .build()
+        }
         .build()
     val engine = VirtualContactEngine(this)
     val chatDrafts = ChatDraftStore()
@@ -203,6 +226,49 @@ class AppGraph(val application: Application) {
     private val _mediaReloadTick = MutableStateFlow(0)
     val mediaReloadTick: StateFlow<Int> = _mediaReloadTick.asStateFlow()
     fun bumpMediaReload() { _mediaReloadTick.update { it + 1 } }
+
+    /** 头像/图片加载失败时的资料刷新节流与单飞控制。 */
+    private val avatarRefreshLock = Any()
+    private var lastAvatarRefreshAt = 0L
+    private val avatarRefreshMutex = Mutex()
+
+    fun requestAvatarRefresh() {
+        scope.launch { refreshAvatarData() }
+    }
+
+    /**
+     * 重新拉取用户资料 / 联系人 / 会话 / 朋友圈中的最新 avatar_url 并落本地缓存。
+     * 返回值表示本次是否实际发起了刷新；并发调用会等待进行中的刷新完成。
+     */
+    suspend fun refreshAvatarData(minIntervalMs: Long = 8000L): Boolean = withContext(Dispatchers.IO) {
+        val shouldRun = synchronized(avatarRefreshLock) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastAvatarRefreshAt < minIntervalMs) false else {
+                lastAvatarRefreshAt = now
+                true
+            }
+        }
+        if (!shouldRun) {
+            withTimeoutOrNull(3000) { avatarRefreshMutex.withLock { } }
+            return@withContext false
+        }
+        avatarRefreshMutex.withLock {
+            withTimeoutOrNull(6000) {
+                supervisorScope {
+                    val jobs = listOf(
+                        async { runCatching { auth.refreshProfile() } },
+                        async { runCatching { contacts.refresh() } },
+                        async { runCatching { contacts.refreshRequests() } },
+                        async { runCatching { virtualContacts.refresh() } },
+                        async { runCatching { chat.pullConversations() } },
+                        async { runCatching { moments.refresh() } },
+                    )
+                    jobs.forEach { job -> runCatching { job.await() } }
+                }
+            }
+        }
+        true
+    }
 
     private var booted = false
 
@@ -219,6 +285,20 @@ class AppGraph(val application: Application) {
         virtualImpl.onOwnedChanged = {
             runCatching { contactImpl.refresh() }
             runCatching { chatImpl.pullConversations() }
+        }
+        registerNetworkReload()
+    }
+
+    /** 网络恢复时触发图片/头像重新加载（离线期间失败的图片可自动恢复）。 */
+    private fun registerNetworkReload() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        runCatching {
+            val cm = application.getSystemService(ConnectivityManager::class.java) ?: return
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    bumpMediaReload()
+                }
+            })
         }
     }
 

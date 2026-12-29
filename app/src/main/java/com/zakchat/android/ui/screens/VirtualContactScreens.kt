@@ -1134,7 +1134,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                                 MochiListRow(
                                     title = request.name,
                                     subtitle = request.note.ifBlank { null },
-                                    leading = { MochiAvatarFor(request.name, null, 36.dp) },
+                                    leading = { MochiAvatarFor(request.name, request.avatarUrl, 36.dp) },
                                     trailing = {
                                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                             MochiButton(
@@ -1200,7 +1200,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                             MochiListRow(
                                 title = request.name,
                                 subtitle = request.note.ifBlank { null },
-                                leading = { MochiAvatarFor(request.name, null, 36.dp) },
+                                leading = { MochiAvatarFor(request.name, request.avatarUrl, 36.dp) },
                                 status = { MochiListStatusChip(text = request.status.label) },
                             )
                         }
@@ -1267,7 +1267,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                     .sortedByDescending { it.createdAt }
                 val totalMemories = memoriesAll.count { it.virtualId == virtual.id }
                 item(key = "memory-add") {
-                    MochiListSection(header = "记忆", footer = "记忆来源分为手动、代它说话与自动；长按条目可删除。") {
+                    MochiListSection(header = "记忆") {
                         MochiListInputRow(
                             title = "添加记忆",
                             value = "$totalMemories 条",
@@ -1288,7 +1288,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                     MochiSegmentedControl(
                         selectedIndex = memoryFilter,
                         onSelect = { memoryFilter = it },
-                        items = persistentListOf("全部", "手动", "代它说话", "自动"),
+                        items = persistentListOf("全部", "手动", "代发", "AI 生成"),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -1296,7 +1296,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                     item(key = "memory-empty") {
                         MochiEmptyState(
                             title = "没有记忆",
-                            message = "手动添加，或通过代它说话 / 自动回复积累记忆。",
+                            message = "手动添加，或通过代发 / AI 自动回复积累记忆。",
                             icon = { MochiLucideIcon("sparkles", size = 48.dp) },
                         )
                     }

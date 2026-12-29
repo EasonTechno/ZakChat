@@ -16,10 +16,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,12 +33,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.zakchat.android.AppGraph
 import com.zakchat.android.data.model.Attachment
@@ -101,7 +109,9 @@ import ui.feice.mochi.list.MochiListCard
 import ui.feice.mochi.list.MochiListIconTile
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
+import ui.feice.mochi.effect.shadow.drawMochiShadow
 import ui.feice.mochi.navigation.MochiLazyLargeTitleScaffold
+import ui.feice.mochi.theme.MochiDefaults
 import ui.feice.mochi.theme.MochiTheme
 import ui.feice.mochi.theme.emphasized
 
@@ -155,9 +165,39 @@ fun MomentsTab() {
         }.toMap()
     }
 
+    val density = LocalDensity.current
+    val statusBarTop = with(density) { WindowInsets.statusBars.getTop(density).toDp() }
+    val coverHeight = 276.dp + statusBarTop
+    val coverSpacer = 102.dp
+    // 登出会清空本地媒体；封面文件已不存在时按未设置封面处理，避免出现空白封面
+    val coverPath = settings.momentsCoverPath?.takeIf { raw ->
+        raw.startsWith("http://") || raw.startsWith("https://") || java.io.File(raw).exists()
+    }
+    val momentsListState = rememberLazyListState()
+    val coverControlsVisible by remember {
+        derivedStateOf {
+            momentsListState.firstVisibleItemIndex == 0 && momentsListState.firstVisibleItemScrollOffset < 24
+        }
+    }
+    // 顶部封面随滚动渐隐为页面底色，避免内容滑动到大标题下方时重叠
+    val scrollFade by remember {
+        derivedStateOf {
+            val index = momentsListState.firstVisibleItemIndex
+            val offset = momentsListState.firstVisibleItemScrollOffset
+            if (index > 0) 1f else (offset / 120f).coerceIn(0f, 1f)
+        }
+    }
+    val pageBackground = MochiDefaults.groupedBackground().copy(alpha = scrollFade)
+
     Box(Modifier.fillMaxSize()) {
+        MomentsCoverHeader(
+            coverPath = coverPath,
+            coverHeight = coverHeight,
+        )
         MochiLazyLargeTitleScaffold(
             title = "朋友圈",
+            background = pageBackground,
+            listState = momentsListState,
             modifier = Modifier.fillMaxSize().mochiBackdropSource(backdrop).mochiSheetBackdrop(shareSheet),
             subtitle = if (moments.isEmpty()) null else "${moments.size} 条动态",
             actions = {
@@ -174,73 +214,10 @@ fun MomentsTab() {
             },
         ) {
             item(key = "moments-cover") {
-                val coverPath = settings.momentsCoverPath
                 Column(Modifier.fillMaxWidth()) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(156.dp)
-                            .clip(ui.feice.mochi.shape.MochiRoundedRectangle(24.dp))
-                            .background(
-                                if (coverPath == null) {
-                                    // 中性表面渐变，避免主题 tertiaryContainer 在 Monet 下调成大片紫色
-                                    Brush.linearGradient(listOf(cs.surfaceContainerHigh, cs.surfaceContainerHighest))
-                                } else {
-                                    Brush.linearGradient(listOf(cs.surfaceContainerHigh, cs.surfaceContainerHigh))
-                                },
-                            ),
-                    ) {
-                        if (coverPath != null) {
-                            MediaImage(
-                                path = coverPath,
-                                modifier = Modifier.fillMaxSize(),
-                                contentDescription = "朋友圈封面",
-                                contentScale = ContentScale.Crop,
-                                maxSize = 1200,
-                            )
-                        } else {
-                            Column(
-                                modifier = Modifier.align(Alignment.Center),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                MochiLucideIcon("images", size = 30.dp, tint = cs.onSurfaceVariant.copy(alpha = 0.78f))
-                                Text(
-                                    text = "还没有封面背景",
-                                    style = MochiTheme.textStyles.footnote.emphasized(),
-                                    color = cs.onSurfaceVariant.copy(alpha = 0.78f),
-                                )
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            MochiButton(
-                                onClick = {
-                                    coverPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                                },
-                                style = MochiButtonStyle.Tonal,
-                            ) {
-                                Text(if (coverPath == null) "设置封面" else "更换封面")
-                            }
-                            if (coverPath != null) {
-                                MochiIconButton(
-                                    onClick = {
-                                        graph.settings.setMomentsCover(null)
-                                        toast.show("已恢复默认封面")
-                                    },
-                                    style = MochiButtonStyle.Tonal,
-                                    size = 40.dp,
-                                ) {
-                                    MochiLucideIcon("rotate-ccw", contentDescription = "恢复默认封面")
-                                }
-                            }
-                        }
-                    }
+                    Spacer(Modifier.height(coverSpacer))
                     Row(
-                        Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp),
+                        Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
@@ -301,6 +278,36 @@ fun MomentsTab() {
             }
         }
 
+        if (coverControlsVisible) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = coverHeight - 56.dp, end = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                MochiButton(
+                    onClick = {
+                        coverPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    style = MochiButtonStyle.Tonal,
+                ) {
+                    Text(if (coverPath == null) "设置封面" else "更换封面")
+                }
+                if (coverPath != null) {
+                    MochiIconButton(
+                        onClick = {
+                            graph.settings.setMomentsCover(null)
+                            toast.show("已恢复默认封面")
+                        },
+                        style = MochiButtonStyle.Tonal,
+                        size = 40.dp,
+                    ) {
+                        MochiLucideIcon("rotate-ccw", contentDescription = "恢复默认封面")
+                    }
+                }
+            }
+        }
         MochiLightbox(
             state = lightbox,
             backdrop = backdrop,
@@ -705,6 +712,88 @@ fun MomentsTab() {
     }
 }
 
+/** 朋友圈顶部全宽背景封面（非卡片）：真顶部通栏图 + 上下渐隐蒙层 + 底部投影，与昵称/动态列表区分。 */
+@Composable
+private fun MomentsCoverHeader(
+    coverPath: String?,
+    coverHeight: Dp,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MochiTheme.colorScheme
+    val shadows = MochiTheme.shadows
+    val darkTheme = cs.isDark
+    val shadowColor = cs.shadow
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(coverHeight)
+            .drawWithCache {
+                val rect = Rect(0f, 0f, size.width, size.height)
+                onDrawBehind {
+                    drawMochiShadow(
+                        rect = rect,
+                        cornerRadius = 0f,
+                        shadow = shadows.lifted.resolve(this, darkTheme, visibility = 0.95f),
+                        color = shadowColor,
+                    )
+                }
+            }
+            .background(
+                if (coverPath == null) {
+                    Brush.verticalGradient(
+                        listOf(
+                            cs.primaryContainer.copy(alpha = 0.55f),
+                            cs.tertiaryContainer.copy(alpha = 0.42f),
+                            cs.surfaceContainerHigh,
+                        ),
+                    )
+                } else {
+                    Brush.verticalGradient(listOf(cs.surfaceContainerHigh, cs.surfaceContainerHigh))
+                },
+            ),
+    ) {
+        if (coverPath != null) {
+            MediaImage(
+                path = coverPath,
+                modifier = Modifier.fillMaxSize(),
+                contentDescription = "朋友圈封面",
+                contentScale = ContentScale.Crop,
+                maxSize = 1400,
+            )
+            // 顶部轻蒙层：保证大标题/状态栏在任意封面图上都可读
+            Box(
+                Modifier.matchParentSize().background(
+                    Brush.verticalGradient(
+                        0f to cs.background.copy(alpha = 0.88f),
+                        0.50f to cs.background.copy(alpha = 0.78f),
+                        0.66f to cs.background.copy(alpha = 0.28f),
+                        0.78f to Color.Transparent,
+                    ),
+                ),
+            )
+            // 底部渐隐到页面背景色，图片边缘与下方昵称/动态柔和过渡
+            Box(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(84.dp).background(
+                    Brush.verticalGradient(listOf(Color.Transparent, cs.background)),
+                ),
+            )
+        } else {
+            Column(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                MochiLucideIcon("images", size = 30.dp, tint = cs.onSurfaceVariant.copy(alpha = 0.78f))
+                Text(
+                    text = "还没有封面背景",
+                    style = MochiTheme.textStyles.footnote.emphasized(),
+                    color = cs.onSurfaceVariant.copy(alpha = 0.78f),
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun MomentCard(
     moment: Moment,
@@ -946,7 +1035,7 @@ private fun MomentCard(
                             verticalAlignment = Alignment.Top,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            MochiAvatarFor(comment.authorName, null, 22.dp)
+                            MochiAvatarFor(comment.authorName, comment.authorAvatarPath, 22.dp)
                             Column(Modifier.weight(1f)) {
                                 Text(
                                     text = if (comment.replyToName != null) "${comment.authorName} 回复 ${comment.replyToName}" else comment.authorName,

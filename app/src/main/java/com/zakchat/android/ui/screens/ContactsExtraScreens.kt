@@ -123,7 +123,7 @@ fun FriendRequestsScreen() {
                                     else -> "请求添加你为好友"
                                 }
                             },
-                            leading = { MochiAvatarFor(request.name, null, 36.dp) },
+                            leading = { MochiAvatarFor(request.name, request.avatarUrl, 36.dp) },
                             status = {
                                 MochiListStatusChip(
                                     text = when {

@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 import java.nio.charset.Charset
+import coil.request.ErrorResult
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import coil.size.Scale
@@ -41,6 +42,7 @@ import kotlinx.collections.immutable.toImmutableList
 import com.zakchat.android.data.remote.ApiException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -114,17 +116,48 @@ object Routes {
  * 画面仍由 mochi 组件内容槽（MochiProgressiveImage / MochiLightbox 等）承载。
  */
 /** G2：Coil 仅作图片基础设施（解码 / 内存与磁盘缓存为 Bitmap），供 mochi 内容槽使用。 */
-suspend fun loadMediaBitmap(
+private data class MediaLoadOutcome(
+    val bitmap: ImageBitmap? = null,
+    val httpStatus: Int? = null,
+    val error: Throwable? = null,
+)
+
+private val MediaContentIdRegex = Regex("/api/v1/media/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/content")
+private val UuidInUrlRegex = Regex("([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
+
+/** 从稳定的头像/媒体 URL（或旧预签名 URL 的对象键）中提取附件 ID，用于 403/404 后刷新 URL 与稳定磁盘缓存键。 */
+internal fun attachmentIdFromUrl(url: String?): String? {
+    val raw = url?.trim().orEmpty()
+    if (raw.isEmpty()) return null
+    MediaContentIdRegex.find(raw)?.groupValues?.getOrNull(1)?.let { return it.lowercase() }
+    val withoutQuery = raw.substringBefore('?').substringBefore('#')
+    val lower = withoutQuery.lowercase()
+    if (lower.contains("/avatar/") || lower.contains("/media/") || raw.contains("X-Amz-", ignoreCase = true)) {
+        UuidInUrlRegex.find(withoutQuery)?.groupValues?.getOrNull(1)?.let { return it.lowercase() }
+    }
+    return null
+}
+
+internal fun resolveMediaUrl(graph: AppGraph, target: String): String {
+    val trimmed = target.trim()
+    val base = graph.api.baseUrl.trimEnd('/')
+    return if (trimmed.startsWith("/api/")) base + trimmed else trimmed
+}
+
+private suspend fun loadLocalBitmap(graph: AppGraph, path: String, maxSize: Int): ImageBitmap? = withContext(Dispatchers.IO) {
+    val localPath = if (path.startsWith("file://")) android.net.Uri.parse(path).path ?: path else path
+    runCatching { graph.media.decodeBitmap(localPath, maxSize)?.asImageBitmap() }.getOrNull()
+}
+
+private suspend fun executeImageRequest(
     context: android.content.Context,
     graph: AppGraph,
-    target: String,
+    url: String,
+    cacheKey: String,
     maxSize: Int,
-    attachmentId: String? = null,
-): ImageBitmap? = withContext(Dispatchers.IO) {
-    val remote = target.startsWith("http://") || target.startsWith("https://")
-    val cacheKey = attachmentId?.takeIf { it.isNotBlank() } ?: target
-    val diskKey = if (remote || attachmentId != null) "zakchat-media:$cacheKey" else null
-    suspend fun tryLoad(url: String): ImageBitmap? = runCatching {
+    diskKey: String?,
+): MediaLoadOutcome = withContext(Dispatchers.IO) {
+    runCatching {
         val request = ImageRequest.Builder(context.applicationContext)
             .data(url)
             .size(maxSize, maxSize)
@@ -133,24 +166,83 @@ suspend fun loadMediaBitmap(
             .memoryCacheKey("zakchat:$cacheKey@$maxSize")
             .apply { if (diskKey != null) diskCacheKey(diskKey) }
             .build()
-        val result = graph.imageLoader.execute(request)
-        ((result as? SuccessResult)?.drawable as? BitmapDrawable)?.bitmap?.asImageBitmap()
-    }.getOrNull()
-
-    val preferred = if (remote && attachmentId != null) graph.mediaUrls.cached(attachmentId) ?: target else target
-    tryLoad(preferred)?.let { return@withContext it }
-    if (remote && attachmentId != null) {
-        // URL 过期（403/404）或加载失败：向服务端换取新的短时地址并重试
-        val fresh = graph.mediaUrls.refresh(attachmentId)
-        if (!fresh.isNullOrBlank()) {
-            tryLoad(fresh)?.let { return@withContext it }
+        when (val result = graph.imageLoader.execute(request)) {
+            is SuccessResult -> MediaLoadOutcome(((result.drawable as? BitmapDrawable)?.bitmap?.asImageBitmap()))
+            is ErrorResult -> {
+                val status = (result.throwable as? coil.network.HttpException)?.response?.code
+                MediaLoadOutcome(null, status, result.throwable)
+            }
         }
-        if (preferred != target) {
-            tryLoad(target)?.let { return@withContext it }
+    }.getOrElse { MediaLoadOutcome(null, null, it) }
+}
+
+private suspend fun loadMediaBitmapOutcome(
+    context: android.content.Context,
+    graph: AppGraph,
+    target: String,
+    maxSize: Int,
+    attachmentId: String? = null,
+    forceRefresh: Boolean = false,
+): MediaLoadOutcome = withContext(Dispatchers.IO) {
+    val resolved = resolveMediaUrl(graph, target)
+    val remote = resolved.startsWith("http://") || resolved.startsWith("https://")
+    val resolvedId = attachmentId?.takeIf { it.isNotBlank() } ?: attachmentIdFromUrl(resolved)
+    val cacheKey = resolvedId ?: resolved.substringBefore('?')
+    val diskKey = if (remote || resolvedId != null) "zakchat-media:$cacheKey" else null
+    if (!remote) {
+        val local = loadLocalBitmap(graph, resolved, maxSize)
+        if (local != null) return@withContext MediaLoadOutcome(local)
+        if (resolved.startsWith("content://")) {
+            return@withContext executeImageRequest(context, graph, resolved, cacheKey, maxSize, null)
+        }
+        return@withContext MediaLoadOutcome()
+    }
+
+    suspend fun tryLoad(url: String, key: String? = diskKey): MediaLoadOutcome =
+        executeImageRequest(context, graph, resolveMediaUrl(graph, url), cacheKey, maxSize, key)
+
+    val preferred = if (resolvedId != null) {
+        graph.mediaUrls.cached(resolvedId)?.let { resolveMediaUrl(graph, it) } ?: resolved
+    } else {
+        resolved
+    }
+    var outcome = if (forceRefresh && resolvedId != null) MediaLoadOutcome() else tryLoad(preferred)
+    if (outcome.bitmap != null) return@withContext outcome
+
+    if (resolvedId != null) {
+        // URL 过期/403/404 或加载失败：向服务端换取新的稳定地址并重试一次
+        val fresh = graph.mediaUrls.refresh(resolvedId)
+        if (!fresh.isNullOrBlank()) {
+            val freshResolved = resolveMediaUrl(graph, fresh)
+            if (freshResolved != preferred) {
+                val second = tryLoad(freshResolved, "zakchat-media:$resolvedId")
+                if (second.bitmap != null) return@withContext second
+                outcome = second
+            }
+        } else {
+            graph.mediaUrls.evict(resolvedId)
+        }
+        if (preferred != resolved) {
+            val fallback = tryLoad(resolved)
+            if (fallback.bitmap != null) return@withContext fallback
         }
     }
-    null
+    // 无附件 id 的旧外部/预签名地址：放弃缓存键直接重试原始地址
+    if (outcome.error != null && outcome.httpStatus == null && preferred == resolved) {
+        val retry = tryLoad(resolved)
+        if (retry.bitmap != null) return@withContext retry
+        outcome = retry
+    }
+    outcome
 }
+
+suspend fun loadMediaBitmap(
+    context: android.content.Context,
+    graph: AppGraph,
+    target: String,
+    maxSize: Int,
+    attachmentId: String? = null,
+): ImageBitmap? = loadMediaBitmapOutcome(context, graph, target, maxSize, attachmentId).bitmap
 
 @Composable
 fun rememberMediaBitmap(path: String?, maxSize: Int = 768, attachmentId: String? = null): ImageBitmap? {
@@ -184,7 +276,73 @@ fun MediaImage(
     )
 }
 
-/** 所有头像统一为 mochi 圆形 MochiAvatar；有图片用图片，否则用姓名首字。 */
+/** 头像加载状态：加载中/失败显示占位，只有确认无头像（null/空）才显示首字母。 */
+sealed interface AvatarLoadState {
+    data object Loading : AvatarLoadState
+    data object Empty : AvatarLoadState
+    data class Loaded(val bitmap: ImageBitmap) : AvatarLoadState
+    data object Failed : AvatarLoadState
+}
+
+/**
+ * 头像异步加载：优先命中 Coil 内存/磁盘缓存；失败（403/404/断网）时
+ * 刷新媒体地址与用户资料中的最新 avatar_url 后重试，不立刻回退字母。
+ */
+@Composable
+fun rememberAvatarState(avatarPath: String?, maxSize: Int = 256): AvatarLoadState {
+    val graph = LocalGraph.current
+    val context = LocalContext.current
+    val reloadTick by graph.mediaReloadTick.collectAsState()
+    val path = avatarPath?.trim()?.takeIf { it.isNotEmpty() }
+    val state by produceState<AvatarLoadState>(
+        initialValue = if (path == null) AvatarLoadState.Empty else AvatarLoadState.Loading,
+        path, maxSize, reloadTick,
+    ) {
+        if (path == null) {
+            value = AvatarLoadState.Empty
+            return@produceState
+        }
+        value = AvatarLoadState.Loading
+        var outcome = loadMediaBitmapOutcome(context, graph, path, maxSize)
+        outcome.bitmap?.let { value = AvatarLoadState.Loaded(it); return@produceState }
+        // 刷新头像 URL / 资料缓存（服务端稳定头像 URL 或最新 avatar_url）
+        val refreshed = graph.refreshAvatarData()
+        if (!refreshed) delay(350)
+        outcome = loadMediaBitmapOutcome(context, graph, path, maxSize, forceRefresh = true)
+        outcome.bitmap?.let { value = AvatarLoadState.Loaded(it); return@produceState }
+        // 给短时网络抖动/资料回填一次恢复窗口
+        delay(1200)
+        outcome = loadMediaBitmapOutcome(context, graph, path, maxSize, forceRefresh = true)
+        outcome.bitmap?.let { value = AvatarLoadState.Loaded(it); return@produceState }
+        value = AvatarLoadState.Failed
+    }
+    return state
+}
+
+@Composable
+private fun AvatarSlot(
+    name: String,
+    avatarPath: String?,
+    size: Dp,
+    modifier: Modifier = Modifier,
+) {
+    when (val state = rememberAvatarState(avatarPath, 256)) {
+        is AvatarLoadState.Loaded -> MochiAvatar(size = size, modifier = modifier) {
+            Image(
+                bitmap = state.bitmap,
+                contentDescription = name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.matchParentSize(),
+            )
+        }
+        AvatarLoadState.Empty -> MochiAvatar(initials = initialsOf(name), size = size, modifier = modifier)
+        AvatarLoadState.Loading, AvatarLoadState.Failed -> MochiAvatar(size = size, modifier = modifier) {
+            Box(Modifier.matchParentSize().background(MochiTheme.colorScheme.surfaceContainerHigh))
+        }
+    }
+}
+
+/** 所有头像统一为 mochi 圆形 MochiAvatar；有图片用图片，加载中显示占位，确认无头像才用姓名首字。 */
 @Composable
 fun MochiAvatarFor(
     name: String,
@@ -192,19 +350,7 @@ fun MochiAvatarFor(
     size: Dp,
     modifier: Modifier = Modifier,
 ) {
-    val bitmap = rememberMediaBitmap(avatarPath, 256)
-    if (bitmap != null) {
-        MochiAvatar(size = size, modifier = modifier) {
-            Image(
-                bitmap = bitmap,
-                contentDescription = name,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.matchParentSize(),
-            )
-        }
-    } else {
-        MochiAvatar(initials = initialsOf(name), size = size, modifier = modifier)
-    }
+    AvatarSlot(name, avatarPath, size, modifier)
 }
 
 data class GroupAvatarMember(val name: String, val avatarPath: String? = null)
@@ -281,20 +427,8 @@ fun GroupAvatarFor(
 
 @Composable
 private fun GroupAvatarMemberItem(member: GroupAvatarMember, size: Dp, ring: Dp, ringColor: Color) {
-    val bitmap = rememberMediaBitmap(member.avatarPath, 256)
     val ringModifier = Modifier.border(ring, ringColor, CircleShape)
-    if (bitmap != null) {
-        MochiAvatar(size = size, modifier = ringModifier) {
-            Image(
-                bitmap = bitmap,
-                contentDescription = member.name,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.matchParentSize(),
-            )
-        }
-    } else {
-        MochiAvatar(initials = initialsOf(member.name), size = size, modifier = ringModifier)
-    }
+    AvatarSlot(member.name, member.avatarPath, size, ringModifier)
 }
 
 enum class GroupMemberRole(val label: String) {

@@ -1,7 +1,5 @@
 package com.zakchat.android.ui.screens
 
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -9,11 +7,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
-import com.zakchat.android.ui.glue.initialsOf
-import com.zakchat.android.ui.glue.rememberMediaBitmap
-import ui.feice.mochi.basic.MochiAvatar
+import com.zakchat.android.ui.glue.MochiAvatarFor
 import ui.feice.mochi.basic.MochiAvatarButton
 import ui.feice.mochi.basic.MochiButtonDefaults
 import ui.feice.mochi.effect.content.mochiBounce
@@ -30,7 +25,6 @@ internal fun ChatHeaderAvatar(
     modifier: Modifier = Modifier,
 ) {
     var pulse by remember { mutableIntStateOf(0) }
-    val bitmap = rememberMediaBitmap(avatarPath, 256)
 
     // 44dp 点击热区 + 纯圆形头像（透明外框，不额外画白色圆环/胶囊形边框）
     MochiAvatarButton(
@@ -47,15 +41,6 @@ internal fun ChatHeaderAvatar(
             disabledContainer = Color.Transparent,
         ),
     ) {
-        if (bitmap != null) {
-            Image(
-                bitmap = bitmap,
-                contentDescription = name,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            MochiAvatar(initials = initialsOf(name), size = 36.dp)
-        }
+        MochiAvatarFor(name, avatarPath, 36.dp)
     }
 }

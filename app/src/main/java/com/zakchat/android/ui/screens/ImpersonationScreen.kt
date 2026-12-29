@@ -91,6 +91,7 @@ fun ImpersonationScreen(virtualId: String) {
                     povServerId = serverConv.id,
                 )
             }
+            runCatching { graph.groups.refresh() }
         }
         loading = false
     }

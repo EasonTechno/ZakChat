@@ -38,6 +38,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.zakchat.android.data.model.Conversation
 import com.zakchat.android.data.model.ConversationKind
 import com.zakchat.android.data.model.FriendRequestStatus
 import com.zakchat.android.data.model.Distillation
@@ -60,11 +61,13 @@ import com.zakchat.android.domain.Passcode
 import com.zakchat.android.domain.VirtualContactEngine
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
+import com.zakchat.android.ui.glue.GroupAvatarFor
 import com.zakchat.android.ui.glue.LocalToast
 import com.zakchat.android.ui.glue.MochiAvatarFor
 import com.zakchat.android.ui.glue.Routes
 import com.zakchat.android.ui.glue.formatFullTime
 import com.zakchat.android.ui.glue.formatLogTime
+import com.zakchat.android.ui.glue.groupAvatarMembersOf
 import com.zakchat.android.ui.glue.formatRelativeTime
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
@@ -561,6 +564,8 @@ fun VirtualControlPanelScreen(virtualId: String) {
     val scope = rememberCoroutineScope()
     val virtuals by graph.virtualContacts.virtualContacts.collectAsState()
     val contacts by graph.contacts.contacts.collectAsState()
+    val groups by graph.groups.groups.collectAsState()
+    val profile by graph.auth.profile.collectAsState()
     val memoriesAll by graph.virtualContacts.memories.collectAsState()
     val logsAll by graph.virtualContacts.logs.collectAsState()
     val socialRequests by graph.virtualSocial.requests.collectAsState()
@@ -588,11 +593,34 @@ fun VirtualControlPanelScreen(virtualId: String) {
     var sendingFriendRequest by remember { mutableStateOf(false) }
     val virtualFriends = povFriendsMap[virtual.id] ?: emptyList()
     val virtualRequests = socialRequests.filter { it.virtualId == virtual.id }
+    var virtualGroups by remember(virtual.id) { mutableStateOf<List<Conversation>>(emptyList()) }
+    var virtualGroupsLoading by remember(virtual.id) { mutableStateOf(false) }
 
     LaunchedEffect(virtual.id, tab) {
         if (tab == 2 || tab == 3) {
             graph.virtualSocial.refreshFriends(virtual.id)
             graph.virtualSocial.refreshRequests(virtual.id)
+        }
+        if (tab == 2) {
+            virtualGroupsLoading = true
+            graph.virtualSocial.fetchConversations(virtual.id).onSuccess { list ->
+                virtualGroups = list.filter { it.kind == ConversationKind.Group && it.groupId != null }
+                list.forEach { serverConv ->
+                    runCatching {
+                        graph.chat.ensureConversation(
+                            kind = serverConv.kind,
+                            peerId = serverConv.peerId,
+                            groupId = serverConv.groupId,
+                            title = serverConv.title,
+                            avatarPath = serverConv.avatarPath,
+                            impersonatorId = virtual.id,
+                            povServerId = serverConv.id,
+                        )
+                    }
+                }
+                runCatching { graph.groups.refresh() }
+            }
+            virtualGroupsLoading = false
         }
     }
     val policiesMap by graph.virtualContacts.policies.collectAsState()
@@ -723,6 +751,39 @@ fun VirtualControlPanelScreen(virtualId: String) {
                 },
                 onFailure = { error -> toast.show(authErrorMessage(error)) },
             )
+        }
+    }
+
+    fun openGroupAsVirtual(serverConv: Conversation) {
+        scope.launch {
+            val existing = graph.chat.conversations.value.firstOrNull { c ->
+                c.impersonatorId == virtual.id && c.povServerId == serverConv.id
+            }
+            if (existing != null) {
+                nav.push(Routes.chat(existing.id))
+                return@launch
+            }
+            val groupId = serverConv.groupId
+                ?: groups.firstOrNull { it.conversationId == serverConv.id }?.id
+            if (groupId == null) {
+                toast.show("群聊信息缺失，请刷新后重试")
+                return@launch
+            }
+            runCatching {
+                graph.chat.ensureConversation(
+                    kind = ConversationKind.Group,
+                    peerId = null,
+                    groupId = groupId,
+                    title = serverConv.title,
+                    avatarPath = serverConv.avatarPath,
+                    impersonatorId = virtual.id,
+                    povServerId = serverConv.id,
+                )
+            }.onSuccess { conversation ->
+                nav.push(Routes.chat(conversation.id))
+            }.onFailure { error ->
+                toast.show(authErrorMessage(error))
+            }
         }
     }
 
@@ -1068,6 +1129,17 @@ fun VirtualControlPanelScreen(virtualId: String) {
             }
 
             2 -> {
+                item(key = "virtual-actas-pov-entry") {
+                    MochiListSection {
+                        MochiListRow(
+                            title = "消息与会话",
+                            subtitle = "以 ${virtual.name} 的身份查看会话与好友",
+                            leading = { MochiLucideIcon("message-circle") },
+                            chevron = true,
+                            onClick = { nav.push(Routes.virtualActAs(virtual.id)) },
+                        )
+                    }
+                }
                 item(key = "virtual-actas-friends") {
                     MochiListSection(header = "好友列表（${virtualFriends.size}）") {
                         if (virtualFriends.isEmpty()) {
@@ -1083,6 +1155,31 @@ fun VirtualControlPanelScreen(virtualId: String) {
                                     leading = { MochiAvatarFor(friend.name, friend.avatarPath, 36.dp) },
                                     chevron = true,
                                     onClick = { openAsVirtual(friend) },
+                                )
+                            }
+                        }
+                    }
+                }
+                item(key = "virtual-actas-groups") {
+                    MochiListSection(header = "群聊（${virtualGroups.size}）") {
+                        if (virtualGroups.isEmpty()) {
+                            MochiListRow(
+                                title = if (virtualGroupsLoading) "正在加载群聊…" else "还没有群聊",
+                                leading = { MochiLucideIcon("users-round") },
+                            )
+                        } else {
+                            virtualGroups.forEach { conv ->
+                                val group = groups.firstOrNull { it.id == conv.groupId || it.conversationId == conv.id }
+                                val groupTitle = group?.name ?: conv.title.ifBlank { "群聊" }
+                                val avatarMembers = group?.let {
+                                    groupAvatarMembersOf(it, contacts, virtuals, profile.nickname, profile.avatarPath)
+                                }.orEmpty()
+                                MochiListRow(
+                                    title = groupTitle,
+                                    subtitle = "群聊",
+                                    leading = { GroupAvatarFor(members = avatarMembers, size = 36.dp) },
+                                    chevron = true,
+                                    onClick = { openGroupAsVirtual(conv) },
                                 )
                             }
                         }

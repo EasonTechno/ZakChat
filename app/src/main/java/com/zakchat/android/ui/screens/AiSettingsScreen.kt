@@ -280,7 +280,7 @@ fun AiSettingsScreen() {
         item(key = "ai-provider") {
             MochiListSection(
                 header = "服务商",
-                footer = "一个人一套 Key，主页智能建议与虚拟联系人共用。",
+                footer = "一个人一套 Key，主页智能建议与联系人共用。",
             ) {
                 Box(Modifier.fillMaxWidth().padding(14.dp)) {
                     MochiChipGroup(wrap = true) {

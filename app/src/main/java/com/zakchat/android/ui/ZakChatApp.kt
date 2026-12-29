@@ -291,6 +291,7 @@ fun MainTabsScreen() {
                     tabState.select(1)
                 },
                 onOpenMoments = { tabState.select(2) },
+                onOpenMe = { tabState.select(3) },
             )
             1 -> MessagesTab(page = messagesPage, onPageChange = { messagesPage = it })
             2 -> MomentsTab()

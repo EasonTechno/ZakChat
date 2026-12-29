@@ -9,10 +9,16 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import com.zakchat.android.AppGraph
 import com.zakchat.android.data.local.LocalStore
+import com.zakchat.android.data.model.Attachment
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
  * 分享面板操作目录项（只描述 mochi MochiShareAction 的数据，不包含 UI）。
@@ -146,3 +152,110 @@ fun saveFileToDownloads(context: Context, path: String, displayName: String): Bo
     file.inputStream().use { input -> target.outputStream().use { input.copyTo(it) } }
     true
 }.getOrDefault(false)
+
+private fun httpGetBytes(url: String, connectTimeoutMs: Int = 12000, readTimeoutMs: Int = 60000): ByteArray? = runCatching {
+    val conn = URL(url).openConnection() as HttpURLConnection
+    try {
+        conn.connectTimeout = connectTimeoutMs
+        conn.readTimeout = readTimeoutMs
+        conn.instanceFollowRedirects = true
+        conn.requestMethod = "GET"
+        conn.setRequestProperty("Accept", "*/*")
+        if (conn.responseCode !in 200..299) return@runCatching null
+        conn.inputStream.use { it.readBytes() }
+    } finally {
+        conn.disconnect()
+    }
+}.getOrNull()
+
+private fun localAttachmentFile(attachment: Attachment): File? {
+    val raw = attachment.path.trim()
+    if (raw.isEmpty()) return null
+    val path = if (raw.startsWith("file://")) Uri.parse(raw).path ?: raw else raw
+    val file = File(path)
+    return file.takeIf { it.exists() && it.isFile }
+}
+
+private suspend fun resolveAttachmentDownloadUrls(graph: AppGraph, attachment: Attachment): List<String> {
+    val base = graph.api.baseUrl.trimEnd('/')
+    val candidates = ArrayList<String>()
+    fun add(raw: String?) {
+        val value = raw?.trim().orEmpty()
+        if (value.isEmpty()) return
+        val url = when {
+            value.startsWith("http://") || value.startsWith("https://") -> value
+            value.startsWith("/api/") -> base + value
+            else -> return
+        }
+        if (url !in candidates) candidates += url
+    }
+    add(attachment.remoteUrl)
+    add(attachment.stableUrl)
+    attachment.remoteId?.takeIf { it.isNotBlank() }?.let { id ->
+        runCatching { graph.mediaUrls.refresh(id) }.getOrNull()?.let { add(it) }
+    }
+    add(attachment.path)
+    return candidates
+}
+
+/** 读取附件字节：本地文件直接读取；远端附件（稳定内容地址/签名地址）按需下载。 */
+suspend fun downloadAttachmentBytes(graph: AppGraph, attachment: Attachment): ByteArray? = withContext(Dispatchers.IO) {
+    localAttachmentFile(attachment)?.let { file ->
+        return@withContext runCatching { file.readBytes() }.getOrNull()
+    }
+    for (url in resolveAttachmentDownloadUrls(graph, attachment)) {
+        val bytes = httpGetBytes(url)
+        if (bytes != null && bytes.isNotEmpty()) return@withContext bytes
+    }
+    null
+}
+
+/** 保存附件到应用下载目录（兼容本地文件与远端稳定 URL 附件），返回是否成功。 */
+suspend fun saveAttachmentToDownloads(context: Context, graph: AppGraph, attachment: Attachment): Boolean = withContext(Dispatchers.IO) {
+    localAttachmentFile(attachment)?.let { file ->
+        return@withContext saveFileToDownloads(context, file.absolutePath, attachment.name.ifBlank { file.name })
+    }
+    val bytes = downloadAttachmentBytes(graph, attachment) ?: return@withContext false
+    runCatching {
+        val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "ZakChat").apply { mkdirs() }
+        val target = File(dir, attachment.name.ifBlank { "zakchat_${System.currentTimeMillis()}" })
+        target.outputStream().use { it.write(bytes) }
+        true
+    }.getOrDefault(false)
+}
+
+private fun saveImageBytesToGallery(context: Context, bytes: ByteArray, displayName: String, mime: String): Boolean = runCatching {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayName.ifBlank { "zakchat_${System.currentTimeMillis()}.jpg" })
+            put(MediaStore.Images.Media.MIME_TYPE, mime.ifBlank { "image/jpeg" })
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/ZakChat")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+        val written = runCatching {
+            resolver.openOutputStream(uri)?.use { it.write(bytes) } != null
+        }.getOrDefault(false)
+        if (!written) {
+            runCatching { resolver.delete(uri, null, null) }
+            return false
+        }
+        val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+        resolver.update(uri, done, null, null)
+        true
+    } else {
+        val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "ZakChat").apply { mkdirs() }
+        File(dir, displayName.ifBlank { "zakchat_${System.currentTimeMillis()}.jpg" }).writeBytes(bytes)
+        true
+    }
+}.getOrDefault(false)
+
+/** 保存图片附件到系统相册（兼容本地文件与远端稳定 URL 附件），返回是否成功。 */
+suspend fun saveAttachmentToGallery(context: Context, graph: AppGraph, attachment: Attachment): Boolean = withContext(Dispatchers.IO) {
+    localAttachmentFile(attachment)?.let { file ->
+        return@withContext saveImageToGallery(context, file.absolutePath, attachment.name.ifBlank { file.name })
+    }
+    val bytes = downloadAttachmentBytes(graph, attachment) ?: return@withContext false
+    saveImageBytesToGallery(context, bytes, attachment.name.ifBlank { "zakchat_${System.currentTimeMillis()}.jpg" }, attachment.mime)
+}

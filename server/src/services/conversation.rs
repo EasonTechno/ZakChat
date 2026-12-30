@@ -31,6 +31,9 @@ pub async fn group_summary(state: &AppState, group: &Group) -> AppResult<GroupSu
         avatar_url: signed.0,
         member_count: group.member_count,
         owner_id: group.owner_id,
+        group_no: group.group_no.clone(),
+        join_mode: group.join_mode,
+        is_public: group.searchable,
         deleted_at: group.deleted_at,
     })
 }
@@ -66,6 +69,7 @@ async fn build_preview(state: &AppState, message: &Message) -> AppResult<LastMes
         content_type: message.content_type,
         source: message.source,
         content_preview: preview,
+        mention_all: !deleted && message.mention_all,
         deleted,
         delete_kind: message.delete_kind.clone(),
         created_at: message.created_at,
@@ -116,14 +120,9 @@ pub async fn build_conversation_view(
             let Some(g) = state.repos.groups.find_group(group_id).await? else {
                 return Ok(None);
             };
-            let muted = state
-                .repos
-                .groups
-                .find_member(group_id, caller.id)
+            let muted = crate::services::group::member_mute_state(state, group_id, caller.id, now)
                 .await?
-                .and_then(|m| m.muted_until)
-                .map(|t| t > now)
-                .unwrap_or(false);
+                != crate::services::group::MuteState::None;
             let can_send = g.deleted_at.is_none() && member.left_at.is_none() && !muted;
             (None, Some(group_summary(state, &g).await?), can_send)
         }

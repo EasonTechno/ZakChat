@@ -124,6 +124,8 @@ pub trait UserRepo: Send + Sync {
     async fn create_session(&self, session: Session) -> AppResult<Session>;
     async fn find_session_by_hash(&self, hash: &str) -> AppResult<Option<Session>>;
     async fn find_session_by_id(&self, id: Uuid) -> AppResult<Option<Session>>;
+    /// All refresh-token session rows for a user, newest first.
+    async fn list_sessions(&self, user_id: Uuid) -> AppResult<Vec<Session>>;
     async fn mark_session_rotated(
         &self,
         old_id: Uuid,
@@ -158,6 +160,8 @@ pub trait UserRepo: Send + Sync {
         reason: &str,
         now: DateTime<Utc>,
     ) -> AppResult<u64>;
+    /// Revokes every active device row for a user (account deletion).
+    async fn revoke_all_devices(&self, user_id: Uuid, now: DateTime<Utc>) -> AppResult<u64>;
 }
 
 /// User-level BYOK AI settings (`user_ai_settings`).

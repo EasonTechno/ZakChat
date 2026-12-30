@@ -36,6 +36,53 @@ class ApiCodecContractTest {
     }
 
     @Test
+    fun parsesAiStructuredCardsAndReplaceFields() {
+        val parsed = parseAiSuggestions(
+            JSONObject(
+                """
+                {
+                  "status":"ok","degraded":false,
+                  "items":[{"title":"摘要","detail":"兼容旧客户端"}],
+                  "cards":[
+                    {"id":"focus-card","title":"未读消息","body":"有 2 条新消息等你回复","icon":"message-circle","accent":"accent","action":{"label":"去聊天","route":"open_chats"},"created_at":"2026-12-29T10:00:00Z"},
+                    {"id":"mood","title":"今日心情","body":"记录一下此刻","icon":"✨","accent":"accent2","created_at":"2026-12-29T10:00:01Z"},
+                    {"id":"plain","title":"简单建议","body":"无动作无图标","action":{"label":"","route":"zk://settings/ai"}}
+                  ],
+                  "generated_at":"2026-12-29T10:00:00Z","cached":false,"replaced_card_id":"focus-card"
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertEquals("ok", parsed.status)
+        assertEquals(3, parsed.cards.size)
+        val first = parsed.cards[0]
+        assertEquals("focus-card", first.id)
+        assertEquals("未读消息", first.title)
+        assertEquals("有 2 条新消息等你回复", first.body)
+        assertEquals("message-circle", first.icon)
+        assertEquals("accent", first.accent)
+        assertEquals("去聊天", first.action?.label)
+        assertEquals("open_chats", first.action?.route)
+        assertTrue(first.createdAt > 0)
+        assertEquals("✨", parsed.cards[1].icon)
+        assertEquals("accent2", parsed.cards[1].accent)
+        assertEquals(null, parsed.cards[1].action)
+        assertEquals("zk://settings/ai", parsed.cards[2].action?.route)
+        assertEquals("focus-card", parsed.replacedCardId)
+        assertEquals("摘要", parsed.items[0].title)
+    }
+
+    @Test
+    fun neutralizesRestrictedWordingInApiErrors() {
+        val err = ApiException("not_in_conversation", "虚拟联系人不在该会话中，无法代发", httpStatus = 403)
+        val msg = err.userMessage()
+        assertFalse(msg.contains("虚拟"))
+        assertFalse(msg.contains("代发"))
+        val login = ApiException("virtual_login_forbidden", "x", httpStatus = 403).userMessage()
+        assertFalse(login.contains("虚拟"))
+    }
+
+    @Test
     fun parsesAppReleaseWithSnakeAndCamel() {
         val info = parseAppRelease(JSONObject("""{"version_name":"0.1.6","version_code":7,"apk_url":"https://82.156.99.214/api/v1/app/download","sha256":"abc","size":12345,"notes":"修复若干问题","published_at":"2026-12-28T10:00:00Z"}"""))
         assertEquals("0.1.6", info.versionName)

@@ -16,11 +16,16 @@ use crate::repos::Repos;
 use crate::services::ai::{AiService, ChatMessage, LlmError, LlmRequest};
 
 /// Errors from the LLM distillation step. `code` is persisted into
-/// `persona_distillations.error_code` (stable contract).
+/// `persona_distillations.error_code` (stable contract). `provider`/`model` are
+/// persisted too when the error happened after the owner's BYOK config was
+/// resolved (never contains the API key); `message` is a key-free friendly
+/// description used for logging.
 #[derive(Debug, Clone)]
 pub struct DistillError {
     pub code: &'static str,
     pub message: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
 }
 
 impl DistillError {
@@ -28,14 +33,23 @@ impl DistillError {
         Self {
             code,
             message: message.into(),
+            provider: None,
+            model: None,
         }
     }
 
-    fn from_llm(err: &LlmError) -> Self {
-        Self {
-            code: err.code(),
-            message: err.friendly_message(),
+    fn with_target(mut self, provider: &str, model: &str) -> Self {
+        self.provider = Some(provider.to_string());
+        self.model = Some(model.to_string());
+        self
+    }
+
+    fn from_llm(err: &LlmError, provider: Option<&str>, model: Option<&str>) -> Self {
+        let mut out = Self::new(err.code(), err.friendly_message());
+        if let (Some(provider), Some(model)) = (provider, model) {
+            out = out.with_target(provider, model);
         }
+        out
     }
 }
 
@@ -123,8 +137,10 @@ pub async fn distill_persona_with_byok(
                 "创建者尚未配置 AI Key，无法蒸馏人格",
             ))
         }
-        Err(err) => return Err(DistillError::from_llm(&err)),
+        Err(err) => return Err(DistillError::from_llm(&err, None, None)),
     };
+    let provider = config.provider_name();
+    let model = config.model.as_str();
     let system_prompt = distill_system_prompt();
     let user_prompt = build_distill_prompt(samples, Some(account_name));
     let request = LlmRequest::new(
@@ -132,32 +148,47 @@ pub async fn distill_persona_with_byok(
             ChatMessage::system(system_prompt),
             ChatMessage::user(user_prompt),
         ],
-        1200,
+        1600,
     )
     .with_temperature(0.3)
     .with_json(true);
 
     let attempts = max_attempts.max(1);
-    let mut last_error = DistillError::new("invalid_output", "模型返回的人格 JSON 无法解析");
+    let mut last_error = DistillError::new("invalid_output", "模型返回的人格 JSON 无法解析")
+        .with_target(provider, model);
     for attempt in 1..=attempts {
         match ai.client().complete(&config, &request).await {
             Ok(resp) => {
                 let Some(parsed) = extract_json_object(&resp.text) else {
+                    tracing::warn!(
+                        provider,
+                        model,
+                        attempt,
+                        "persona distillation output was not valid JSON; retrying"
+                    );
                     last_error =
-                        DistillError::new("invalid_output", "模型返回的人格 JSON 无法解析");
+                        DistillError::new("invalid_output", "模型返回的人格 JSON 无法解析")
+                            .with_target(provider, model);
                     continue;
                 };
                 if !looks_like_persona_output(&parsed) {
+                    tracing::warn!(
+                        provider,
+                        model,
+                        attempt,
+                        "persona distillation output lacked dims; retrying"
+                    );
                     last_error = DistillError::new(
                         "invalid_output",
                         "模型返回的 JSON 缺少有效的 dims 七维字段",
-                    );
+                    )
+                    .with_target(provider, model);
                     continue;
                 }
                 let persona = normalize_persona(&parsed, account_name);
                 return Ok(DistillLlmOutcome {
                     persona,
-                    provider: config.provider_name().to_string(),
+                    provider: provider.to_string(),
                     model: resp
                         .model
                         .filter(|m| !m.trim().is_empty())
@@ -166,11 +197,22 @@ pub async fn distill_persona_with_byok(
                 });
             }
             Err(err) => {
+                let distill_err = DistillError::from_llm(&err, Some(provider), Some(model));
+                tracing::warn!(
+                    provider,
+                    model,
+                    attempt,
+                    error_code = distill_err.code,
+                    error = %distill_err.message,
+                    network_kind = ?err.network_kind(),
+                    upstream_status = ?err.upstream_status(),
+                    "persona distillation LLM call failed"
+                );
                 if matches!(err, LlmError::InvalidResponse) {
-                    last_error = DistillError::new("invalid_output", err.friendly_message());
+                    last_error = distill_err;
                     continue;
                 }
-                return Err(DistillError::from_llm(&err));
+                return Err(distill_err);
             }
         }
     }

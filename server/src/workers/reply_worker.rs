@@ -1126,6 +1126,7 @@ impl ReplyWorker {
                 attachment_ids: vec![],
                 reply_to_message_id: None,
                 mentions: vec![],
+                mention_all: false,
                 meta: serde_json::json!({
                     "run_id": draft.id,
                     "model": model,
@@ -1168,6 +1169,7 @@ impl ReplyWorker {
                     attachment_ids: ids,
                     reply_to_message_id: None,
                     mentions: vec![],
+                    mention_all: false,
                     meta: serde_json::json!({
                         "run_id": draft.id,
                         "model": model,

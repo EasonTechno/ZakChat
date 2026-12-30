@@ -32,9 +32,11 @@ use crate::models::friend::{
     FriendshipStatus, FriendshipView,
 };
 use crate::models::group::{
-    AddGroupMembersRequest, AddGroupMembersResponse, CreateGroupRequest, GroupListResponse,
-    GroupMemberListResponse, GroupMemberView, GroupView, UpdateGroupMemberRequest,
-    UpdateGroupRequest,
+    AddGroupMembersRequest, AddGroupMembersResponse, CreateGroupRequest,
+    GroupAnnouncementAckResponse, GroupAnnouncementAcksResponse, GroupAnnouncementListResponse,
+    GroupJoinRequestListResponse, GroupJoinRequestStatus, GroupJoinRequestView, GroupJoinResponse,
+    GroupListResponse, GroupMemberListResponse, GroupMemberView, GroupSearchResponse, GroupView,
+    JoinGroupRequest, MuteAllRequest, UpdateGroupMemberRequest, UpdateGroupRequest,
 };
 use crate::models::message::{
     ListMessagesQuery, MessageListResponse, MessageView, SendMessageRequest,
@@ -44,7 +46,9 @@ use crate::models::moment::{
     MomentCommentView, MomentLikeResponse, MomentListResponse, MomentView,
 };
 use crate::models::sync::{BootstrapResponse, SyncEventsQuery, SyncEventsResponse};
-use crate::models::user::{DeviceView, MeView, UserListResponse, UserView};
+use crate::models::user::{
+    DeviceSessionListResponse, DeviceView, MeView, UserListResponse, UserView,
+};
 use crate::models::virtual_contact::*;
 use crate::routes::extractors::{ApiJson, ApiPath, ApiQuery};
 use crate::services::auth::{
@@ -110,6 +114,22 @@ pub struct RunEventsQuery {
     pub kinds: Option<String>,
     pub limit: Option<i64>,
 }
+#[derive(Debug, Deserialize, Default)]
+pub struct DevicesQuery {
+    pub include_revoked: Option<bool>,
+}
+#[derive(Debug, Deserialize, Default)]
+pub struct GroupSearchQuery {
+    pub q: Option<String>,
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+#[derive(Debug, Deserialize, Default)]
+pub struct GroupJoinRequestsQuery {
+    pub status: Option<String>,
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
 
 fn page(limit: Option<i64>, cursor: Option<&str>, default: i64, max: i64) -> AppResult<(i64, i64)> {
     Ok((
@@ -123,11 +143,13 @@ fn page(limit: Option<i64>, cursor: Option<&str>, default: i64, max: i64) -> App
 // ---------------------------------------------------------------------------
 pub async fn register(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<RegisterRequest>,
 ) -> AppResult<(StatusCode, Json<TokenPairResponse>)> {
+    let client = auth_service::ClientContext::from_headers(&headers);
     Ok((
         StatusCode::CREATED,
-        Json(auth::register(&state, req).await?),
+        Json(auth::register(&state, req, &client).await?),
     ))
 }
 fn client_ip(headers: &HeaderMap) -> Option<String> {
@@ -174,15 +196,19 @@ pub async fn reset_password(
 
 pub async fn login(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<LoginRequest>,
 ) -> AppResult<Json<TokenPairResponse>> {
-    Ok(Json(auth::login(&state, req).await?))
+    let client = auth_service::ClientContext::from_headers(&headers);
+    Ok(Json(auth::login(&state, req, &client).await?))
 }
 pub async fn refresh(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<RefreshRequest>,
 ) -> AppResult<Json<TokenPairResponse>> {
-    Ok(Json(auth::refresh(&state, req).await?))
+    let client = auth_service::ClientContext::from_headers(&headers);
+    Ok(Json(auth::refresh(&state, req, &client).await?))
 }
 pub async fn logout(
     State(state): State<Arc<AppState>>,
@@ -244,6 +270,28 @@ pub async fn delete_device(
     ApiPath(device_id): ApiPath<String>,
 ) -> AppResult<StatusCode> {
     user::delete_device(&state, &auth.user, &device_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn list_devices(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiQuery(q): ApiQuery<DevicesQuery>,
+) -> AppResult<Json<DeviceSessionListResponse>> {
+    Ok(Json(
+        user::list_device_sessions(
+            &state,
+            &auth.user,
+            &auth.device_id,
+            q.include_revoked.unwrap_or(false),
+        )
+        .await?,
+    ))
+}
+pub async fn delete_account(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> AppResult<StatusCode> {
+    user::delete_account(&state, &auth.user).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -656,6 +704,129 @@ pub async fn leave_group(
 ) -> AppResult<StatusCode> {
     group::leave_group(&state, &auth.user, group_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+pub async fn search_groups(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiQuery(q): ApiQuery<GroupSearchQuery>,
+) -> AppResult<Json<GroupSearchResponse>> {
+    let limit = crate::validation::normalize_limit(q.limit, 20, 50)?;
+    let offset = crate::cursor::decode_offset(q.cursor.as_deref())?;
+    Ok(Json(
+        group::search_groups(
+            &state,
+            &auth.user,
+            q.q.as_deref().unwrap_or(""),
+            limit,
+            offset,
+        )
+        .await?,
+    ))
+}
+pub async fn join_group(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(group_id): ApiPath<Uuid>,
+    body: Bytes,
+) -> AppResult<(StatusCode, Json<GroupJoinResponse>)> {
+    let req = if body.is_empty() {
+        JoinGroupRequest::default()
+    } else {
+        serde_json::from_slice::<JoinGroupRequest>(&body)
+            .map_err(|e| AppError::bad_request(format!("invalid JSON body: {e}")))?
+    };
+    let (response, created) = group::join_group(&state, &auth.user, group_id, req).await?;
+    Ok((
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(response),
+    ))
+}
+pub async fn list_join_requests(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(group_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<GroupJoinRequestsQuery>,
+) -> AppResult<Json<GroupJoinRequestListResponse>> {
+    let (limit, offset) = page(q.limit, q.cursor.as_deref(), 20, 100)?;
+    let status = match q.status.as_deref().map(str::trim) {
+        None | Some("") | Some("pending") => Some(GroupJoinRequestStatus::Pending),
+        Some("approved") => Some(GroupJoinRequestStatus::Approved),
+        Some("rejected") => Some(GroupJoinRequestStatus::Rejected),
+        Some("all") => None,
+        Some(_) => {
+            return Err(AppError::validation(
+                "status",
+                "status 必须是 pending/approved/rejected/all",
+            ))
+        }
+    };
+    Ok(Json(
+        group::list_join_requests(&state, &auth.user, group_id, status, limit, offset).await?,
+    ))
+}
+pub async fn approve_join_request(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((group_id, request_id)): ApiPath<(Uuid, Uuid)>,
+) -> AppResult<Json<GroupJoinRequestView>> {
+    Ok(Json(
+        group::approve_join_request(&state, &auth.user, group_id, request_id).await?,
+    ))
+}
+pub async fn reject_join_request(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((group_id, request_id)): ApiPath<(Uuid, Uuid)>,
+) -> AppResult<Json<GroupJoinRequestView>> {
+    Ok(Json(
+        group::reject_join_request(&state, &auth.user, group_id, request_id).await?,
+    ))
+}
+pub async fn set_mute_all(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(group_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<MuteAllRequest>,
+) -> AppResult<Json<GroupView>> {
+    Ok(Json(
+        group::set_mute_all(&state, &auth.user, group_id, req).await?,
+    ))
+}
+pub async fn list_announcements(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath(group_id): ApiPath<Uuid>,
+    ApiQuery(q): ApiQuery<PageQuery>,
+) -> AppResult<Json<GroupAnnouncementListResponse>> {
+    let (limit, offset) = page(q.limit, q.cursor.as_deref(), 20, 100)?;
+    Ok(Json(
+        group::list_announcements(&state, &auth.user, group_id, limit, offset).await?,
+    ))
+}
+pub async fn ack_announcement(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((group_id, announcement_id)): ApiPath<(Uuid, Uuid)>,
+) -> AppResult<Json<GroupAnnouncementAckResponse>> {
+    Ok(Json(
+        group::ack_announcement(&state, &auth.user, group_id, announcement_id).await?,
+    ))
+}
+pub async fn announcement_acks(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    ApiPath((group_id, announcement_id)): ApiPath<(Uuid, Uuid)>,
+    ApiQuery(q): ApiQuery<PageQuery>,
+) -> AppResult<Json<GroupAnnouncementAcksResponse>> {
+    let (limit, offset) = page(q.limit, q.cursor.as_deref(), 100, 500)?;
+    Ok(Json(
+        group::announcement_acks(&state, &auth.user, group_id, announcement_id, limit, offset)
+            .await?,
+    ))
 }
 
 // ---------------------------------------------------------------------------

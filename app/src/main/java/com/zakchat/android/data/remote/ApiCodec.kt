@@ -2,6 +2,8 @@ package com.zakchat.android.data.remote
 
 import com.zakchat.android.data.model.AiConfig
 import com.zakchat.android.data.model.AiConfigTestResult
+import com.zakchat.android.data.model.AiSuggestionAction
+import com.zakchat.android.data.model.AiSuggestionCard
 import com.zakchat.android.data.model.AiSuggestionItem
 import com.zakchat.android.data.model.AiSuggestionsResult
 import com.zakchat.android.data.model.AppReleaseInfo
@@ -732,8 +734,32 @@ fun parseAiSuggestions(obj: JSONObject): AiSuggestionsResult = AiSuggestionsResu
             action = it.so("action"),
         )
     },
+    cards = obj.objs("cards").map { card ->
+        val actionObj = card.optJSONObject("action")
+        val action = when {
+            actionObj != null -> AiSuggestionAction(
+                label = actionObj.s("label"),
+                route = actionObj.so("route")?.takeIf { it.isNotBlank() },
+            )
+            card.so("action") != null -> AiSuggestionAction(
+                label = "",
+                route = card.so("action")?.takeIf { it.isNotBlank() },
+            )
+            else -> null
+        }?.takeIf { it.label.isNotBlank() || !it.route.isNullOrBlank() }
+        AiSuggestionCard(
+            id = card.s("id"),
+            title = card.s("title"),
+            body = card.s("body").ifBlank { card.s("detail") },
+            icon = card.so("icon")?.trim()?.takeIf { it.isNotEmpty() },
+            accent = card.so("accent")?.trim()?.takeIf { it.isNotEmpty() },
+            action = action,
+            createdAt = parseIsoTime(card.so("created_at")),
+        )
+    },
     generatedAt = parseIsoTime(obj.so("generated_at")),
     cached = obj.b("cached"),
+    replacedCardId = obj.so("replaced_card_id")?.takeIf { it.isNotBlank() },
     errorCode = obj.so("error_code"),
     message = obj.so("message"),
 )

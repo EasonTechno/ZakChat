@@ -92,7 +92,7 @@ import ui.feice.mochi.effect.content.MochiExpandableText
 import ui.feice.mochi.effect.privacy.MochiPrivacyStyle
 import ui.feice.mochi.effect.privacy.mochiPrivacy
 import ui.feice.mochi.icons.MochiIconStyle
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiEditableGrid
 import ui.feice.mochi.list.MochiListButton
 import ui.feice.mochi.list.MochiListRow
@@ -169,20 +169,20 @@ fun ShowcaseScreen() {
                         ) {
                             MochiButtonGroup {
                                 MochiIconButton(onClick = { toast.show("撤销") }) {
-                                    MochiLucideIcon("undo-2", contentDescription = "撤销")
+                                    SfIcon("undo-2", contentDescription = "撤销")
                                 }
                                 MochiIconButton(onClick = { toast.show("重做") }) {
-                                    MochiLucideIcon("redo-2", contentDescription = "重做")
+                                    SfIcon("redo-2", contentDescription = "重做")
                                 }
                             }
                             MochiHeroIconButton(onClick = { toast.show("播放") }) {
-                                MochiLucideIcon("play", style = MochiIconStyle.Filled, contentDescription = "播放")
+                                SfIcon("play", style = MochiIconStyle.Filled, contentDescription = "播放")
                             }
                             MochiLabeledIconButton(onClick = { toast.show("相册") }, label = "相册") {
-                                MochiLucideIcon("images", contentDescription = "相册")
+                                SfIcon("images", contentDescription = "相册")
                             }
                             MochiLabeledIconButton(onClick = { toast.show("相机") }, label = "相机") {
-                                MochiLucideIcon("camera", contentDescription = "相机")
+                                SfIcon("camera", contentDescription = "相机")
                             }
                         }
                     }
@@ -295,14 +295,14 @@ fun ShowcaseScreen() {
                     MochiListRow(
                         title = "显示 Toast",
                         subtitle = "MochiToastHost",
-                        leading = { MochiLucideIcon("circle-check") },
+                        leading = { SfIcon("circle-check") },
                         chevron = true,
-                        onClick = { toast.show("已保存", icon = { tint -> MochiLucideIcon("circle-check", tint = tint) }) },
+                        onClick = { toast.show("已保存", icon = { tint -> SfIcon("circle-check", tint = tint) }) },
                     )
                     MochiListRow(
                         title = "撤销 Toast",
                         subtitle = "showUndo",
-                        leading = { MochiLucideIcon("rotate-ccw") },
+                        leading = { SfIcon("rotate-ccw") },
                         chevron = true,
                         onClick = {
                             toast.showUndo("已删除动态", actionLabel = "撤销") {
@@ -313,21 +313,21 @@ fun ShowcaseScreen() {
                     MochiListRow(
                         title = "打开对话框",
                         subtitle = "MochiDialog",
-                        leading = { MochiLucideIcon("message-square") },
+                        leading = { SfIcon("message-square") },
                         chevron = true,
                         onClick = { dialogVisible = true },
                     )
                     MochiListRow(
                         title = "打开底部面板",
                         subtitle = "MochiSheet + MochiSheetHeader + MochiSheetContent",
-                        leading = { MochiLucideIcon("panel-bottom") },
+                        leading = { SfIcon("panel-bottom") },
                         chevron = true,
                         onClick = { sheet.show() },
                     )
                     MochiListRow(
                         title = "打开分享面板",
                         subtitle = "MochiShareSheet",
-                        leading = { MochiLucideIcon("share-2") },
+                        leading = { SfIcon("share-2") },
                         chevron = true,
                         onClick = { shareSheet.show() },
                     )
@@ -370,9 +370,9 @@ fun ShowcaseScreen() {
                         .fillMaxWidth()
                         .mochiEditMenu(
                             items = persistentListOf(
-                                MochiEditMenuItem("复制", icon = { tint -> MochiLucideIcon("copy", tint = tint) }) { toast.show("已复制") },
-                                MochiEditMenuItem("收藏", icon = { tint -> MochiLucideIcon("star", tint = tint) }) { toast.show("已收藏") },
-                                MochiEditMenuItem("删除", destructive = true, icon = { tint -> MochiLucideIcon("trash-2", tint = tint) }) { toast.show("已删除") },
+                                MochiEditMenuItem("复制", icon = { tint -> SfIcon("copy", tint = tint) }) { toast.show("已复制") },
+                                MochiEditMenuItem("收藏", icon = { tint -> SfIcon("star", tint = tint) }) { toast.show("已收藏") },
+                                MochiEditMenuItem("删除", destructive = true, icon = { tint -> SfIcon("trash-2", tint = tint) }) { toast.show("已删除") },
                             ),
                         )
                         .clip(MochiRoundedRectangle(18.dp))
@@ -402,13 +402,13 @@ fun ShowcaseScreen() {
                         MochiListRow(
                             title = "左滑查看操作",
                             subtitle = "MochiSwipeRow + MochiSwipeAction",
-                            leading = { MochiLucideIcon("list") },
+                            leading = { SfIcon("list") },
                         )
                     }
                     MochiListRow(
                         title = "列表行",
                         subtitle = "MochiListRow + MochiListStatusChip",
-                        leading = { MochiLucideIcon("list-filter") },
+                        leading = { SfIcon("list-filter") },
                         status = { MochiListStatusChip(text = "状态") },
                         chevron = true,
                         onClick = { toast.show("点击列表行") },
@@ -424,7 +424,7 @@ fun ShowcaseScreen() {
                             horizontalArrangement = Arrangement.spacedBy(18.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            MochiBadgedBox(badge = "3") { MochiLucideIcon("bell", size = 26.dp) }
+                            MochiBadgedBox(badge = "3") { SfIcon("bell", size = 26.dp) }
                             MochiBadge(text = "99+")
                             MochiAvatar(initials = "ZC")
                             MochiAvatarGroup(
@@ -524,7 +524,7 @@ fun ShowcaseScreen() {
                                     .clickable { lightbox.open(key) },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                MochiLucideIcon(
+                                SfIcon(
                                     "image",
                                     size = 32.dp,
                                     tint = MochiTheme.colorScheme.onPrimaryContainer,
@@ -623,7 +623,7 @@ fun ShowcaseScreen() {
                     MochiListRow(
                         title = "敏感信息",
                         subtitle = if (privacyHidden) "已隐藏 / 点击切换" else "已显示 / 点击切换",
-                        leading = { MochiLucideIcon("eye-off") },
+                        leading = { SfIcon("eye-off") },
                         trailing = {
                             Text(
                                 text = "ID 8848 2026",
@@ -662,7 +662,7 @@ fun ShowcaseScreen() {
                     MochiEmptyState(
                         title = "空状态示例",
                         message = "MochiEmptyState 用于没有数据时的干净提示。",
-                        icon = { MochiLucideIcon("inbox", size = 40.dp) },
+                        icon = { SfIcon("inbox", size = 40.dp) },
                         action = {
                             MochiButton(onClick = { toast.show("空态操作") }, style = MochiButtonStyle.Tonal) {
                                 Text("操作按钮")
@@ -702,7 +702,7 @@ fun ShowcaseScreen() {
                     .background(MochiTheme.colorScheme.primaryContainer),
                 contentAlignment = Alignment.Center,
             ) {
-                MochiLucideIcon(
+                SfIcon(
                     "image",
                     size = 96.dp,
                     tint = MochiTheme.colorScheme.onPrimaryContainer,
@@ -716,7 +716,7 @@ fun ShowcaseScreen() {
         onDismissRequest = { dialogVisible = false },
         title = "示例对话框",
         message = "MochiDialog 用于确认或提示；支持图标描边动效与按钮角色。",
-        icon = { MochiLucideIcon("circle-check", tint = MochiTheme.colorScheme.primary, size = 44.dp) },
+        icon = { SfIcon("circle-check", tint = MochiTheme.colorScheme.primary, size = 44.dp) },
         actions = persistentListOf(
             MochiDialogAction("取消", MochiDialogActionRole.Cancel),
             MochiDialogAction("确定", MochiDialogActionRole.Primary) { toast.show("已确定") },
@@ -728,7 +728,7 @@ fun ShowcaseScreen() {
             title = "底部面板",
             navigationIcon = {
                 ui.feice.mochi.basic.MochiBarIconButton(onClick = { sheet.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
             actions = {
@@ -768,7 +768,7 @@ fun ShowcaseScreen() {
             MochiShareTarget(
                 id = "copy",
                 label = "复制",
-                icon = { MochiLucideIcon("copy") },
+                icon = { SfIcon("copy") },
                 onClick = { toast.show("已复制") },
             ),
         ),
@@ -777,7 +777,7 @@ fun ShowcaseScreen() {
                 id = "bookmark",
                 label = "收藏",
                 pinned = true,
-                icon = { tint -> MochiLucideIcon("star", tint = tint) },
+                icon = { tint -> SfIcon("star", tint = tint) },
                 onClick = { toast.show("已收藏") },
             ),
         ),

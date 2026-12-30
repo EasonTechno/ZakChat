@@ -216,6 +216,9 @@ class SyncManager(
             runCatching { chat.pullConversations() }
             affectedConversations.forEach { convId ->
                 runCatching { chat.pullMessages(convId, 50) }
+                chat.conversations.value
+                    .filter { it.povServerId == convId && it.id != convId }
+                    .forEach { pov -> runCatching { chat.pullMessages(pov.id, 50) } }
             }
         }
     }

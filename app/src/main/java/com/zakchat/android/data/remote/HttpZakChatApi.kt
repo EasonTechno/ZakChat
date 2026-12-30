@@ -751,10 +751,20 @@ class HttpZakChatApi(
         parseAiConfigTest(execute("POST", "/api/v1/me/ai-config/test", readTimeoutMs = 65000))
     }
 
-    override suspend fun createAiSuggestions(refresh: Boolean, context: String?): AiSuggestionsResult = withContext(Dispatchers.IO) {
+    override suspend fun createAiSuggestions(
+        refresh: Boolean,
+        context: String?,
+        mode: String?,
+        replaceCardId: String?,
+    ): AiSuggestionsResult = withContext(Dispatchers.IO) {
+        val normalizedMode = mode?.trim()?.lowercase()?.takeIf { it in setOf("default", "refresh", "replace") }
         val body = JSONObject().apply {
-            put("refresh", refresh)
+            put("refresh", refresh || normalizedMode == "refresh" || normalizedMode == "replace")
+            if (normalizedMode != null) put("mode", normalizedMode)
             if (!context.isNullOrBlank()) put("context", context.trim().take(200))
+            if (normalizedMode == "replace" && !replaceCardId.isNullOrBlank()) {
+                put("replace_card_id", replaceCardId.trim().take(64))
+            }
         }
         parseAiSuggestions(execute("POST", "/api/v1/ai/suggestions", body = body, readTimeoutMs = 65000))
     }

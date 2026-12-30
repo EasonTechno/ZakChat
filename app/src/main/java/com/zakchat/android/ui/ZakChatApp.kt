@@ -1,6 +1,10 @@
 package com.zakchat.android.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
@@ -16,10 +20,17 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.zakchat.android.AppGraph
 import com.zakchat.android.data.model.Appearance
 import com.zakchat.android.data.repository.AuthState
+import com.zakchat.android.notification.NotificationCenter
+import com.zakchat.android.notification.NotificationRouter
+import com.zakchat.android.platform.UiPreferences
 import com.zakchat.android.ui.glue.LocalBrowser
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
@@ -54,6 +65,12 @@ import com.zakchat.android.ui.screens.VirtualContactProfileScreen
 import com.zakchat.android.ui.screens.VirtualControlPanelScreen
 import com.zakchat.android.ui.screens.VirtualSandboxScreen
 import com.zakchat.android.ui.screens.VirtualUnlockScreen
+import com.zakchat.android.ui.settings.AccountSecurityScreen
+import com.zakchat.android.ui.settings.ChatBackgroundHost
+import com.zakchat.android.ui.settings.ChangePasswordScreen
+import com.zakchat.android.ui.settings.DeleteAccountScreen
+import com.zakchat.android.ui.settings.DeviceManagementScreen
+import com.zakchat.android.ui.settings.SettingsRoutes
 import kotlinx.collections.immutable.persistentListOf
 import ui.feice.mochi.basic.MochiBrowserSheet
 import ui.feice.mochi.basic.MochiEmptyState
@@ -67,7 +84,7 @@ import ui.feice.mochi.basic.rememberMochiToastState
 import ui.feice.mochi.effect.overscroll.ProvideMochiOverscroll
 import ui.feice.mochi.effect.privacy.MochiPrivacyScreen
 import ui.feice.mochi.icons.MochiIconStyle
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.ios.MochiIosTheme
 import ui.feice.mochi.navigation.MochiBackButton
 import ui.feice.mochi.navigation.MochiLazyCompactTitleScaffold
@@ -92,6 +109,13 @@ import ui.feice.mochi.theme.withSerifDisplay
 @Composable
 fun ZakChatApp(graph: AppGraph) {
     val settings by graph.settings.settings.collectAsState()
+    val context = LocalContext.current
+    val uiPreferences = remember { UiPreferences.of(context) }
+    val uiState by uiPreferences.state.collectAsState()
+    val baseDensity = LocalDensity.current
+    val scaledDensity = remember(baseDensity.density, baseDensity.fontScale, uiState.fontSize) {
+        Density(baseDensity.density, baseDensity.fontScale * uiState.fontSize.scale)
+    }
     val controller = remember { ThemeController(colorSchemeMode = ColorSchemeMode.MonetSystem) }
     LaunchedEffect(settings.appearance) {
         controller.colorSchemeMode = when (settings.appearance) {
@@ -134,18 +158,51 @@ fun ZakChatApp(graph: AppGraph) {
     }
     val appContent: @Composable () -> Unit = {
         val authState by graph.auth.state.collectAsState()
+        val pendingConversation by NotificationRouter.pending.collectAsState()
         val nav = rememberMochiNavigator(Routes.MAIN)
         val toast = rememberMochiToastState()
         val browser = rememberMochiBrowserState()
+        val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
+            uiPreferences.markNotificationPrompted()
+        }
         val readyKey = (authState as? AuthState.Ready)?.profile?.id
         LaunchedEffect(readyKey) {
-            if (readyKey != null) nav.popToRootImmediately()
+            if (readyKey != null && pendingConversation == null) nav.popToRootImmediately()
+        }
+        // Android 13+ 首次进入主界面时申请通知权限（总开关关闭时不打扰；设置页始终提供授权状态与引导）
+        LaunchedEffect(authState is AuthState.Ready, settings.notifyMessages, uiState.notificationPrompted) {
+            if (authState !is AuthState.Ready) return@LaunchedEffect
+            if (!settings.notifyMessages || uiState.notificationPrompted) return@LaunchedEffect
+            uiPreferences.markNotificationPrompted()
+            if (Build.VERSION.SDK_INT >= 33 &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        // 通知点击深链：冷启动/热启动统一经 NotificationRouter 消费并路由到 chat/{id}
+        LaunchedEffect(authState, pendingConversation) {
+            val conversationId = pendingConversation ?: return@LaunchedEffect
+            when (authState) {
+                is AuthState.Ready -> {
+                    if (com.zakchat.android.BuildConfig.DEBUG) {
+                        android.util.Log.d("ZakChatNotify", "route pending conversation=$conversationId")
+                    }
+                    NotificationRouter.consume()
+                    NotificationCenter.cancelConversationNotification(conversationId)
+                    nav.popToRootImmediately()
+                    nav.push(Routes.chat(conversationId))
+                }
+                is AuthState.LoggedOut -> NotificationRouter.consume()
+                else -> Unit
+            }
         }
         CompositionLocalProvider(
             LocalGraph provides graph,
             LocalNav provides nav,
             LocalToast provides toast,
             LocalBrowser provides browser,
+            LocalDensity provides scaledDensity,
         ) {
             ProvideMochiBrowserUriHandler(browser) {
                 ProvideMochiOverscroll {
@@ -158,7 +215,7 @@ fun ZakChatApp(graph: AppGraph) {
                                         is AuthState.LoggedOut -> AuthScreen()
                                         is AuthState.NeedsProfile -> OnboardingScreen()
                                         is AuthState.Ready -> MochiNavHost(navigator = nav, modifier = Modifier.fillMaxSize()) { route ->
-                                            ZakChatRoute(route)
+                                            ZakChatRoute(route, chatBackgroundId = uiState.chatBackground)
                                         }
                                     }
                                     MochiToastHost(toast)
@@ -205,11 +262,16 @@ internal fun isSoftwareGpu(): Boolean {
 }
 
 @Composable
-private fun ZakChatRoute(route: String) {
+private fun ZakChatRoute(route: String, chatBackgroundId: String) {
     val graph = LocalGraph.current
     when {
         route == Routes.MAIN -> MainTabsScreen()
-        route.startsWith("chat/") -> ChatScreen(conversationId = route.removePrefix("chat/"))
+        route.startsWith("chat/") -> {
+            val conversationId = route.removePrefix("chat/")
+            ChatBackgroundHost(backgroundId = chatBackgroundId) {
+                ChatScreen(conversationId = conversationId)
+            }
+        }
         route == Routes.VIRTUAL_NEW -> VirtualContactCreateScreen()
         route.startsWith("virtual/") && route.endsWith("/unlock") ->
             VirtualUnlockScreen(virtualId = route.removePrefix("virtual/").removeSuffix("/unlock"))
@@ -235,13 +297,17 @@ private fun ZakChatRoute(route: String) {
         route == Routes.SETTINGS_STORAGE -> StorageScreen()
         route == Routes.SETTINGS_ABOUT -> AboutScreen()
         route == Routes.SETTINGS_SERVER -> ServerConfigScreen()
+        route == SettingsRoutes.ACCOUNT_SECURITY -> AccountSecurityScreen()
+        route == SettingsRoutes.DEVICE_MANAGEMENT -> DeviceManagementScreen()
+        route == SettingsRoutes.CHANGE_PASSWORD -> ChangePasswordScreen()
+        route == SettingsRoutes.DELETE_ACCOUNT -> DeleteAccountScreen()
         route == Routes.SHOWCASE -> ShowcaseScreen()
         else -> MochiLazyCompactTitleScaffold(title = "页面不存在", navigationIcon = { MochiBackButton() }) {
             item {
                 MochiEmptyState(
                     title = "找不到这个页面",
                     message = "返回上一页继续使用 ZakChat。",
-                    icon = { MochiLucideIcon("circle-alert", size = 48.dp) },
+                    icon = { SfIcon("circle-alert", size = 48.dp) },
                 )
             }
         }
@@ -260,21 +326,21 @@ fun MainTabsScreen() {
         persistentListOf(
             MochiTabItem(
                 label = "主页",
-                selectedIcon = { tint -> MochiLucideIcon("house", tint = tint, style = MochiIconStyle.Filled) },
-            ) { tint -> MochiLucideIcon("house", tint = tint) },
+                selectedIcon = { tint -> SfIcon("house", tint = tint, style = MochiIconStyle.Filled) },
+            ) { tint -> SfIcon("house", tint = tint) },
             MochiTabItem(
                 label = "消息",
-                selectedIcon = { tint -> MochiLucideIcon("message-circle", tint = tint, style = MochiIconStyle.Filled) },
+                selectedIcon = { tint -> SfIcon("message-circle", tint = tint, style = MochiIconStyle.Filled) },
                 badge = if (unread > 0) unread.coerceAtMost(99).toString() else null,
-            ) { tint -> MochiLucideIcon("message-circle", tint = tint) },
+            ) { tint -> SfIcon("message-circle", tint = tint) },
             MochiTabItem(
                 label = "朋友圈",
-                selectedIcon = { tint -> MochiLucideIcon("images", tint = tint, style = MochiIconStyle.Filled) },
-            ) { tint -> MochiLucideIcon("images", tint = tint) },
+                selectedIcon = { tint -> SfIcon("images", tint = tint, style = MochiIconStyle.Filled) },
+            ) { tint -> SfIcon("images", tint = tint) },
             MochiTabItem(
                 label = "我的",
-                selectedIcon = { tint -> MochiLucideIcon("circle-user-round", tint = tint, style = MochiIconStyle.Filled) },
-            ) { tint -> MochiLucideIcon("circle-user-round", tint = tint) },
+                selectedIcon = { tint -> SfIcon("circle-user-round", tint = tint, style = MochiIconStyle.Filled) },
+            ) { tint -> SfIcon("circle-user-round", tint = tint) },
         )
     }
 
@@ -291,6 +357,7 @@ fun MainTabsScreen() {
                     tabState.select(1)
                 },
                 onOpenMoments = { tabState.select(2) },
+                onOpenMe = { tabState.select(3) },
             )
             1 -> MessagesTab(page = messagesPage, onPageChange = { messagesPage = it })
             2 -> MomentsTab()

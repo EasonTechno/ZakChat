@@ -4,6 +4,20 @@ Rust 全新实现（独立品牌，不依赖任何旧服务），以 **PostgreSQ
 `docs/openapi.yaml`、`docs/data-model.md`、`docs/architecture.md`（方案 A：Rust REST/Postgres 负责业务与同步；
 MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象与 WebSocket 开发通道）。
 
+## 0.1.10 WP-1（群运营 / 账号安全 / 契约补齐）
+
+- **迁移**：`migrations/20261230000002_group_ops_and_account_security.sql`（`groups` 群号/加群模式/搜索/欢迎语/全员禁言/公告时间；`group_announcements` + `group_announcement_acks`；`group_join_requests`；`messages.mention_all`；`users.token_version`）；包含 0.1.9 媒体安全 `20261230000001_media_security.sql`（撤回/删除后附件 token/Bearer/HEAD 全 404 + 上传加固）。
+- **P0 群主转让 500**：`PgGroupRepo::transfer_group_owner` 单事务内 `SELECT ... FOR UPDATE` 锁定 `groups.owner_id` → **先**将原 owner 降为 admin（释放 `group_members_one_owner_idx`）→ **再**将目标升为 owner → 更新 `groups.owner_id` 与双方 `conversation_members.role` → 写 `group_owner_transferred` 系统消息与 `group.updated`/`group.member.updated` 同步；任一步失败整体回滚；并发转让只有一个成功（其余 409 `owner_changed` 或 403 `forbidden`）。
+- **`@全体成员` `mention_all`**：`SendMessageRequest` / `ImpersonateRequest` 新增 `mention_all: bool=false`；仅群聊 owner/admin 的 `user` 消息可用（普通成员 403 `mention_all_forbidden`；direct 422；impersonation/AI/虚拟身份一律 403 `mention_all_forbidden`；不受 `MENTIONS_MAX=20` 约束、不进入 `mention_user_ids`、不触发 `group_reply_mode=mention_only` 的虚拟联系人）；`MessageView.mention_all`（撤回/删除后 false）、`LastMessagePreview.mention_all`、sync/WS 同步携带；`MessageView.sender_group_nickname` 实时返回群昵称（系统消息为 null）；`GroupMember.is_muted`/`invited_by`。
+- **全员禁言 `mute_all`**：`groups.mute_all` + `mute_all_until`；`PATCH /groups/{id}` 支持 `mute_all` / `mute_all_until`（null 或过去时间关闭），`POST /groups/{id}/mute-all` 便捷入口；生效期间普通成员（含新入群成员与虚拟联系人）发送/代发返回 403 `muted`（`全员禁言中`），虚拟联系人 AI trigger 记 `skipped(muted)`；owner/admin 豁免；`GroupView.mute_all`/`mute_all_until`、`GroupMember.is_muted`、`ConversationView.can_send` 反映状态；开关切换写 `group_mute_all_enabled`/`group_mute_all_disabled` 系统消息。
+- **群系统消息全事件**：`source=system, content_type=system, meta.event` 中性文案（无「虚拟联系人」等专属词）：`group_created` / `group_member_joined` / `group_member_left` / `group_member_removed` / `group_name_changed` / `group_avatar_changed` / `group_announcement_changed` / `group_admin_set` / `group_admin_unset` / `group_member_muted` / `group_member_unmuted` / `group_owner_transferred` / `group_mute_all_enabled` / `group_mute_all_disabled` / `group_welcome` / `group_dissolved`；解散时批量置 `group_members.left_at` + `conversation_members.left_at`、写解散系统消息，历史对原成员可读，发送/群操作 403 `group_dissolved`。
+- **群公告已读/历史**：`GroupView.announcement_id/announcement_updated_at/announcement_acked`；`GET /groups/{id}/announcements`（版本历史 + 每版本 `acked/acked_count/member_count/unacked_count`）、`POST /groups/{id}/announcements/{aid}/ack`（幂等）、`GET .../{aid}/acks`（owner/admin 已读明细）；发布公告自动 ack 发布者并广播 `group.announcement.updated`；确认写 `group.announcement.acked`（仅本人）；清空公告不删历史。
+- **群号/搜索/加群/审批/欢迎语**：`groups.group_no`（唯一 9 位数字）、`join_mode`（`invite_only|approval|open`）、`searchable`（视图 `is_public` 同值）、`welcome`（≤500）；`GET /groups/search?q=`（仅 `searchable=true` 未解散；群号精确或群名模糊）；`POST /groups/{id}/join`（open 201 直接入群 / approval 201 pending、重复 200 幂等 / invite_only 403 `join_forbidden`）；`GET /groups/{id}/join-requests?status=pending|approved|rejected|all`、`POST .../{rid}/approve|reject`（owner/admin；冲突 409 `join_request_not_pending` / `group_full`）；入群（拉人/open/审批通过）写 `group_member_joined` 与 `group_welcome`（系统消息，不冒充成员）。
+- **账号安全**：`GET /me/devices`（当前设备、设备名、IP/UA、最近活跃、session id、is_active，`include_revoked` 可选）；`DELETE /me/devices/{id}` 支持 device_id 或 session_id，吊销设备全部 sessions/设备并踢下线；`DELETE /me/account` 软删墓碑 + 递增 `token_version` + 吊销全部会话/设备（旧 access 立即 401 `token_revoked`；后续登录 403 `account_disabled`）；OD-10 30 天物理清理为注释/后续任务占位；access JWT 携带 `ver=users.token_version`，改密/重置密码/注销递增后旧 access 在有效期内也立即 401 `token_revoked`（当前设备改密后可用 refresh 换取新 access）；登录/注册/刷新记录 `sessions.ip`（`X-Forwarded-For` 首跳 / `X-Real-IP`）与 `user_agent`。
+- **媒体安全 0.1.9（已合入）**：撤回/删除消息后其附件（token/Bearer/匿名/HEAD/旧 ETag）统一 404，对象存储 best-effort 删除；`complete` 校验对象 HEAD 大小/MIME、MIME 黑名单/图片白名单、用途大小上限、上传/完成/content 限流（429+Retry-After）与孤儿清理 worker（见 0.1.9 交付报告）。
+- **OpenAPI/文档**：`docs/openapi.yaml` 93 paths / 121 operations（`info.version 0.1.10`），`docs/data-model.md`、`server/README.md` 同步；`route_parity` 覆盖 121 operations。
+- **测试**：`tests/wp1_group_ops_security_flow.rs`（7 个集成测试：转让/权限/系统消息、并发转让单 owner、mention_all 权限/同步/代发/AI 触发、mute_all 成员/新成员/管理员豁免/定时/解除、全事件系统消息 + 公告历史/已读/幂等/统计、群搜索/三种加群方式/审批/欢迎语、设备会话 IP/UA/session 踢设备/改密 token_revoked 即时失效/注销）；`tests/group_pg_atomicity.rs`（`TEST_DATABASE_URL` 设置时对真实 PostgreSQL 验证转让原子性/回滚/并发与公告/加群/搜索 SQL，未设置则跳过）；`tests/groups_flow.rs`/`conversations_messages_flow.rs`/`auth_flow.rs` 更新期望。
+
 ## 模块
 
 - `src/main.rs` / `src/lib.rs` / `src/runtime.rs`：`zakchat-server` 主二进制（`APP_ROLE=all|api|worker`）+ 运行时装配
@@ -20,13 +34,32 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
 - `migrations/20261229000001_vc_memory_source_backfill.sql`（0.1.7）：将历史 `messages.source='impersonation'` 文本消息回填为全局 `memories(source='impersonation')`（去重/截断/每联系人保留 200 条）
 - `migrations/20261230000001_media_security.sql`（0.1.9）：历史已 tombstone 消息关联附件失效回填（幂等）；`attachments(status, created_at)` 索引供孤儿/过期 pending 清理 worker 使用
 - `models/`、`repos/`（`traits.rs` + `pg.rs` + `memory.rs`：生产 PostgreSQL，测试同构内存实现）
-- `services/`：auth/user/friend/conversation/message/group/moment/media/memory/virtual_contact/sync/reply/pi/pi_cli/sandbox/sandbox_docker/sandbox_proxy/sandbox_token/vc_queue/mail（Resend）/email_code（验证码/找回密码）/**ai（BYOK 加密配置 + 统一 LLM 客户端 + 智能建议 + BYOK 回复引擎）**/**ai_cards（0.1.8 建议卡片 HTML 清洗/校验/单卡替换，分支）**/**reply_media（0.1.8 AI 媒体回复/workspace_send_file → 附件，分支）**/**persona（immortal-skill 七维人格蒸馏与去抖调度）**/**workspace（持久工作区文件工具/双手）**
+- `services/`：auth/user/friend/conversation/message/group/moment/media/memory/virtual_contact/sync/reply/pi/pi_cli/sandbox/sandbox_docker/sandbox_proxy/sandbox_token/vc_queue/mail（Resend）/email_code（验证码/找回密码）/**ai（BYOK 加密配置 + 统一 LLM 客户端 + 智能建议 + BYOK 回复引擎）**/**ai_cards（0.1.10 画板式建议卡片 blocks 解析/校验/单卡替换）**/**reply_media（0.1.8 AI 媒体回复/workspace_send_file → 附件，分支）**/**persona（immortal-skill 七维人格蒸馏与去抖调度）**/**workspace（持久工作区文件工具/双手）**
 - `gateway/`：宿主 `sandbox-gateway`（`mod.rs` HTTP 端点 + `proxy.rs` 白名单正向代理）
 - `realtime/`：`RealtimeTransport`（`HubTransport` WS 开发通道；`SidecarTransport` MobileIMSDK `/internal/push` + `/internal/kick`）
 - `workers/`：`ReplyWorker`（防抖合并/串行/幂等/策略复查/退避重试/工具记忆）、`DistillationWorker`（异步人格蒸馏）、`MediaCleanupWorker`（过期 pending / 未关联消息附件清理）、空闲沙箱回收
 - `storage/`：S3 SigV4 预签名（MinIO / S3，PUT 直传 + GET 短时签名）
-- `routes/`：OpenAPI 全部 **110 个 operation / 82 paths** 路由（含 `/users/by-rain-id/{zak_id}` 与虚拟联系人 POV/审批兼容别名；0.1.8 分支 openapi 同为 82 paths / 110 operations，仅字段扩展）+ `/healthz` `/readyz` `/metrics`
-- 基线说明：本工作树 `server/` 代码为 0.1.7（`main` `d36972a`）；上方「0.1.8」小节记录服务端分支 `455815a` 已交付能力（尚未合并到 main，客户端接入见 `app/README.md` §7）。
+- `routes/`：OpenAPI 全部 **121 个 operation / 93 paths** 路由（含 `/users/by-rain-id/{zak_id}` 与虚拟联系人 POV/审批兼容别名；0.1.10 WP-1 新增设备/注销/群搜索/全员禁言/加群申请/群公告 11 个 operation）+ `/healthz` `/readyz` `/metrics`
+- 基线说明：本工作树 `server/` 代码为 main（0.1.10 WP-1，含 0.1.9 媒体安全与 0.1.8 服务端能力）；历史小节保留各版本交付记录。
+
+## 0.1.10（AI 画板式建议卡片 + 人格蒸馏网络错误修复）
+
+- **人格蒸馏 `network_error` 根因与修复**：
+  - **根因（生产验证）**：蒸馏 worker 只在 `APP_ROLE=worker` 容器运行（`api.env` `DISTILL_WORKER_ENABLED=false`、`worker.env` `DISTILL_WORKER_ENABLED=true`）；生产 `worker` 容器只接入 `zakchat_private` + `zakchat_sandbox`（均为 `internal: true` 网络），**没有接入 `zakchat_egress`**，容器内 DNS/出站全部失败（`docker exec zakchat-worker-1 curl https://api.deepseek.com` 报 `Could not resolve host`）。`reqwest` 失败被 `LlmError::Network` 统一映射为 `network_error`，导致所有蒸馏任务（auto 11 条 + manual 3 条）全部失败且 `created_at≈finished_at`（毫秒级 DNS 失败）。API 容器接入 `egress`，故 `/me/ai-config/test` 正常；回复引擎 `REPLY_ENGINE=pi` 经 `sandbox-gateway`（有 egress）故回复正常，只有蒸馏恒失败。
+  - **修复**：生产 `worker` 容器加入 `zakchat_egress` 网络（compose `worker.networks: [private, sandbox, egress]`；部署前备份 compose/env/DB）；仓库 `infra/docker-compose.yml` 的 worker 需保持 egress 接入（本分支按范围不改 infra，详见部署记录）。
+  - **错误分类与提示**：`LlmError::Network` 新增 `NetworkErrorKind`（`dns`/`connect`/`tls`/`request`/`other`），`friendly_message` 按子类给出中文提示（DNS 解析失败 / 连接失败 / TLS 握手失败 / 请求发送失败），稳定 `error_code` 仍为 `network_error`；`network_timeout`（reqwest timeout）、`invalid_api_key`（401/403 或鉴权类上游错误）、`provider_http_400`、`provider_http_error`、`rate_limited`、`invalid_response` 保持独立。
+  - **可观测性**：`DistillationView` 新增 `error_message`（按 `error_code` 映射的友好中文说明，旧数据读时派生无需迁移；成功为 `null`）；失败时保留已解析的 `provider`/`model`；`DistillationWorker` 失败日志记录 `distillation_id/contact_id/owner_id/error_code/error/provider/model`（绝不含 API Key）；`persona.rs` 每次 LLM 失败/非法输出尝试也记录告警（含 `network_kind`/`upstream_status`）。
+  - **OpenCode Go / JSON 模式**：`opencode.ai/inference/go` 归一化为 `https://opencode.ai/inference/go/v1/chat/completions`；host 为 `opencode.ai` / `*.opencode.ai` 时自动带 `x-opencode-session`（生产假 key 探针验证：带头返回 401 `Invalid credential`，不带头返回 400 `MissingSessionID`，`/go/chat/completions` 返回 404）。上游对 `response_format` 返回 HTTP 400/422 时，`LlmClient::complete` 自动去掉 JSON 模式重试一次（Prompt 已要求纯 JSON）；蒸馏 `max_tokens` 调至 1600。
+  - **部署提醒**：worker 必须能出网（egress + DNS），否则蒸馏会以 `network_error` 失败，`error_message` 提示检查 Base URL 或服务端网络出口；可用 `docker exec zakchat-worker-1 curl ...` 或生产冒烟验证。
+- **AI 智能建议「画板式」卡片（mochi 风格，`POST /api/v1/ai/suggestions`）**：
+  - `cards` schema：`[{id, layout, blocks, accent?, height?, title, body, icon?, action?, created_at}]`；`layout ∈ stack|row|grid|hero`（默认 stack）；`height` 可选卡片高度提示（dp，clamp 96–420）；`blocks` 1–12 个块（每个块可带 `align`=start|center|end、`span`=1–3、`size`=sm|md|lg 布局提示）。
+  - block 类型：`text`(role=title|subtitle|body|caption, text, align?, span?, size?)、`icon`(sf∈`SF_SYMBOL_ICONS`, size?, tone?=accent|muted)、`timeline`(items≤6: time,label,note?,icon?)、`chips`(items≤6: label,tone?)、`stat`(value,label,icon?)、`progress`(value 0–100,label?)、`button`(label, route 白名单)、`quote`(text,source?)、`divider`、`sparkline`/`bars`(values 1–16 个 0–100,label?)。
+  - 解析/校验（`services/ai_cards.rs`）：`id` 归一化去重；`blocks` ≤12；文本按 role 截断（title ≤30 / subtitle ≤40 / body ≤160 / caption ≤80）；timeline/chips ≤6；图表 values ≤16 且 clamp 0–100；progress clamp 0–100；span clamp 1–3；`icon`/`sf` 仅 `SF_SYMBOL_ICONS` 白名单（emoji/Lucide/未知丢弃；icon 块非法即丢弃，timeline/stat 的非法 icon 省略字段）；`button.route` 非白名单整块丢弃；文本剥离 HTML 标签（`<...>`）与 emoji 范围；未知块跳过；至少 1 个非 divider 块，否则卡片无效；全部非法回退旧 `items` 或安全空态；无 `html/css/script` 字段输出。
+  - 兼容：每张卡仍返回由 blocks 派生的旧摘要 `title/body/icon?/action?`（旧客户端继续渲染列表行）；输入旧 `{title,body,icon,action}` 卡片（无有效 blocks 时）自动转换为 blocks（旧卡片仍需非空 title）；`items`（≤3）、`mode=default|refresh|replace`、`replace_card_id`、`hint`/`context`、缓存 120s、限流 429、无 key 降级、per-user 串行化全部保持。
+  - Prompt：要求 3–5 张 **构图各异** 的画板卡（hero/grid/stack/row 参考构图），一卡一建议、基于真实上下文、不编造数据、禁止 HTML/CSS/JS/SVG/Markdown/emoji；replace/refresh Prompt 携带旧卡 `layout` 与 blocks 类型序列避免重复构图。
+  - **Android 0.1.10 对齐字段**：`cards[].layout`、`cards[].blocks[]`（`type` 判别；字段见上）、`blocks[].align/span/size`、`cards[].height`（dp 提示）、`cards[].accent`（沿用 `accent|accent2|neutral`）、`cards[].blocks[].sf`（与旧 `cards[].icon` 共用 `SF_SYMBOL_ICONS` 白名单）、`button.route`（沿用旧路由白名单）；旧摘要字段保留可平滑过渡。
+- **测试**：`services/ai_cards.rs` 单测（各 block 解析/派生摘要/非法 icon·route 丢弃/emoji 与 HTML 剥离/超限裁剪/legacy 卡片转换/legacy items/单卡替换/5 卡上限）；`ai_suggestions_cards_flow.rs`（画板卡生成与 blocks 断言、非法 icon·route、超限、缓存/refresh/replace、legacy 卡片与 items 兼容、降级、限流、参数校验）；`ai_byok_persona_flow.rs` 新增（connection refused→`network_error`+Connect、stall→`network_timeout`、401→`invalid_api_key`、400→`provider_http_400`、`response_format` 被拒→自动回退成功、`error_message`/`provider`/`model` 持久化且不泄露 key）。
+- **公网冒烟**：`scripts/smoke_prod_010.py`（无 key 降级、参数校验、不可达 BYOK → `network_error` 降级、健康检查）+ 部署时 worker egress 探针与临时 mock BYOK 端到端蒸馏（不触碰真实 owner key）。
 
 ## 0.1.9（媒体安全：CONV-07 + MSG-09）
 
@@ -290,8 +323,8 @@ curl -s http://localhost:8090/internal/sandbox/v1/healthz   # {"service":"sandbo
 ## 迁移
 
 - `cargo run -- --migrate` 仅执行迁移后退出；正常启动按 `DATABASE_AUTO_MIGRATE` 执行。
-- P2 空库重放已在 PostgreSQL 16 + pgvector 上验证（含后续 migration 后共 **28 张表** = 27 业务表 + `_sqlx_migrations`）：
-  `_sqlx_migrations` 含 `20261226000001 init`、`20261226000002 p2 runtime`、`20261226000003 email auth`、`20261226000004 email codes`、`20261226000005 zak_id + vc auto accept`；重复启动幂等。
+- 空库重放已在 PostgreSQL 16 + pgvector 上验证（含后续 migration 后共 **33 张表** = 32 业务表 + `_sqlx_migrations`）：
+  `_sqlx_migrations` 含 `20261226000001 init`、`20261226000002 p2 runtime`、`20261226000003 email auth`、`20261226000004 email codes`、`20261226000005 zak_id + vc auto accept`、`20261227000001 ai byok and persona`、`20261228000001 message delete metadata`、`20261229000001 vc memory source backfill`、`20261230000001 media security`、`20261230000002 group ops and account security`；重复启动幂等。
 
 ## 测试与校验
 
@@ -457,5 +490,5 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
 6. **网关/沙箱**：白名单匹配为精确域名或显式 `*.example.com` 通配（不自动包含子域）；HTTP 正向代理仅允许 80/443；
    Docker 真实实测在单机通过（见交付报告），Compose 镜像构建/完整 app profile 启动受本机 Docker Hub 拉取限制未跑通；
    沙箱容器除 `VC_ID/GATEWAY_URL/WORKSPACE` 外还有镜像/运行时自有 `PATH/HOME/HOSTNAME`（无密钥）。
-7. **P1 遗留**：`sync_events` 30 天清理任务未实现；未实现通用 API 限流（媒体端点限流见 0.1.9 节）；`GET /api/v1/realtime/ws` 为契约外开发调试端点；`/app/latest` 与 AI 卡片/媒体在 0.1.8 分支（见上）。0.1.9 已修复媒体 complete 不校验 S3 对象与撤回/删除后稳定媒体 token 可读（CONV-07/MSG-09）。
+7. **P1 遗留（0.1.10 更新）**：`sync_events` 30 天清理任务与 `DELETE /me/account` 的 OD-10 30 天物理清理仍未实现（占位/注释）；未实现通用 API 限流（媒体端点限流见 0.1.9 节）；`GET /api/v1/realtime/ws` 为契约外开发调试端点；0.1.9 已修复媒体 complete 不校验 S3 对象与撤回/删除后稳定媒体 token 可读；0.1.10 已修复群主转让 500、补齐全员禁言/@全体/群系统消息/公告/群搜索加群审批/设备会话注销与 token_version 即时吊销。
 8. **0.1.8 分支差异**：本工作树代码为 0.1.7；`ai_suggestions_cards_flow.rs`/`vc_media_flow.rs`/`impersonation_group_media_flow.rs`/`services/ai_cards.rs`/`services/reply_media.rs`/`smoke_prod_018.py` 位于 `EasonZhao/zakchat-rust-server` `455815a`，合入 main 后请复核本节与 `docs/openapi.yaml` 的 `cards` schema。

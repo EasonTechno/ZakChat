@@ -13,7 +13,9 @@ use crate::models::attachment::{Attachment, CompleteAttachmentParams};
 use crate::models::conversation::{Conversation, ConversationMember, ConversationType};
 use crate::models::email_code::{EmailCode, EmailCodePurpose};
 use crate::models::friend::{Friendship, FriendshipStatus};
-use crate::models::group::{Group, GroupMember, GroupRole};
+use crate::models::group::{
+    Group, GroupAnnouncement, GroupJoinRequest, GroupJoinRequestStatus, GroupMember, GroupRole,
+};
 use crate::models::message::{Message, MessageContentType, MessageSource};
 use crate::models::moment::{Moment, MomentComment, MomentMedia, MomentVisibility};
 use crate::models::sync::{NewSyncEvent, SyncEvent};
@@ -31,6 +33,9 @@ struct MemoryData {
     friendships: Vec<Friendship>,
     groups: Vec<Group>,
     group_members: Vec<GroupMember>,
+    group_announcements: Vec<GroupAnnouncement>,
+    group_announcement_acks: Vec<(Uuid, Uuid, DateTime<Utc>)>,
+    group_join_requests: Vec<GroupJoinRequest>,
     conversations: Vec<Conversation>,
     conversation_members: Vec<ConversationMember>,
     messages: Vec<Message>,
@@ -293,6 +298,7 @@ impl UserRepo for MemoryUserRepo {
                 return Ok(None);
             };
             u.password_hash = Some(password_hash);
+            u.token_version += 1;
             u.updated_at = now;
             Ok(Some(u.clone()))
         })
@@ -307,6 +313,7 @@ impl UserRepo for MemoryUserRepo {
                 return Ok(false);
             }
             u.deleted_at = Some(now);
+            u.token_version += 1;
             u.updated_at = now;
             for s in db
                 .sessions
@@ -489,6 +496,19 @@ impl UserRepo for MemoryUserRepo {
             .with(|db| Ok(db.sessions.iter().find(|s| s.id == id).cloned()))
     }
 
+    async fn list_sessions(&self, user_id: Uuid) -> AppResult<Vec<Session>> {
+        self.0.with(|db| {
+            let mut items: Vec<Session> = db
+                .sessions
+                .iter()
+                .filter(|s| s.user_id == user_id)
+                .cloned()
+                .collect();
+            items.sort_by(|a, b| b.issued_at.cmp(&a.issued_at).then(b.id.cmp(&a.id)));
+            Ok(items)
+        })
+    }
+
     async fn mark_session_rotated(
         &self,
         old_id: Uuid,
@@ -594,6 +614,24 @@ impl UserRepo for MemoryUserRepo {
             {
                 s.revoked_at = Some(now);
                 s.revoked_reason = Some(reason.to_string());
+                count += 1;
+            }
+            Ok(count)
+        })
+    }
+    async fn revoke_all_devices(&self, user_id: Uuid, now: DateTime<Utc>) -> AppResult<u64> {
+        self.0.with(|db| {
+            let mut count = 0;
+            for d in db
+                .devices
+                .iter_mut()
+                .filter(|d| d.user_id == user_id && d.revoked_at.is_none())
+            {
+                d.revoked_at = Some(now);
+                d.im_user_id = None;
+                d.push_token = None;
+                d.push_enabled = false;
+                d.updated_at = now;
                 count += 1;
             }
             Ok(count)
@@ -1075,6 +1113,8 @@ impl MessageRepo for MemoryMessageRepo {
                 m.delete_kind = Some(delete_kind.to_string());
                 m.deleted_by = Some(deleted_by);
                 m.content = None;
+                m.mention_user_ids.clear();
+                m.mention_all = false;
             }
             let message = db.messages[index].clone();
             let linked: Vec<Uuid> = db
@@ -2723,6 +2763,44 @@ impl GroupRepo for MemoryGroupRepo {
         self.0
             .with(|db| Ok(db.groups.iter().find(|g| g.id == id).cloned()))
     }
+    async fn find_group_by_no(&self, group_no: &str) -> AppResult<Option<Group>> {
+        let target = group_no.trim();
+        self.0
+            .with(|db| Ok(db.groups.iter().find(|g| g.group_no == target).cloned()))
+    }
+    async fn search_groups(
+        &self,
+        query: &str,
+        limit: i64,
+        offset: i64,
+    ) -> AppResult<(Vec<Group>, bool)> {
+        let q = query.trim().to_lowercase();
+        self.0.with(|db| {
+            let mut items: Vec<Group> = db
+                .groups
+                .iter()
+                .filter(|g| {
+                    g.deleted_at.is_none()
+                        && g.searchable
+                        && (g.group_no == q || g.name.to_lowercase().contains(&q))
+                })
+                .cloned()
+                .collect();
+            items.sort_by(|a, b| {
+                b.member_count
+                    .cmp(&a.member_count)
+                    .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    .then(a.id.cmp(&b.id))
+            });
+            let start = (offset.max(0) as usize).min(items.len());
+            let limit = limit.max(0) as usize;
+            let has_more = items.len() > start + limit;
+            Ok((
+                items.into_iter().skip(start).take(limit).collect(),
+                has_more,
+            ))
+        })
+    }
     async fn update_group(&self, group: Group) -> AppResult<Option<Group>> {
         self.0.with(|db| {
             let Some(existing) = db.groups.iter_mut().find(|g| g.id == group.id) else {
@@ -2854,12 +2932,13 @@ impl GroupRepo for MemoryGroupRepo {
             Ok(member)
         })
     }
-    async fn update_group_member(
-        &self,
-        member: GroupMember,
-        new_owner_previous: Option<(Uuid, GroupRole)>,
-    ) -> AppResult<Option<GroupMember>> {
+    async fn update_group_member(&self, member: GroupMember) -> AppResult<Option<GroupMember>> {
         self.0.with(|db| {
+            let conv_id = db
+                .conversations
+                .iter()
+                .find(|c| c.group_id == Some(member.group_id))
+                .map(|c| c.id);
             let Some(existing) = db.group_members.iter_mut().find(|m| {
                 m.group_id == member.group_id && m.user_id == member.user_id && m.left_at.is_none()
             }) else {
@@ -2867,17 +2946,88 @@ impl GroupRepo for MemoryGroupRepo {
             };
             *existing = member;
             let updated = existing.clone();
-            if let Some((prev_id, role)) = new_owner_previous {
-                if let Some(prev) = db
-                    .group_members
-                    .iter_mut()
-                    .find(|m| m.group_id == updated.group_id && m.user_id == prev_id)
-                {
-                    prev.role = role;
-                    prev.updated_at = updated.updated_at;
+            if let Some(cid) = conv_id {
+                if let Some(cm) = db.conversation_members.iter_mut().find(|cm| {
+                    cm.conversation_id == cid
+                        && cm.user_id == updated.user_id
+                        && cm.left_at.is_none()
+                }) {
+                    cm.role = updated.role;
+                    cm.updated_at = updated.updated_at;
                 }
             }
             Ok(Some(updated))
+        })
+    }
+    async fn transfer_group_owner(
+        &self,
+        group_id: Uuid,
+        new_owner_id: Uuid,
+        previous_owner_id: Uuid,
+        previous_owner_role: GroupRole,
+        now: DateTime<Utc>,
+    ) -> AppResult<Option<GroupMember>> {
+        self.0.with(|db| {
+            let eligible = db.groups.iter().any(|g| {
+                g.id == group_id && g.deleted_at.is_none() && g.owner_id == previous_owner_id
+            });
+            if !eligible {
+                return Ok(None);
+            }
+            let prev_active = db.group_members.iter().any(|m| {
+                m.group_id == group_id
+                    && m.user_id == previous_owner_id
+                    && m.left_at.is_none()
+                    && m.role == GroupRole::Owner
+            });
+            let target_active = db.group_members.iter().any(|m| {
+                m.group_id == group_id && m.user_id == new_owner_id && m.left_at.is_none()
+            });
+            if !prev_active || !target_active {
+                return Ok(None);
+            }
+            if let Some(g) = db.groups.iter_mut().find(|g| g.id == group_id) {
+                g.owner_id = new_owner_id;
+                g.updated_at = now;
+            }
+            for m in db
+                .group_members
+                .iter_mut()
+                .filter(|m| m.group_id == group_id)
+            {
+                if m.user_id == previous_owner_id && m.left_at.is_none() {
+                    m.role = previous_owner_role;
+                    m.updated_at = now;
+                } else if m.user_id == new_owner_id && m.left_at.is_none() {
+                    m.role = GroupRole::Owner;
+                    m.updated_at = now;
+                }
+            }
+            let conv_id = db
+                .conversations
+                .iter()
+                .find(|c| c.group_id == Some(group_id))
+                .map(|c| c.id);
+            if let Some(cid) = conv_id {
+                for cm in db
+                    .conversation_members
+                    .iter_mut()
+                    .filter(|cm| cm.conversation_id == cid && cm.left_at.is_none())
+                {
+                    if cm.user_id == previous_owner_id {
+                        cm.role = previous_owner_role;
+                        cm.updated_at = now;
+                    } else if cm.user_id == new_owner_id {
+                        cm.role = GroupRole::Owner;
+                        cm.updated_at = now;
+                    }
+                }
+            }
+            Ok(db
+                .group_members
+                .iter()
+                .find(|m| m.group_id == group_id && m.user_id == new_owner_id)
+                .cloned())
         })
     }
     async fn leave_group_member(
@@ -2897,6 +3047,34 @@ impl GroupRepo for MemoryGroupRepo {
             m.left_at = Some(now);
             m.updated_at = now;
             Ok(Some(m.clone()))
+        })
+    }
+    async fn leave_all_group_members(
+        &self,
+        group_id: Uuid,
+        conversation_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> AppResult<u64> {
+        self.0.with(|db| {
+            let mut count = 0u64;
+            for m in db
+                .group_members
+                .iter_mut()
+                .filter(|m| m.group_id == group_id && m.left_at.is_none())
+            {
+                m.left_at = Some(now);
+                m.updated_at = now;
+                count += 1;
+            }
+            for cm in db
+                .conversation_members
+                .iter_mut()
+                .filter(|cm| cm.conversation_id == conversation_id && cm.left_at.is_none())
+            {
+                cm.left_at = Some(now);
+                cm.updated_at = now;
+            }
+            Ok(count)
         })
     }
     async fn sync_member_count(&self, group_id: Uuid) -> AppResult<i32> {
@@ -2924,6 +3102,7 @@ impl GroupRepo for MemoryGroupRepo {
                 .iter_mut()
                 .find(|m| m.conversation_id == conversation_id && m.user_id == user_id)
             {
+                existing.role = GroupRole::Member;
                 existing.left_at = None;
                 existing.joined_at = now;
                 existing.updated_at = now;
@@ -2952,6 +3131,233 @@ impl GroupRepo for MemoryGroupRepo {
                 m.updated_at = now;
             }
             Ok(())
+        })
+    }
+
+    async fn publish_announcement(
+        &self,
+        group_id: Uuid,
+        published_by: Option<Uuid>,
+        content: String,
+        now: DateTime<Utc>,
+    ) -> AppResult<GroupAnnouncement> {
+        self.0.with(|db| {
+            let version = db
+                .group_announcements
+                .iter()
+                .filter(|a| a.group_id == group_id)
+                .map(|a| a.version)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let announcement = GroupAnnouncement {
+                id: Uuid::new_v4(),
+                group_id,
+                version,
+                content,
+                published_by,
+                created_at: now,
+            };
+            if let Some(uid) = published_by {
+                db.group_announcement_acks.push((announcement.id, uid, now));
+            }
+            db.group_announcements.push(announcement.clone());
+            Ok(announcement)
+        })
+    }
+    async fn find_announcement(
+        &self,
+        group_id: Uuid,
+        announcement_id: Uuid,
+    ) -> AppResult<Option<GroupAnnouncement>> {
+        self.0.with(|db| {
+            Ok(db
+                .group_announcements
+                .iter()
+                .find(|a| a.group_id == group_id && a.id == announcement_id)
+                .cloned())
+        })
+    }
+    async fn latest_announcement(&self, group_id: Uuid) -> AppResult<Option<GroupAnnouncement>> {
+        self.0.with(|db| {
+            Ok(db
+                .group_announcements
+                .iter()
+                .filter(|a| a.group_id == group_id)
+                .max_by_key(|a| a.version)
+                .cloned())
+        })
+    }
+    async fn list_announcements(
+        &self,
+        group_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> AppResult<(Vec<GroupAnnouncement>, bool)> {
+        self.0.with(|db| {
+            let mut items: Vec<GroupAnnouncement> = db
+                .group_announcements
+                .iter()
+                .filter(|a| a.group_id == group_id)
+                .cloned()
+                .collect();
+            items.sort_by(|a, b| b.version.cmp(&a.version).then(b.id.cmp(&a.id)));
+            let start = (offset.max(0) as usize).min(items.len());
+            let limit = limit.max(0) as usize;
+            let has_more = items.len() > start + limit;
+            Ok((
+                items.into_iter().skip(start).take(limit).collect(),
+                has_more,
+            ))
+        })
+    }
+    async fn ack_announcement(
+        &self,
+        announcement_id: Uuid,
+        user_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> AppResult<DateTime<Utc>> {
+        self.0.with(|db| {
+            if let Some((_, _, at)) = db
+                .group_announcement_acks
+                .iter()
+                .find(|(aid, uid, _)| *aid == announcement_id && *uid == user_id)
+            {
+                return Ok(*at);
+            }
+            db.group_announcement_acks
+                .push((announcement_id, user_id, now));
+            Ok(now)
+        })
+    }
+    async fn find_announcement_ack(
+        &self,
+        announcement_id: Uuid,
+        user_id: Uuid,
+    ) -> AppResult<Option<DateTime<Utc>>> {
+        self.0.with(|db| {
+            Ok(db
+                .group_announcement_acks
+                .iter()
+                .find(|(aid, uid, _)| *aid == announcement_id && *uid == user_id)
+                .map(|(_, _, at)| *at))
+        })
+    }
+    async fn count_announcement_acks(&self, announcement_id: Uuid) -> AppResult<i64> {
+        self.0.with(|db| {
+            Ok(db
+                .group_announcement_acks
+                .iter()
+                .filter(|(aid, _, _)| *aid == announcement_id)
+                .count() as i64)
+        })
+    }
+    async fn list_announcement_ack_status(
+        &self,
+        group_id: Uuid,
+        announcement_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> AppResult<(Vec<(User, Option<DateTime<Utc>>)>, bool)> {
+        self.0.with(|db| {
+            let mut items: Vec<(User, Option<DateTime<Utc>>)> = db
+                .group_members
+                .iter()
+                .filter(|m| m.group_id == group_id && m.left_at.is_none())
+                .filter_map(|m| {
+                    let user = db.user(m.user_id)?.clone();
+                    let acked = db
+                        .group_announcement_acks
+                        .iter()
+                        .find(|(aid, uid, _)| *aid == announcement_id && *uid == m.user_id)
+                        .map(|(_, _, at)| *at);
+                    Some((user, acked))
+                })
+                .collect();
+            items.sort_by(|(ua, acka), (ub, ackb)| {
+                acka.is_some().cmp(&ackb.is_some()).then(ua.id.cmp(&ub.id))
+            });
+            let start = (offset.max(0) as usize).min(items.len());
+            let limit = limit.max(0) as usize;
+            let has_more = items.len() > start + limit;
+            Ok((
+                items.into_iter().skip(start).take(limit).collect(),
+                has_more,
+            ))
+        })
+    }
+
+    async fn create_join_request(&self, req: GroupJoinRequest) -> AppResult<GroupJoinRequest> {
+        self.0.with(|db| {
+            if db.group_join_requests.iter().any(|r| {
+                r.group_id == req.group_id
+                    && r.user_id == req.user_id
+                    && r.status == GroupJoinRequestStatus::Pending
+            }) {
+                return Err(AppError::conflict(
+                    "join_request_pending",
+                    "已有待审批的加群申请",
+                ));
+            }
+            db.group_join_requests.push(req.clone());
+            Ok(req)
+        })
+    }
+    async fn find_join_request(&self, id: Uuid) -> AppResult<Option<GroupJoinRequest>> {
+        self.0
+            .with(|db| Ok(db.group_join_requests.iter().find(|r| r.id == id).cloned()))
+    }
+    async fn find_pending_join_request(
+        &self,
+        group_id: Uuid,
+        user_id: Uuid,
+    ) -> AppResult<Option<GroupJoinRequest>> {
+        self.0.with(|db| {
+            Ok(db
+                .group_join_requests
+                .iter()
+                .find(|r| {
+                    r.group_id == group_id
+                        && r.user_id == user_id
+                        && r.status == GroupJoinRequestStatus::Pending
+                })
+                .cloned())
+        })
+    }
+    async fn list_join_requests(
+        &self,
+        group_id: Uuid,
+        status: Option<GroupJoinRequestStatus>,
+        limit: i64,
+        offset: i64,
+    ) -> AppResult<(Vec<GroupJoinRequest>, bool)> {
+        self.0.with(|db| {
+            let mut items: Vec<GroupJoinRequest> = db
+                .group_join_requests
+                .iter()
+                .filter(|r| r.group_id == group_id && status.map(|s| r.status == s).unwrap_or(true))
+                .cloned()
+                .collect();
+            items.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+            let start = (offset.max(0) as usize).min(items.len());
+            let limit = limit.max(0) as usize;
+            let has_more = items.len() > start + limit;
+            Ok((
+                items.into_iter().skip(start).take(limit).collect(),
+                has_more,
+            ))
+        })
+    }
+    async fn update_join_request(
+        &self,
+        req: GroupJoinRequest,
+    ) -> AppResult<Option<GroupJoinRequest>> {
+        self.0.with(|db| {
+            let Some(existing) = db.group_join_requests.iter_mut().find(|r| r.id == req.id) else {
+                return Ok(None);
+            };
+            *existing = req;
+            Ok(Some(existing.clone()))
         })
     }
 }
@@ -3085,6 +3491,7 @@ mod media_security_unit_tests {
             content: None,
             reply_to_message_id: None,
             mention_user_ids: vec![],
+            mention_all: false,
             meta: json!({}),
             edited_at: None,
             deleted_at: None,

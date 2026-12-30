@@ -48,6 +48,12 @@ pub async fn authenticate_token(state: &Arc<AppState>, token: &str) -> AppResult
     if user.is_virtual {
         return Err(AppError::unauthorized());
     }
+    if claims.ver != user.token_version {
+        return Err(AppError::unauthorized_code(
+            "token_revoked",
+            "登录状态已失效，请重新登录",
+        ));
+    }
     if user.deleted_at.is_some() {
         return Err(AppError::forbidden("account_disabled", "账号已注销或禁用"));
     }

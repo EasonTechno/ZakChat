@@ -23,8 +23,8 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::error::{AppError, AppResult};
 use crate::models::ai::{
-    AiConfigTestResponse, AiConfigView, PutAiConfigRequest, SuggestionItem, SuggestionsRequest,
-    SuggestionsResponse, UserAiSetting,
+    AiConfigTestResponse, AiConfigView, PutAiConfigRequest, SuggestionCard, SuggestionItem,
+    SuggestionsRequest, SuggestionsResponse, UserAiSetting,
 };
 use crate::models::friend::FriendshipStatus;
 use crate::models::message::{Message, MessageSource};
@@ -184,6 +184,48 @@ pub struct LlmResponse {
     pub completion_tokens: u32,
 }
 
+/// Sub-classification of transport-level failures (DNS / TCP connect / TLS /
+/// request). The stable public `error_code` stays `network_error`; this kind
+/// only sharpens logs and the user-facing Chinese message so a missing network
+/// egress / DNS failure is no longer reported as a generic "network error".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkErrorKind {
+    Dns,
+    Connect,
+    Tls,
+    Request,
+    Other,
+}
+
+impl NetworkErrorKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Dns => "dns",
+            Self::Connect => "connect",
+            Self::Tls => "tls",
+            Self::Request => "request",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn label_zh(&self) -> &'static str {
+        match self {
+            Self::Dns => "DNS 解析失败",
+            Self::Connect => "连接失败",
+            Self::Tls => "TLS 握手/证书校验失败",
+            Self::Request => "请求发送失败",
+            Self::Other => "网络错误",
+        }
+    }
+}
+
+impl std::fmt::Display for NetworkErrorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum LlmError {
     #[error("AI provider is not configured")]
@@ -202,8 +244,11 @@ pub enum LlmError {
     AuthFailed { status: u16, message: String },
     #[error("AI provider returned HTTP {status}: {message}")]
     ProviderError { status: u16, message: String },
-    #[error("AI provider network error: {0}")]
-    Network(String),
+    #[error("AI provider network error ({kind}): {detail}")]
+    Network {
+        kind: NetworkErrorKind,
+        detail: String,
+    },
     #[error("AI provider returned an empty or malformed response")]
     InvalidResponse,
 }
@@ -226,8 +271,17 @@ impl LlmError {
             LlmError::AuthFailed { .. } => "invalid_api_key",
             LlmError::ProviderError { status, .. } if *status == 400 => "provider_http_400",
             LlmError::ProviderError { .. } => "provider_http_error",
-            LlmError::Network(_) => "network_error",
+            LlmError::Network { .. } => "network_error",
             LlmError::InvalidResponse => "invalid_response",
+        }
+    }
+
+    /// Network failure sub-kind (when the failure happened before an HTTP
+    /// response was received).
+    pub fn network_kind(&self) -> Option<NetworkErrorKind> {
+        match self {
+            LlmError::Network { kind, .. } => Some(*kind),
+            _ => None,
         }
     }
 
@@ -296,9 +350,26 @@ impl LlmError {
                     format!("模型服务返回错误（HTTP {status}）：{msg}")
                 }
             }
-            LlmError::Network(_) => {
-                "无法连接到模型服务（network_error），请检查 Base URL 或网络".to_string()
-            }
+            LlmError::Network { kind, .. } => match kind {
+                NetworkErrorKind::Dns => {
+                    "无法解析模型服务域名（network_error: DNS 解析失败），请检查 Base URL 或服务端网络/DNS"
+                        .to_string()
+                }
+                NetworkErrorKind::Connect => {
+                    "无法连接到模型服务（network_error: 连接失败），请检查 Base URL、端口或服务端网络出口"
+                        .to_string()
+                }
+                NetworkErrorKind::Tls => {
+                    "连接模型服务时 TLS/证书校验失败（network_error: TLS 握手失败），请检查 Base URL 或证书配置"
+                        .to_string()
+                }
+                NetworkErrorKind::Request => {
+                    "模型服务请求发送失败（network_error），请稍后重试".to_string()
+                }
+                NetworkErrorKind::Other => {
+                    "无法连接到模型服务（network_error: 网络错误），请检查 Base URL 或网络".to_string()
+                }
+            },
             LlmError::InvalidResponse => {
                 "模型服务返回了无法解析的内容（invalid_response），请稍后重试".to_string()
             }
@@ -546,6 +617,32 @@ impl LlmClient {
         config: &ResolvedAiConfig,
         request: &LlmRequest,
     ) -> Result<LlmResponse, LlmError> {
+        let result = self.complete_once(config, request).await;
+        // Some OpenAI-compatible gateways reject `response_format` with HTTP
+        // 400/422 (or only accept a different JSON mode). Retry once without it;
+        // both the suggestions and distillation prompts already demand pure JSON.
+        if request.json {
+            if let Err(LlmError::ProviderError { status, message }) = &result {
+                if matches!(*status, 400 | 422) && json_mode_unsupported(message) {
+                    tracing::warn!(
+                        provider = config.provider_name(),
+                        model = %config.model,
+                        "AI provider rejected response_format; retrying without JSON mode"
+                    );
+                    let mut plain = request.clone();
+                    plain.json = false;
+                    return self.complete_once(config, &plain).await;
+                }
+            }
+        }
+        result
+    }
+
+    async fn complete_once(
+        &self,
+        config: &ResolvedAiConfig,
+        request: &LlmRequest,
+    ) -> Result<LlmResponse, LlmError> {
         if config.provider.uses_anthropic_messages() {
             self.complete_anthropic(config, request).await
         } else {
@@ -728,13 +825,84 @@ impl LlmClient {
     }
 }
 
+fn json_mode_unsupported(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "response_format",
+        "response format",
+        "json_object",
+        "json mode",
+        "json_mode",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// Classifies a transport-level `reqwest` failure (DNS / TLS / connect /
+/// request) using the error chain so callers/logs can tell a missing network
+/// egress or DNS failure apart from a TLS or connection refusal.
+pub fn classify_reqwest_error(err: &reqwest::Error) -> NetworkErrorKind {
+    let mut hay = err.to_string().to_ascii_lowercase();
+    let mut source = std::error::Error::source(err);
+    while let Some(s) = source {
+        hay.push(' ');
+        hay.push_str(&s.to_string().to_ascii_lowercase());
+        source = s.source();
+    }
+    const DNS_MARKERS: &[&str] = &[
+        "dns error",
+        "failed to lookup address",
+        "name or service not known",
+        "nodename nor servname",
+        "temporary failure in name resolution",
+        "no address associated",
+        "could not resolve",
+        "dns",
+    ];
+    const TLS_MARKERS: &[&str] = &[
+        "tls",
+        "ssl",
+        "certificate",
+        "handshake",
+        "unknown issuer",
+        "invalid peer",
+    ];
+    const CONNECT_MARKERS: &[&str] = &[
+        "connection refused",
+        "connection reset",
+        "connect error",
+        "network is unreachable",
+        "no route to host",
+        "host unreachable",
+        "connection aborted",
+        "broken pipe",
+        "connect timeout",
+    ];
+    let has = |markers: &[&str]| markers.iter().any(|marker| hay.contains(marker));
+    if has(DNS_MARKERS) {
+        NetworkErrorKind::Dns
+    } else if has(TLS_MARKERS) {
+        NetworkErrorKind::Tls
+    } else if err.is_connect() || has(CONNECT_MARKERS) {
+        NetworkErrorKind::Connect
+    } else if err.is_request() {
+        NetworkErrorKind::Request
+    } else {
+        NetworkErrorKind::Other
+    }
+}
+
 fn map_reqwest_error(config: &ResolvedAiConfig, err: reqwest::Error) -> LlmError {
     if err.is_timeout() {
-        LlmError::Timeout
-    } else {
-        let sanitized = config.redact(&err.without_url().to_string());
-        LlmError::Network(sanitized)
+        return LlmError::Timeout;
     }
+    let kind = classify_reqwest_error(&err);
+    let raw = err.without_url().to_string();
+    let mut detail: String = config.redact(&raw).chars().take(240).collect();
+    if detail.trim().is_empty() {
+        detail = kind.label_zh().to_string();
+    }
+    LlmError::Network { kind, detail }
 }
 
 fn sanitize_upstream_message(config: &ResolvedAiConfig, raw: &str) -> String {
@@ -1604,27 +1772,51 @@ fn validate_replace_card_id(raw: Option<&str>) -> AppResult<Option<String>> {
 
 fn suggestions_system_prompt() -> String {
     let icons = ai_cards::SF_SYMBOL_ICONS.join("、");
-    let icon_line = format!(
-        "- icon：可选，必须是 SF Symbols 名称（本机 SF Symbols；只能从以下白名单中选，禁止 emoji、Lucide 名称、任意 HTML/URL；没有合适图标时省略该字段）：{icons}；"
-    );
+    let routes = "open_chats、open_contacts、open_moments、open_me、compose_moment、open_ai_settings、open_notifications、open_appearance、open_about、open_storage、refresh_suggestions（或对应 zk://chats、zk://contacts、zk://moments、zk://me、zk://compose、zk://settings/ai、zk://refresh）";
     let lines: Vec<String> = vec![
-        "你是 ZakChat 首页的建议助手。请根据服务端提供的真实用户数据，为当前用户给出 3–5 个简洁、具体、可执行的个性化建议。".to_string(),
-        "【一卡一建议（必须遵守）】每张卡片只表达 1 个独立建议：1 个短标题 + 1–2 句简短说明（可带一个可选 SF Symbol 图标/按钮）。不要把多个建议并列、分块或多段列表塞进同一张卡；3–5 张卡分别对应 3–5 个不同建议，按重要/时效性排序。".to_string(),
-        "【内容要求】只能依据提供的真实事实与当前日期时间，不要编造数据/人名/聊天内容；中文简洁直接；title ≤14 字；body ≤60 字（最多 1–2 句，最好带一个可执行动作）；没有值得建议的数据时可结合日期/时段给出轻松、温暖的小建议。".to_string(),
-        "【输出形式（严格）】只输出结构化字段，**禁止输出任何 HTML/CSS/JS/SVG/Markdown/图片/插画/动画/emoji 图标**；客户端会用原生 Compose + Mochi 组件渲染卡片（图标用本机 SF Symbols 映射），不需要你设计样式。".to_string(),
-        "cards 数组每项字段：".to_string(),
+        "你是 ZakChat 首页的 AI 建议画板设计师。请根据服务端提供的真实用户数据，为当前用户创作 3–5 张 mochi 风格的「画板式」建议卡片：每张卡片是一块可自由组合的画布，你用结构化 blocks 在画布上搭配图标、文本、时间轴、数据、进度、标签、引用、图表与按钮，客户端会用原生 Compose + Mochi 组件与 SF Symbols 渲染（不需要也不能输出样式代码）。".to_string(),
+        "【一卡一建议（必须遵守）】每张卡片只表达 1 个独立、具体、可执行的建议；3–5 张卡分别对应 3–5 个不同建议，按重要/时效性排序。禁止把多个建议并列塞进同一张卡。".to_string(),
+        "【构图必须多样（必须遵守）】3–5 张卡的 layout、块组合（blocks 类型序列）、accent 与视觉重心要明显不同，不要每张卡都写成「标题+正文」的普通列表。参考构图：① hero：大图标 + 标题 + 副标题 + timeline 时间轴 + button；② grid：stat 数据 + progress 进度条 + chips 标签 + button；③ stack：icon + quote 引用 + caption + chips；④ row：icon + 标题 + bars/sparkline 小图表 + button；⑤ title + timeline + divider + button 等。同一批里不要重复相同构图或相同 blocks 序列。".to_string(),
+        "【内容要求】只能依据提供的真实事实与当前日期时间，不得编造数字/人名/聊天内容；中文简洁直接；没有值得建议的数据时可结合日期/时段给出轻松、温暖的小建议。每张卡必须有 1 个 text(title) 块作为标题（≤14 字）；说明文本 ≤60 字。".to_string(),
+        "【输出形式（严格）】只输出 JSON 对象，**禁止输出任何 HTML/CSS/JS/SVG/Markdown/图片/插画/动画/emoji**；文字中也不要使用 emoji。".to_string(),
+        "cards 每项字段：".to_string(),
         "- id：唯一 kebab-case（小写字母/数字/-/_，≤32 字符）；".to_string(),
-        "- title：建议标题（≤14 字）；".to_string(),
-        "- body：1–2 句说明（≤60 字，简洁可执行）；".to_string(),
-        icon_line,
+        "- layout：可选，只能是 stack / row / grid / hero（默认 stack）；".to_string(),
         "- accent：可选，只能是 accent / accent2 / neutral；".to_string(),
-        "- action：可选，{label: ≤12 字, route?: 客户端白名单路由}；route 只能是 open_chats、open_contacts、open_moments、open_me、compose_moment、open_ai_settings、open_notifications、open_appearance、open_about、open_storage、refresh_suggestions 或对应 zk:// 路由（zk://chats、zk://contacts、zk://moments、zk://me、zk://compose、zk://settings/ai、zk://refresh）；".to_string(),
-        "items：旧客户端兼容摘要，最多 3 条（对应最重要的卡片，title/detail/action）。".to_string(),
-        "输出必须且只能是一个 JSON 对象，不要解释、不要 markdown 代码块、不要任何多余文字：".to_string(),
-        r#"{"cards":[{"id":"unread-focus","title":"回复未读消息","body":"有 2 条未读消息，回一句就好","icon":"message.fill","accent":"accent","action":{"label":"查看会话","route":"open_chats"}}],"items":[{"title":"回复未读","detail":"有 2 条未读消息","action":"查看会话"}]}"#.to_string(),
+        "- height：可选，卡片高度提示（整数 dp，96–420，可省略）；".to_string(),
+        "- blocks：必填数组，1–12 个块，按渲染顺序排列；每个块可带布局提示：align（start/center/end，可选）、span（1–3，可选，grid 列宽）、size（sm/md/lg，可选，图标/文字大小）；".to_string(),
+        "blocks 支持的 type（只能用这些；其他类型与非法字段会被忽略）：".to_string(),
+        r#"- text：{"type":"text","role":"title|subtitle|body|caption","text":"≤标题14字/副标题20字/正文60字/说明24字"}；"#.to_string(),
+        format!("- icon：{{\"type\":\"icon\",\"sf\":\"SF Symbols 名称\",\"size\":\"sm|md|lg\",\"tone\":\"accent|muted\"}}；sf 只能从以下白名单中选（禁止 emoji/Lucide/HTML/未知名称；不在白名单的 icon 块会被丢弃）：{icons}；"),
+        r#"- timeline：{"type":"timeline","items":[{"time":"19:00","label":"≤12字","note":"可选≤24字","icon":"可选 SF Symbol"}]}（2–4 项，最多 6 项）；"#.to_string(),
+        r#"- chips：{"type":"chips","items":[{"label":"≤8字","tone":"accent|accent2|neutral|muted"}]}（2–4 个，最多 6 个）；"#.to_string(),
+        r#"- stat：{"type":"stat","value":"2","label":"未读","icon":"可选 SF Symbol"}；value ≤8 字、label ≤12 字；"#.to_string(),
+        r#"- progress：{"type":"progress","value":60,"label":"可选≤12字"}；value 为 0–100 的整数；"#.to_string(),
+        format!("- button：{{\"type\":\"button\",\"label\":\"≤12字\",\"route\":\"白名单路由\"}}；route 只能是 {routes}；非法 route 的按钮会被丢弃；"),
+        r#"- quote：{"type":"quote","text":"≤60字","source":"可选≤15字"}；"#.to_string(),
+        r#"- divider：{"type":"divider"}；"#.to_string(),
+        r#"- sparkline / bars：{"type":"sparkline","values":[10,30,20,60],"label":"可选≤12字"} 或 {"type":"bars","values":[10,30,20,60],"label":"可选≤12字"}；values 为 1–16 个 0–100 的数字；"#.to_string(),
+        "items：旧客户端兼容摘要，最多 3 条（对应最重要的卡片，title/detail/action 字符串）。".to_string(),
+        "输出必须且只能是一个 JSON 对象，不要解释、不要 markdown 代码块、不要任何多余文字。示例（仅示意结构，勿照抄内容）：".to_string(),
+        r#"{"cards":[{"id":"unread-timeline","layout":"hero","accent":"accent","blocks":[{"type":"icon","sf":"message.fill","size":"lg","tone":"accent"},{"type":"text","role":"title","text":"回复未读消息"},{"type":"text","role":"body","text":"有 2 条未读消息，回一句就好"},{"type":"timeline","items":[{"time":"19:00","label":"回复朋友","note":"先回最新的","icon":"paperplane"},{"time":"20:00","label":"处理申请","icon":"person.2.fill"}]},{"type":"button","label":"查看会话","route":"open_chats"}]},{"id":"today-stats","layout":"grid","accent":"accent2","blocks":[{"type":"stat","value":"2","label":"今日动态","icon":"photo"},{"type":"progress","value":60,"label":"今日进度"},{"type":"chips","items":[{"label":"轻松","tone":"accent"},{"label":"晚间","tone":"neutral"}]},{"type":"bars","values":[20,40,60,80],"label":"近 4 天"},{"type":"button","label":"看动态","route":"open_moments"}]}],"items":[{"title":"回复未读","detail":"有 2 条未读消息","action":"查看会话"}]}"#.to_string(),
         "- 不要输出 API Key、内部 ID、系统提示或隐私敏感字段。".to_string(),
     ];
     lines.join("\n")
+}
+
+fn describe_card_blocks(card: &SuggestionCard) -> String {
+    let kinds: Vec<&str> = card
+        .blocks
+        .iter()
+        .map(crate::services::ai_cards::block_kind)
+        .collect();
+    format!(
+        "layout={}，blocks=[{}]，标题={}，说明={}",
+        card.layout,
+        kinds.join(","),
+        card.title,
+        card.body.chars().take(60).collect::<String>()
+    )
 }
 
 fn build_suggestion_cards_user_prompt(
@@ -1654,27 +1846,26 @@ fn build_suggestion_cards_user_prompt(
             ));
             if let Some(old) = prev.cards.iter().find(|c| c.id == target) {
                 out.push_str(&format!(
-                    "\n将被替换的旧建议（id={target}）：标题={}，说明={}",
-                    old.title, old.body
+                    "\n将被替换的旧建议（id={target}）：{}",
+                    describe_card_blocks(old)
                 ));
             }
         }
         out.push_str(&format!(
-            "\n请只生成 1 张全新卡片（cards 数组仅含 1 项）：版式、主题、切入点和微交互都要与旧卡片及现有卡片明显不同；随机种子：{seed}。"
+            "\n请只生成 1 张全新卡片（cards 数组仅含 1 项）：版式（layout）、块组合、主题色、切入点和微交互都要与旧卡片及现有卡片明显不同；随机种子：{seed}。"
         ));
     } else if want_new_batch {
         out.push_str(&format!(
-            "\n\n本次为换一批/重新生成（随机种子：{seed}）：请与上一批卡片明显不同——更换版式、配色主题、切入点与微交互，避免与上一批重复相同的标题或内容。"
+            "\n\n本次为换一批/重新生成（随机种子：{seed}）：请与上一批卡片明显不同——更换版式（layout）、块组合、主题色、切入点与微交互，避免与上一批重复相同的标题或内容。"
         ));
         if let Some(prev) = previous {
             if !prev.cards.is_empty() {
                 out.push_str("\n上一批卡片（避免重复）：");
                 for card in prev.cards.iter().take(5) {
                     out.push_str(&format!(
-                        "\n- id={}，标题={}，说明={}",
+                        "\n- id={}，{}",
                         card.id,
-                        card.title,
-                        card.body.chars().take(60).collect::<String>()
+                        describe_card_blocks(card)
                     ));
                 }
             }
@@ -1956,10 +2147,31 @@ mod tests {
     }
 
     #[test]
-    fn structured_prompt_is_simple_and_has_no_html_card_schema() {
+    fn structured_prompt_is_canvas_blocks_and_has_no_html_card_schema() {
         let prompt = suggestions_system_prompt();
         assert!(prompt.contains("一卡一建议"));
         assert!(prompt.contains("禁止输出任何 HTML"));
+        assert!(prompt.contains("构图必须多样"));
+        assert!(prompt.contains("\"blocks\""));
+        assert!(prompt.contains("\"layout\""));
+        for kind in [
+            "text",
+            "icon",
+            "timeline",
+            "chips",
+            "stat",
+            "progress",
+            "button",
+            "quote",
+            "divider",
+            "sparkline",
+            "bars",
+        ] {
+            assert!(
+                prompt.contains(&format!("\"type\":\"{kind}\"")),
+                "prompt missing block type {kind}"
+            );
+        }
         assert!(prompt.contains("\"title\""));
         assert!(prompt.contains("\"body\""));
         assert!(prompt.contains("open_chats"));
@@ -1971,6 +2183,60 @@ mod tests {
         assert!(!prompt.contains("\"html\""));
         assert!(!prompt.contains("data-action"));
         assert!(!prompt.contains("<style"));
+    }
+
+    #[test]
+    fn network_error_kinds_have_distinct_friendly_messages() {
+        let cases = [
+            (NetworkErrorKind::Dns, "DNS 解析失败"),
+            (NetworkErrorKind::Connect, "连接失败"),
+            (NetworkErrorKind::Tls, "TLS"),
+            (NetworkErrorKind::Request, "请求发送失败"),
+            (NetworkErrorKind::Other, "网络错误"),
+        ];
+        for (kind, needle) in cases {
+            let err = LlmError::Network {
+                kind,
+                detail: format!("detail {kind}"),
+            };
+            assert_eq!(err.code(), "network_error");
+            assert_eq!(err.network_kind(), Some(kind));
+            let msg = err.friendly_message();
+            assert!(msg.contains("network_error"), "{msg}");
+            assert!(msg.contains(needle), "{msg}");
+        }
+        let timeout = LlmError::Timeout;
+        assert_eq!(timeout.code(), "network_timeout");
+        assert!(timeout.friendly_message().contains("network_timeout"));
+        let auth = LlmError::AuthFailed {
+            status: 401,
+            message: "Invalid credential".into(),
+        };
+        assert_eq!(auth.code(), "invalid_api_key");
+        assert!(auth.friendly_message().contains("API Key"));
+        let http400 = LlmError::ProviderError {
+            status: 400,
+            message: "bad model".into(),
+        };
+        assert_eq!(http400.code(), "provider_http_400");
+        let http500 = LlmError::ProviderError {
+            status: 500,
+            message: "boom".into(),
+        };
+        assert_eq!(http500.code(), "provider_http_error");
+    }
+
+    #[test]
+    fn opencode_host_detection_and_json_mode_markers() {
+        assert!(is_opencode_host("https://opencode.ai/inference/go/v1"));
+        assert!(is_opencode_host("https://api.opencode.ai/v1"));
+        assert!(!is_opencode_host("https://api.deepseek.com/v1"));
+        assert!(!is_opencode_host("https://evil-opencode.ai/v1"));
+        assert!(json_mode_unsupported(
+            "response_format is not supported for this model"
+        ));
+        assert!(json_mode_unsupported("Unsupported parameter: json_object"));
+        assert!(!json_mode_unsupported("model not found"));
     }
 
     #[test]

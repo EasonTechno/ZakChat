@@ -41,7 +41,7 @@ import ui.feice.mochi.basic.MochiSheetHeader
 import ui.feice.mochi.basic.MochiSheetState
 import ui.feice.mochi.basic.Text
 import ui.feice.mochi.basic.mochiEditMenu
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.list.MochiListStatusChip
@@ -63,7 +63,7 @@ fun LazyListScope.chatListItems(
             MochiEmptyState(
                 title = "还没有会话",
                 message = "添加好友后，从第一段对话开始。",
-                icon = { MochiLucideIcon("message-circle", size = 48.dp) },
+                icon = { SfIcon("message-circle", size = 48.dp) },
                 action = {
                     MochiButton(onClick = onStartChat) {
                         Text("发起聊天")
@@ -76,7 +76,7 @@ fun LazyListScope.chatListItems(
             MochiEmptyState(
                 title = "没有匹配的会话",
                 message = "换一个关键词试试。",
-                icon = { MochiLucideIcon("search", size = 48.dp) },
+                icon = { SfIcon("search", size = 48.dp) },
             )
         }
     } else {
@@ -100,7 +100,7 @@ fun ChatStartSheet(state: MochiSheetState, graph: AppGraph, nav: MochiNavigator)
             title = "发起聊天",
             navigationIcon = {
                 MochiBarIconButton(onClick = { state.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )
@@ -115,7 +115,7 @@ fun ChatStartSheet(state: MochiSheetState, graph: AppGraph, nav: MochiNavigator)
                 MochiEmptyState(
                     title = "还没有联系人",
                     message = "添加好友后即可开始对话。",
-                    icon = { MochiLucideIcon("user-round-plus", size = 48.dp) },
+                    icon = { SfIcon("user-round-plus", size = 48.dp) },
                     action = {
                         MochiButton(onClick = {
                             state.hide()
@@ -194,22 +194,22 @@ internal fun ConversationRow(conversation: Conversation, graph: AppGraph, nav: M
         val list = mutableListOf<MochiEditMenuItem>()
         list += MochiEditMenuItem(
             label = if (conversation.pinned) "取消置顶" else "置顶",
-            icon = { tint -> MochiLucideIcon(if (conversation.pinned) "pin-off" else "pin", tint = tint, size = 18.dp) },
+            icon = { tint -> SfIcon(if (conversation.pinned) "pin-off" else "pin", tint = tint, size = 18.dp) },
         ) { scope.launch { graph.chat.setPinned(conversation.id, !conversation.pinned) } }
         if (conversation.unreadCount > 0) {
             list += MochiEditMenuItem(
                 label = "已读",
-                icon = { tint -> MochiLucideIcon("check-check", tint = tint, size = 18.dp) },
+                icon = { tint -> SfIcon("check-check", tint = tint, size = 18.dp) },
             ) { scope.launch { graph.chat.markRead(conversation.id) } }
         }
         list += MochiEditMenuItem(
             label = if (conversation.muted) "取消静音" else "静音",
-            icon = { tint -> MochiLucideIcon(if (conversation.muted) "bell" else "bell-off", tint = tint, size = 18.dp) },
+            icon = { tint -> SfIcon(if (conversation.muted) "bell" else "bell-off", tint = tint, size = 18.dp) },
         ) { scope.launch { graph.chat.setMuted(conversation.id, !conversation.muted) } }
         list += MochiEditMenuItem(
             label = "删除",
             destructive = true,
-            icon = { tint -> MochiLucideIcon("trash-2", tint = tint, size = 18.dp) },
+            icon = { tint -> SfIcon("trash-2", tint = tint, size = 18.dp) },
         ) {
             scope.launch {
                 graph.chat.deleteConversation(conversation.id)
@@ -251,7 +251,7 @@ internal fun ConversationRow(conversation: Conversation, graph: AppGraph, nav: M
                     conversation.unreadCount > 0 -> MochiBadge(
                         text = if (conversation.muted) "" else conversation.unreadCount.coerceAtMost(99).toString(),
                     )
-                    conversation.muted -> MochiLucideIcon(
+                    conversation.muted -> SfIcon(
                         "bell-off",
                         size = 16.dp,
                         tint = MochiTheme.colorScheme.onSurfaceVariant,

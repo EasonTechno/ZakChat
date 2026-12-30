@@ -14,8 +14,8 @@ android {
         applicationId = "com.zakchat.android"
         minSdk = 23
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.1.7"
+        versionCode = 10
+        versionName = "0.1.8.1"
     }
 
     val signingFile = file(providers.environmentVariable("ZAKCHAT_KEYSTORE_PROPERTIES")
@@ -91,6 +91,8 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("org.jetbrains.kotlinx:kotlinx-collections-immutable:0.5.2")
     implementation("androidx.datastore:datastore-preferences:1.1.7")
+    // WP-3 G2：进程被杀/后台时的周期增量同步与本地通知（WorkManager 2.11.x 兼容 minSdk 23）
+    implementation("androidx.work:work-runtime-ktx:2.11.2")
     // G2 决策：Coil 仅作非 UI 图片加载基础设施（下载 / 解码 / 内存与磁盘缓存为 Bitmap），展示仍走 mochi 内容槽
     implementation("io.coil-kt:coil:2.7.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

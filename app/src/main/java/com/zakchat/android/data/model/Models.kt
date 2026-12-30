@@ -633,12 +633,29 @@ data class AiSuggestionItem(
     val action: String? = null,
 )
 
+data class AiSuggestionAction(
+    val label: String = "",
+    val route: String? = null,
+)
+
+data class AiSuggestionCard(
+    val id: String = "",
+    val title: String = "",
+    val body: String = "",
+    val icon: String? = null,
+    val accent: String? = null,
+    val action: AiSuggestionAction? = null,
+    val createdAt: Long = 0L,
+)
+
 data class AiSuggestionsResult(
     val status: String = "ai_not_configured",
     val degraded: Boolean = true,
     val items: List<AiSuggestionItem> = emptyList(),
+    val cards: List<AiSuggestionCard> = emptyList(),
     val generatedAt: Long = 0L,
     val cached: Boolean = false,
+    val replacedCardId: String? = null,
     val errorCode: String? = null,
     val message: String? = null,
 )

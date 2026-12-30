@@ -322,7 +322,11 @@ async fn group_lifecycle_members_roles_mute_and_dissolve() {
         )
         .await;
     assert_eq!(history.status, StatusCode::OK);
-    assert_eq!(history.arr("items").len(), 3);
+    let items = history.arr("items");
+    assert!(items.len() >= 3, "system + user + dissolve messages");
+    assert_eq!(items[0]["meta"]["event"], "group_dissolved");
+    assert!(items[0]["content"].as_str().unwrap().contains("解散了群聊"));
+    assert_eq!(items[0]["sender"], serde_json::Value::Null);
     let get_dissolved = app
         .get(&format!("/api/v1/groups/{group_id}"), Some(&bob.token))
         .await;

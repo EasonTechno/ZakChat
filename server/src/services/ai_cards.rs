@@ -799,13 +799,11 @@ fn derive_summary(
                     }
                 }
             }
-            SuggestionBlock::Button { label, route, .. } => {
-                if action.is_none() {
-                    action = Some(SuggestionAction {
-                        label: label.clone(),
-                        route: Some(route.clone()),
-                    });
-                }
+            SuggestionBlock::Button { label, route, .. } if action.is_none() => {
+                action = Some(SuggestionAction {
+                    label: label.clone(),
+                    route: Some(route.clone()),
+                });
             }
             _ => {}
         }
@@ -867,17 +865,15 @@ fn derive_summary(
                         break;
                     }
                 }
-                SuggestionBlock::Chips { items, .. } => {
-                    if !items.is_empty() {
-                        body = Some(
-                            items
-                                .iter()
-                                .map(|chip| chip.label.as_str())
-                                .collect::<Vec<_>>()
-                                .join(" · "),
-                        );
-                        break;
-                    }
+                SuggestionBlock::Chips { items, .. } if !items.is_empty() => {
+                    body = Some(
+                        items
+                            .iter()
+                            .map(|chip| chip.label.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                    );
+                    break;
                 }
                 _ => {}
             }

@@ -1308,6 +1308,25 @@ impl AttachmentRepo for MemoryAttachmentRepo {
             Ok(Some(a.clone()))
         })
     }
+    async fn mark_deleted_if_pending(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+    ) -> AppResult<Option<Attachment>> {
+        self.0.with(|db| {
+            let pending = crate::models::attachment::AttachmentStatus::Pending;
+            let Some(a) = db
+                .attachments
+                .iter_mut()
+                .find(|a| a.id == id && a.status == pending)
+            else {
+                return Ok(None);
+            };
+            a.status = crate::models::attachment::AttachmentStatus::Deleted;
+            a.deleted_at = Some(now);
+            Ok(Some(a.clone()))
+        })
+    }
     async fn is_linked(&self, id: Uuid) -> AppResult<bool> {
         self.0.with(|db| {
             Ok(db.message_attachments.iter().any(|(_, aid, _)| *aid == id)
@@ -1470,6 +1489,25 @@ impl AttachmentRepo for MemoryAttachmentRepo {
                             .iter()
                             .any(|g| g.avatar_attachment_id == Some(a.id))
                 })
+                .cloned()
+                .collect();
+            items.sort_by_key(|a| a.created_at);
+            items.truncate(limit.max(0) as usize);
+            Ok(items)
+        })
+    }
+
+    async fn list_non_pending_attachments_created_before(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: i64,
+    ) -> AppResult<Vec<Attachment>> {
+        self.0.with(|db| {
+            use crate::models::attachment::AttachmentStatus;
+            let mut items: Vec<Attachment> = db
+                .attachments
+                .iter()
+                .filter(|a| a.status != AttachmentStatus::Pending && a.created_at < created_before)
                 .cloned()
                 .collect();
             items.sort_by_key(|a| a.created_at);

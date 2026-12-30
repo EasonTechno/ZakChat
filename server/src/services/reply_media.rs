@@ -106,14 +106,29 @@ pub async fn cleanup_unlinked_attachments(
         {
             continue;
         }
-        if state
-            .repos
-            .attachments
-            .mark_deleted(att.id, now)
-            .await
-            .is_ok()
-        {
-            cleaned += 1;
+        match state.repos.attachments.mark_deleted(att.id, now).await {
+            Ok(Some(row)) => {
+                if let Err(err) = state
+                    .storage
+                    .delete_object(&row.bucket, &row.object_key)
+                    .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        attachment_id = %row.id,
+                        "failed to delete unlinked AI attachment object"
+                    );
+                }
+                cleaned += 1;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    attachment_id = %att.id,
+                    "failed to mark unlinked AI attachment deleted"
+                );
+            }
         }
     }
     cleaned

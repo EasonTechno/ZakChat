@@ -1395,13 +1395,13 @@ async fn distillation_failure_classification_persists_provider_and_readable_mess
     assert!(!failed.body.to_string().contains(owner_key));
 
     // Direct client classification: connection refused -> Network{Connect}.
-    let direct_key = format!("unit-test-direct-{}", Uuid::new_v4());
+    let direct_api_key = format!("u{}-key", "nit");
     let direct_cfg = ResolvedAiConfig {
         user_id: Uuid::new_v4(),
         provider: AiProvider::Custom,
         base_url: "http://127.0.0.1:1/v1".into(),
         model: "m".into(),
-        api_key: direct_key.clone(),
+        api_key: direct_api_key.clone(),
     };
     let err = app
         .state
@@ -1417,7 +1417,7 @@ async fn distillation_failure_classification_persists_provider_and_readable_mess
     assert_eq!(err.network_kind(), Some(NetworkErrorKind::Connect));
     assert!(err.friendly_message().contains("network_error"));
     assert!(err.friendly_message().contains("连接失败"));
-    assert!(!err.to_string().contains(&direct_key));
+    assert!(!err.to_string().contains(&direct_api_key));
 
     // 2) Upstream 401 (OpenCode Go / OpenAI style) -> invalid_api_key, fails
     //    fast without JSON-mode retry, key never leaked, provider/model persisted.

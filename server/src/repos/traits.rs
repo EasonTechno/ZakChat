@@ -335,7 +335,18 @@ pub trait AttachmentRepo: Send + Sync {
     async fn find_many(&self, ids: &[Uuid]) -> AppResult<Vec<Attachment>>;
     async fn list_by_uploader(&self, uploader_id: Uuid) -> AppResult<Vec<Attachment>>;
     async fn complete(&self, params: CompleteAttachmentParams) -> AppResult<Option<Attachment>>;
+    /// Unconditionally marks an attachment deleted (used by explicit delete,
+    /// recall revocation, orphan cleanup of ready rows and AI-attachment GC).
     async fn mark_deleted(&self, id: Uuid, now: DateTime<Utc>) -> AppResult<Option<Attachment>>;
+    /// Atomically marks an attachment deleted **only if it is still `pending`**.
+    /// Returns the updated row only when this call performed the transition, so
+    /// failed/concurrent upload cleanup never touches a row another request
+    /// already completed (`ready`) or revoked (`deleted`).
+    async fn mark_deleted_if_pending(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+    ) -> AppResult<Option<Attachment>>;
     async fn is_linked(&self, id: Uuid) -> AppResult<bool>;
     /// Whether `user_id` may read this attachment's bytes through the media
     /// content proxy: uploader, avatar (any signed-in user), an active member
@@ -364,6 +375,15 @@ pub trait AttachmentRepo: Send + Sync {
     /// `created_before` that are not referenced by any user/group avatar or
     /// any moment media row (never-linked uploads eligible for slow cleanup).
     async fn list_unlinked_ready_aux_attachments(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: i64,
+    ) -> AppResult<Vec<Attachment>>;
+    /// Ready/`deleted` attachments created before `created_before`, oldest
+    /// first. Used by the periodic cleanup worker to sweep stale objects left
+    /// at the original temporary presigned upload key (old presigned URLs can
+    /// re-create that key after complete/delete until they expire).
+    async fn list_non_pending_attachments_created_before(
         &self,
         created_before: DateTime<Utc>,
         limit: i64,

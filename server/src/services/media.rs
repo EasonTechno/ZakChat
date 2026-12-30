@@ -12,7 +12,7 @@ use crate::models::attachment::{
 use crate::models::user::User;
 use crate::services::{sign_attachment, verify_media_content_token};
 use crate::state::AppState;
-use crate::storage::ObjectBody;
+use crate::storage::{ObjectBody, ObjectMeta};
 use crate::validation::{
     normalize_mime_header, sanitize_file_name, validate_filename, validate_media_mime,
     validate_sha256,
@@ -58,59 +58,119 @@ async fn delete_object_best_effort(
     }
 }
 
-async fn discard_failed_upload(
+/// Best-effort refusal for an upload attempt whose snapshot was `pending`.
+///
+/// The row is transitioned `pending -> deleted` atomically; the corresponding
+/// temporary upload object is removed **only** when this request performed
+/// that transition. When a concurrent `complete_upload` already won the race,
+/// the winning row and its immutable final object are left untouched: a
+/// `ready` row returns the same idempotent view as a repeated complete and a
+/// `deleted` row yields a conflict.
+///
+/// `written_key` is an object this request wrote itself (a unique random final
+/// key that the database can never reference); it is always removed.
+async fn refuse_pending_upload(
     state: &AppState,
     attachment: &Attachment,
     now: DateTime<Utc>,
-    delete_object: bool,
-) {
-    let object_key = match state
+    written_key: Option<&str>,
+    refusal: AppError,
+) -> AppResult<AttachmentView> {
+    if let Some(key) = written_key {
+        delete_object_best_effort(
+            state,
+            &attachment.bucket,
+            key,
+            attachment.id,
+            "failed to delete rejected upload copy",
+        )
+        .await;
+    }
+    match state
         .repos
         .attachments
-        .mark_deleted(attachment.id, now)
+        .mark_deleted_if_pending(attachment.id, now)
         .await
     {
-        Ok(Some(row)) => row.object_key,
-        Ok(None) => attachment.object_key.clone(),
+        Ok(Some(row)) => {
+            delete_object_best_effort(
+                state,
+                &row.bucket,
+                &row.object_key,
+                row.id,
+                "failed to delete rejected upload object",
+            )
+            .await;
+            Err(refusal)
+        }
+        Ok(None) => match state.repos.attachments.find(attachment.id).await? {
+            Some(current) if current.status == AttachmentStatus::Ready => {
+                Ok(attachment_view(state, &current))
+            }
+            Some(current) if current.status == AttachmentStatus::Deleted => {
+                Err(AppError::conflict("conflict", "附件已失效，请重新上传"))
+            }
+            Some(_) => Err(refusal),
+            None => Err(AppError::not_found()),
+        },
         Err(err) => {
             tracing::warn!(
                 error = %err,
                 attachment_id = %attachment.id,
-                "failed to mark rejected upload as deleted"
+                "failed to conditionally mark rejected upload as deleted"
             );
-            attachment.object_key.clone()
+            // Without a confirmed Pending -> Deleted transition the row's
+            // object must not be touched (it may belong to a concurrent
+            // winner); a still-pending upload is reclaimed by the cleanup
+            // worker after the orphan TTL.
+            Err(refusal)
         }
-    };
-    if delete_object {
-        delete_object_best_effort(
-            state,
-            &attachment.bucket,
-            &object_key,
-            attachment.id,
-            "failed to delete rejected upload object",
-        )
-        .await;
     }
 }
 
-/// Rejects a refused upload whose bytes were already copied to `copied_key`:
-/// deletes the copy, then marks the attachment deleted and removes the
-/// original temporary object.
+/// Rejects an upload whose bytes were already copied to `copied_key`: deletes
+/// this request's copy first, then applies [`refuse_pending_upload`].
 async fn discard_copied_upload(
     state: &AppState,
     attachment: &Attachment,
     copied_key: &str,
     now: DateTime<Utc>,
-) {
-    delete_object_best_effort(
-        state,
-        &attachment.bucket,
-        copied_key,
-        attachment.id,
-        "failed to delete rejected upload copy",
-    )
-    .await;
-    discard_failed_upload(state, attachment, now, true).await;
+    refusal: AppError,
+) -> AppResult<AttachmentView> {
+    refuse_pending_upload(state, attachment, now, Some(copied_key), refusal).await
+}
+
+/// Validates object metadata against the upload declaration, MIME policy and
+/// purpose size cap. Used for the cheap pre-flight HEAD of the temporary key
+/// and repeated on the immutable final copy to keep the TOCTOU guarantee.
+fn validate_upload_metadata(
+    state: &AppState,
+    att: &Attachment,
+    meta: &ObjectMeta,
+) -> AppResult<()> {
+    let Some(actual_size) = meta.content_length else {
+        return Err(AppError::validation("size_bytes", "无法确认上传的文件大小"));
+    };
+    if actual_size != att.size_bytes.max(0) as u64 {
+        return Err(AppError::validation(
+            "size_bytes",
+            "上传的文件大小与声明不一致",
+        ));
+    }
+    let actual_mime = normalize_mime_header(meta.content_type.as_deref().unwrap_or(""));
+    if actual_mime != att.mime_type {
+        return Err(AppError::validation(
+            "mime_type",
+            "上传的文件类型与声明不一致",
+        ));
+    }
+    if validate_media_mime(att.purpose, &actual_mime).is_err() {
+        return Err(AppError::validation("mime_type", "该文件类型不允许上传"));
+    }
+    if actual_size > purpose_max_bytes(state, att.purpose) as u64 {
+        return Err(AppError::payload_too_large("上传的文件超过该用途大小上限"));
+    }
+    Ok(())
 }
 
 pub fn attachment_view(state: &AppState, attachment: &Attachment) -> AttachmentView {
@@ -244,16 +304,44 @@ pub async fn complete_upload(
     let now = Utc::now();
     let ttl_secs = state.config.media_orphan_ttl_secs;
     if ttl_secs > 0 && (now - att.created_at).num_seconds() > ttl_secs {
-        discard_failed_upload(state, &att, now, true).await;
-        return Err(AppError::validation(
-            "attachment_id",
-            "上传已过期，请重新上传",
-        ));
+        return refuse_pending_upload(
+            state,
+            &att,
+            now,
+            None,
+            AppError::validation("attachment_id", "上传已过期，请重新上传"),
+        )
+        .await;
     }
     // Re-check the stored declaration against the current MIME policy.
     if let Err(err) = validate_media_mime(att.purpose, &att.mime_type) {
-        discard_failed_upload(state, &att, now, true).await;
-        return Err(err);
+        return refuse_pending_upload(state, &att, now, None, err).await;
+    }
+    // Cheap pre-flight HEAD of the temporary key so obviously invalid uploads
+    // (wrong size/content type, over the purpose cap) are rejected before
+    // paying for a server-side copy. The copied final object is re-validated
+    // below to preserve the TOCTOU guarantee.
+    match state
+        .storage
+        .head_object(&att.bucket, &att.object_key)
+        .await
+    {
+        Ok(Some(meta)) => {
+            if let Err(err) = validate_upload_metadata(state, &att, &meta) {
+                return refuse_pending_upload(state, &att, now, None, err).await;
+            }
+        }
+        Ok(None) => {
+            return refuse_pending_upload(
+                state,
+                &att,
+                now,
+                None,
+                AppError::validation("object", "上传的文件不存在或尚未完成上传"),
+            )
+            .await;
+        }
+        Err(err) => return Err(err),
     }
     // Copy the uploaded object to a server-only immutable key BEFORE
     // validating it. No presigned URL is ever issued for the final key, so the
@@ -274,22 +362,28 @@ pub async fn complete_upload(
     {
         Ok(true) => {}
         Ok(false) => {
-            discard_failed_upload(state, &att, now, true).await;
-            return Err(AppError::validation(
-                "object",
-                "上传的文件不存在或尚未完成上传",
-            ));
+            return refuse_pending_upload(
+                state,
+                &att,
+                now,
+                None,
+                AppError::validation("object", "上传的文件不存在或尚未完成上传"),
+            )
+            .await;
         }
         Err(err) => return Err(err),
     }
     let meta = match state.storage.head_object(&att.bucket, &final_key).await {
         Ok(Some(meta)) => meta,
         Ok(None) => {
-            discard_copied_upload(state, &att, &final_key, now).await;
-            return Err(AppError::validation(
-                "object",
-                "上传的文件不存在或尚未完成上传",
-            ));
+            return discard_copied_upload(
+                state,
+                &att,
+                &final_key,
+                now,
+                AppError::validation("object", "上传的文件不存在或尚未完成上传"),
+            )
+            .await;
         }
         Err(err) => {
             delete_object_best_effort(
@@ -303,32 +397,8 @@ pub async fn complete_upload(
             return Err(err);
         }
     };
-    let Some(actual_size) = meta.content_length else {
-        discard_copied_upload(state, &att, &final_key, now).await;
-        return Err(AppError::validation("size_bytes", "无法确认上传的文件大小"));
-    };
-    if actual_size != att.size_bytes.max(0) as u64 {
-        discard_copied_upload(state, &att, &final_key, now).await;
-        return Err(AppError::validation(
-            "size_bytes",
-            "上传的文件大小与声明不一致",
-        ));
-    }
-    let actual_mime = normalize_mime_header(meta.content_type.as_deref().unwrap_or(""));
-    if actual_mime != att.mime_type {
-        discard_copied_upload(state, &att, &final_key, now).await;
-        return Err(AppError::validation(
-            "mime_type",
-            "上传的文件类型与声明不一致",
-        ));
-    }
-    if validate_media_mime(att.purpose, &actual_mime).is_err() {
-        discard_copied_upload(state, &att, &final_key, now).await;
-        return Err(AppError::validation("mime_type", "该文件类型不允许上传"));
-    }
-    if actual_size > purpose_max_bytes(state, att.purpose) as u64 {
-        discard_copied_upload(state, &att, &final_key, now).await;
-        return Err(AppError::payload_too_large("上传的文件超过该用途大小上限"));
+    if let Err(err) = validate_upload_metadata(state, &att, &meta) {
+        return discard_copied_upload(state, &att, &final_key, now, err).await;
     }
     let saved = match state
         .repos
@@ -346,14 +416,41 @@ pub async fn complete_upload(
     {
         Ok(saved) => saved,
         Err(err) => {
-            delete_object_best_effort(
-                state,
-                &att.bucket,
-                &final_key,
-                att.id,
-                "failed to delete orphaned upload copy",
-            )
-            .await;
+            // The DB write failed, but the commit may have succeeded before
+            // the error surfaced; re-read before touching the final object so
+            // a committed `ready` row never points at a deleted object.
+            match state.repos.attachments.find(attachment_id).await {
+                Ok(Some(current)) if current.status == AttachmentStatus::Ready => {
+                    if current.object_key != final_key {
+                        delete_object_best_effort(
+                            state,
+                            &att.bucket,
+                            &final_key,
+                            att.id,
+                            "failed to delete superseded upload copy",
+                        )
+                        .await;
+                    }
+                    return Ok(attachment_view(state, &current));
+                }
+                Ok(_) => {
+                    delete_object_best_effort(
+                        state,
+                        &att.bucket,
+                        &final_key,
+                        att.id,
+                        "failed to delete orphaned upload copy",
+                    )
+                    .await;
+                }
+                Err(find_err) => {
+                    tracing::warn!(
+                        error = %find_err,
+                        attachment_id = %attachment_id,
+                        "could not verify attachment state after complete error; keeping upload copy"
+                    );
+                }
+            }
             return Err(err);
         }
     };
@@ -362,14 +459,16 @@ pub async fn complete_upload(
             // Drop the temporary presigned key once the row points at the
             // immutable final key so a later PUT through the still-valid
             // presigned URL cannot resurrect readable content.
-            delete_object_best_effort(
-                state,
-                &saved.bucket,
-                &att.object_key,
-                saved.id,
-                "failed to delete replaced upload object",
-            )
-            .await;
+            if saved.object_key != att.object_key {
+                delete_object_best_effort(
+                    state,
+                    &saved.bucket,
+                    &att.object_key,
+                    saved.id,
+                    "failed to delete replaced upload object",
+                )
+                .await;
+            }
             Ok(attachment_view(state, &saved))
         }
         None => {
@@ -601,7 +700,12 @@ pub async fn cleanup_orphan_attachments(
         }
     };
     for att in pending {
-        if let Ok(Some(row)) = state.repos.attachments.mark_deleted(att.id, now).await {
+        if let Ok(Some(row)) = state
+            .repos
+            .attachments
+            .mark_deleted_if_pending(att.id, now)
+            .await
+        {
             delete_object_best_effort(
                 state,
                 &row.bucket,
@@ -664,6 +768,56 @@ pub async fn cleanup_orphan_attachments(
             .await;
             cleaned += 1;
         }
+    }
+
+    // Sweep stale temporary upload objects for completed/deleted attachments.
+    // A presigned PUT URL stays valid until its TTL elapses and can recreate
+    // the original temporary key after complete/delete, leaving an object no
+    // API path can read. Once the presign TTL has passed no further PUT is
+    // possible, so the derived temporary key can be removed safely.
+    let presign_ttl = state.config.s3.upload_presign_ttl_secs as i64;
+    let temp_cutoff = now - Duration::seconds(presign_ttl.saturating_add(60));
+    let sweep = match state
+        .repos
+        .attachments
+        .list_non_pending_attachments_created_before(temp_cutoff, limit)
+        .await
+    {
+        Ok(items) => items,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to list attachments for temp-key sweep");
+            Vec::new()
+        }
+    };
+    let mut temp_swept = 0usize;
+    for att in sweep {
+        let temp_key = format!(
+            "u/{}/{}/{}/{}",
+            att.uploader_id,
+            att.purpose.as_str(),
+            att.id,
+            sanitize_file_name(&att.original_filename)
+        );
+        if att.object_key == temp_key && att.status == AttachmentStatus::Ready {
+            // Legacy ready rows created before the immutable final key
+            // migration still serve bytes from the temporary key; keep it.
+            continue;
+        }
+        if let Err(err) = state.storage.delete_object(&att.bucket, &temp_key).await {
+            tracing::warn!(
+                error = %err,
+                attachment_id = %att.id,
+                "failed to delete stale upload temporary object"
+            );
+        } else {
+            temp_swept += 1;
+        }
+    }
+    if temp_swept > 0 {
+        tracing::info!(
+            temp_swept,
+            "media cleanup swept stale temporary upload objects"
+        );
     }
     if cleaned > 0 {
         tracing::info!(

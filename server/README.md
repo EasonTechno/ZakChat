@@ -16,7 +16,12 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
 - **账号安全**：`GET /me/devices`（当前设备、设备名、IP/UA、最近活跃、session id、is_active，`include_revoked` 可选）；`DELETE /me/devices/{id}` 支持 device_id 或 session_id，吊销设备全部 sessions/设备并踢下线；`DELETE /me/account` 软删墓碑 + 递增 `token_version` + 吊销全部会话/设备（旧 access 立即 401 `token_revoked`；后续登录 403 `account_disabled`）；OD-10 30 天物理清理为注释/后续任务占位；access JWT 携带 `ver=users.token_version`，改密/重置密码/注销递增后旧 access 在有效期内也立即 401 `token_revoked`（当前设备改密后可用 refresh 换取新 access）；登录/注册/刷新记录 `sessions.ip`（`X-Forwarded-For` 首跳 / `X-Real-IP`）与 `user_agent`。
 - **媒体安全 0.1.9（已合入）**：撤回/删除消息后其附件（token/Bearer/匿名/HEAD/旧 ETag）统一 404，对象存储 best-effort 删除；`complete` 校验对象 HEAD 大小/MIME、MIME 黑名单/图片白名单、用途大小上限、上传/完成/content 限流（429+Retry-After）与孤儿清理 worker（见 0.1.9 交付报告）。
 - **OpenAPI/文档**：`docs/openapi.yaml` 93 paths / 121 operations（`info.version 0.1.10`），`docs/data-model.md`、`server/README.md` 同步；`route_parity` 覆盖 121 operations。
-- **测试**：`tests/wp1_group_ops_security_flow.rs`（7 个集成测试：转让/权限/系统消息、并发转让单 owner、mention_all 权限/同步/代发/AI 触发、mute_all 成员/新成员/管理员豁免/定时/解除、全事件系统消息 + 公告历史/已读/幂等/统计、群搜索/三种加群方式/审批/欢迎语、设备会话 IP/UA/session 踢设备/改密 token_revoked 即时失效/注销）；`tests/group_pg_atomicity.rs`（`TEST_DATABASE_URL` 设置时对真实 PostgreSQL 验证转让原子性/回滚/并发与公告/加群/搜索 SQL，未设置则跳过）；`tests/groups_flow.rs`/`conversations_messages_flow.rs`/`auth_flow.rs` 更新期望。
+- **生产部署注意（`zc_migrator` / `zc_app` 角色分离）**：迁移由 `migrate.env` 的迁移角色执行；新建对象默认仅属于迁移角色，应用角色 `zc_app` 需额外授权（生产 2026-12-30 部署已执行，后续重建/新环境请同样授权）：
+  `GRANT SELECT, INSERT, UPDATE, DELETE ON group_announcements, group_announcement_acks, group_join_requests TO zc_app;`
+  `GRANT USAGE, SELECT ON SEQUENCE groups_group_no_seq TO zc_app;`
+  `GRANT USAGE ON TYPE group_join_mode, group_join_request_status TO zc_app;`
+  既有表新增列（`messages.mention_all`、`users.token_version`、`groups.*`）沿用原表级授权；`sync_events_kind_check` 已由迁移放宽。
+- **测试**：`tests/wp1_group_ops_security_flow.rs`（7 个集成测试：转让/权限/系统消息、并发转让单 owner、mention_all 权限/同步/代发/AI 触发、mute_all 成员/新成员/管理员豁免/定时/解除、全事件系统消息 + 公告历史/已读/幂等/统计、群搜索/三种加群方式/审批/欢迎语、设备会话 IP/UA/session 踢设备/改密 token_revoked 即时失效/注销）；`tests/group_pg_atomicity.rs`（`TEST_DATABASE_URL` 设置时对真实 PostgreSQL 验证转让原子性/回滚/并发与公告/加群/搜索 SQL，未设置则跳过）；`tests/groups_flow.rs`/`conversations_messages_flow.rs`/`auth_flow.rs` 更新期望；公网冒烟 `scripts/smoke_prod_wp1.py` + `scripts/cleanup_prod_wp1.py`（生产实跑 150 checks PASS，清理后 DB 零残留）。
 
 ## 模块
 

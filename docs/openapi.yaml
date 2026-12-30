@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ZakChat API
-  version: 0.1.8
+  version: 0.1.10
   description: |
     ZakChat REST 契约（P0）。字段名、枚举值、错误码与 `docs/spec.md`、`docs/data-model.md`、`docs/architecture.md` 保持一致。
 
@@ -25,7 +25,9 @@ info:
       生产需注入私有环境变量 `AI_CONFIG_SECRET`（≥32 字符）；缺失时保存 key 返回 503 `ai_config_secret_not_configured`。
     - 0.1.5 消息撤回/删除：`DELETE /conversations/{cid}/messages/{mid}` 为**撤回**（发送者 `MESSAGE_RECALL_WINDOW_SECS` 默认 120 秒内，或虚拟联系人创建者撤回其消息）；`POST /conversations/{cid}/messages/{mid}/delete` 为**删除**（发送者随时删除自己的消息；虚拟联系人创建者；群主/管理员可删除群内非系统消息）。两者均落软墓碑（`deleted=true`, `content=null`, `attachments=[]`, `mentions=[]`, `meta={}`），新增 `delete_kind`（`recall`|`delete`）与 `deleted_by`，向会话活跃成员写入 `message.deleted` sync 事件（payload `{message, action, actor_id}`）并实时唤醒；重复操作幂等返回 200。
     - 0.1.5 客户端内更新：`GET /app/latest`（匿名，`Cache-Control: public, max-age=300` + `ETag`/304）返回 `{versionName, versionCode, apk_url, sha256, size, notes, published_at}`；`apk_url` 为 `{PUBLIC_BASE_URL}/downloads/zakchat/latest.apk`（同 IP HTTPS，仅保留最新 APK，支持 HEAD/Range）。
-    - 0.1.8 AI 智能建议（结构化建议卡片，2026-12-29 owner 最终方向）：`POST /ai/suggestions` 返回 `cards:[{id,title,body,icon?,accent?,action?:{label,route?},created_at}]`（3–5 张，**一卡一建议**：每张只表达 1 个简洁可执行建议，1–2 句；**无 `html` 字段**，服务端不再让 AI 创作 HTML/CSS/JS/SVG/图片/动画，客户端用原生 Compose/Mochi 组件渲染；原自由 HTML 卡片路径与清洗器已移除，原 P0-1 HTML 清洗攻击面消除）；`icon` 可选本机 SF Symbols 名称（仅服务端常量 `SF_SYMBOL_ICONS` 白名单：lightbulb/clock/calendar/checkmark.circle/message.fill/person.2.fill/chart.bar.fill/sparkles/bell/location.fill/heart/star/flag/list.bullet/paperplane/envelope/bubble.left.and.bubble.right/book/cart/creditcard/gift/camera/photo/music.note/play.circle/shield/gearshape/house/magnifyingglass 等；禁止 emoji/Lucide 名称/任意 HTML；空或非法则省略）；`accent` 可选 `accent|accent2|neutral`；`action.route` 仅客户端白名单路由（open_chats/open_contacts/open_moments/open_me/compose_moment/open_ai_settings/open_notifications/open_appearance/open_about/open_storage/refresh_suggestions 或 zk:// 对应路由）；同时保留旧 `items` 兼容；`mode=refresh` 换一批、`mode=replace`+`replace_card_id`（小写 `[a-z0-9][a-z0-9_-]{0,63}`）单卡替换/换一个建议并保留其他卡（替换卡沿用所请求 id）；`hint`/`context` 参与缓存键且 >200 字返回 422；成功结果短时缓存，refresh/replace 强制绕过并刷新缓存，缓存命中 `replaced_card_id=null`；无 key/失败明确降级 `cards:[]`+`items:[]`，绝不造假；按用户+缓存键串行化；按用户限流 429 `rate_limited`。
+    - 0.1.10 AI 智能建议「画板式」卡片（mochi 风格）：`POST /ai/suggestions` 的 `cards` 升级为结构化块组合 `cards:[{id,layout?,blocks:[...],accent?,height?,title,body,icon?,action?,created_at}]`：`layout ∈ stack|row|grid|hero`（默认 stack），`height` 为可选卡片高度提示（dp，96–420），`blocks` 1–12 个块（`text`(role=title|subtitle|body|caption, text, align?, span?, size?)、`icon`(sf 必须为 SF_SYMBOL_ICONS 白名单, size?, tone?=accent|muted)、`timeline`(items≤6: time,label,note?,icon?)、`chips`(items≤6: label,tone?)、`stat`(value,label,icon?)、`progress`(value 0–100,label?)、`button`(label, route 白名单)、`quote`(text,source?)、`divider`、`sparkline`/`bars`(values 1–16 个 0–100,label?)）；每个块可带 `align`(start|center|end)/`span`(1–3)/`size`(sm|md|lg) 布局提示；非法/未知块与非法 icon/route 被丢弃，超限裁剪；**无 HTML/CSS/JS/emoji**（文本中的 HTML 标签与 emoji 被剥离），客户端用原生 Compose + Mochi 组件/SF Symbols 渲染；`title/body/icon/action` 为 blocks 派生的旧客户端兼容摘要（旧 `{title,body,icon,action}` 卡片输入自动转换为 blocks）；保留 `items`（≤3）、`mode=default|refresh|replace`、`replace_card_id`、`hint`/`context`、缓存、限流、无 key 降级。
+    - 0.1.10 人格蒸馏网络错误修复与可观测性：蒸馏 worker 必须具备外网出口（生产 `worker` 容器须加入 egress 网络，否则 reqwest DNS/连接失败均记为 `network_error`）；`LlmError` 细分 DNS/连接/TLS/请求子类（`network_kind`）并给出中文提示，对外 `error_code` 仍为稳定分类 `network_error`/`network_timeout`/`invalid_api_key`/`provider_http_400`/`provider_http_error`/`rate_limited`/`invalid_response`；上游拒绝 `response_format`（HTTP 400/422）时自动去掉 JSON 模式重试一次；`Distillation` 新增 `error_message`（按 `error_code` 映射的友好中文说明，成功为 null），失败时保留已解析的 `provider`/`model`；worker 输出结构化告警日志（不含 Key）。
+    - 0.1.8 AI 智能建议（结构化建议卡片，2026-12-29 owner 最终方向；0.1.10 已升级为 blocks 画板组合，见上条）：`POST /ai/suggestions` 返回 `cards:[{id,title,body,icon?,accent?,action?:{label,route?},created_at}]`（3–5 张，**一卡一建议**：每张只表达 1 个简洁可执行建议，1–2 句；**无 `html` 字段**，服务端不再让 AI 创作 HTML/CSS/JS/SVG/图片/动画，客户端用原生 Compose/Mochi 组件渲染；原自由 HTML 卡片路径与清洗器已移除，原 P0-1 HTML 清洗攻击面消除）；`icon` 可选本机 SF Symbols 名称（仅服务端常量 `SF_SYMBOL_ICONS` 白名单：lightbulb/clock/calendar/checkmark.circle/message.fill/person.2.fill/chart.bar.fill/sparkles/bell/location.fill/heart/star/flag/list.bullet/paperplane/envelope/bubble.left.and.bubble.right/book/cart/creditcard/gift/camera/photo/music.note/play.circle/shield/gearshape/house/magnifyingglass 等；禁止 emoji/Lucide 名称/任意 HTML；空或非法则省略）；`accent` 可选 `accent|accent2|neutral`；`action.route` 仅客户端白名单路由（open_chats/open_contacts/open_moments/open_me/compose_moment/open_ai_settings/open_notifications/open_appearance/open_about/open_storage/refresh_suggestions 或 zk:// 对应路由）；同时保留旧 `items` 兼容；`mode=refresh` 换一批、`mode=replace`+`replace_card_id`（小写 `[a-z0-9][a-z0-9_-]{0,63}`）单卡替换/换一个建议并保留其他卡（替换卡沿用所请求 id）；`hint`/`context` 参与缓存键且 >200 字返回 422；成功结果短时缓存，refresh/replace 强制绕过并刷新缓存，缓存命中 `replaced_card_id=null`；无 key/失败明确降级 `cards:[]`+`items:[]`，绝不造假；按用户+缓存键串行化；按用户限流 429 `rate_limited`。
     - 0.1.8 AI 媒体消息：虚拟联系人 AI 回复除文本外可发送图片/文件消息（`content_type=image|file`、`source=ai`、`sender_id=虚拟联系人`、`attachments` 与普通图片/文件消息相同结构，`url` 为稳定内容地址可直接下载）；消息 DTO 无新增字段。Pi 工具新增 `workspace_send_file`（`{path,caption?}`，将工作区文件发布为本条 AI 消息附件；仍受 allow_tools 且仅创建者触发时可发送工作区附件）；BYOK/结构化回复可输出 `{"text":"...","attachments":[{"path":"...","caption":"..."}]}`（纯文本回复仍支持；附件 caption 在 text 为空时作为消息说明）；Pi `reply` 工具仅传文本，附件统一走 `workspace_send_file`。
     - 0.1.8 群聊代发：`POST /virtual-contacts/{contact_id}/impersonate` 支持群会话（创建者与虚拟联系人均须为群活跃成员，`sender_id=contact_id`、`source=impersonation`、`actor_id=创建者`、`group_id=群 id`），支持 text/image/file 与 owner 的 `chat_image`/`chat_file` 附件；请求/响应字段无新增。
     - 0.1.3 immortal-skill 七维人格蒸馏：`closeness/initiative/stability/expressiveness/humor/boundaries/routine`（0..1）
@@ -459,11 +461,12 @@ paths:
       summary: 使用当前用户 BYOK 生成结构化个性化建议卡片（可换一批/换一个；兼容旧 items）
       description: |
         服务端收集当前用户真实数据（未读消息/会话计数、待处理好友申请、好友数量与昵称、今日动态、虚拟联系人、当前日期时间等，不泄露会话/用户 ID 或敏感字段），
-        使用当前用户 BYOK key 给出 3–5 个 **简洁、可执行的个性化建议**：每张卡片只表达 **1 个建议**（one suggestion per card，不并列多个建议块/不长文），输出结构化字段 `cards:[{id,title,body,icon?,accent?,action?,created_at}]`；
-        **服务端不再让 AI 创作 HTML/CSS/JS/SVG/图片/动画，响应不包含 `html` 字段**（原自由 HTML 卡片路径已整体移除，客户端用原生 Compose/Mochi 组件渲染 → 原 HTML 清洗攻击面消除）。
-        服务端对模型输出做校验/裁剪：`id` 归一化并去重；`title` ≤30 字、`body` ≤160 字；`icon` 仅允许 SF Symbols 白名单（常量 `SF_SYMBOL_ICONS`；禁止 emoji、Lucide 名称与任意 HTML；空/非法省略）；`accent` 仅 `accent|accent2|neutral`；`action.label` ≤20 字、`action.route` 仅客户端白名单路由；非法卡片跳过，全部非法时回退旧 `items` 或安全空态。
+        使用当前用户 BYOK key 创作 3–5 张 mochi 风格「画板式」建议卡片：每张卡片是一块画布，按 `cards:[{id,layout?,blocks:[...],accent?,height?,title,body,icon?,action?,created_at}]` 输出结构化块组合（**一卡一建议**；3–5 张卡的 `layout`、`blocks` 类型组合、`accent` 与视觉重心须明显不同，不要都是标题+正文列表）；
+        块类型（客户端用原生 Compose + Mochi 组件 / SF Symbols 渲染，**无 HTML/CSS/JS/emoji**）：`text`（role=title|subtitle|body|caption, text, align?, span?, size?）、`icon`（sf 必须为 SF_SYMBOL_ICONS 白名单, size?, tone?=accent|muted）、`timeline`（items≤6: time,label,note?,icon?）、`chips`（items≤6: label,tone?）、`stat`（value,label,icon?）、`progress`（value 0–100,label?）、`button`（label,route 白名单）、`quote`（text,source?）、`divider`、`sparkline`/`bars`（values 1–16 个 0–100,label?）；块可带 `align`(start|center|end)/`span`(1–3)/`size`(sm|md|lg) 布局提示。
+        服务端对模型输出做校验/裁剪：`id` 归一化并去重；`layout` 仅 stack|row|grid|hero（默认 stack）；`height` 可选（dp，clamp 96–420）；`blocks` ≤12；文本按 role 截断（title ≤30 / subtitle ≤40 / body ≤160 / caption ≤80）；`icon`/`sf` 仅 `SF_SYMBOL_ICONS` 白名单（禁止 emoji、Lucide 名称与任意 HTML；非法图标/块丢弃）；`button.route` 仅客户端白名单路由（非法按钮丢弃）；文本中 HTML 标签与 emoji 被剥离；非法/未知块跳过、数组超限裁剪；全部非法时回退旧 `items` 或安全空态。
+        每张卡同时返回由 blocks 派生的旧客户端兼容摘要字段 `title/body/icon?/action?`（旧 `{title,body,icon,action}` 卡片输出会自动转换为 blocks）；合法响应不包含 `html`/`css`/`script` 字段。
         无法解析时重试一次，仍失败返回 `{status:"ai_error", degraded:true, items:[], cards:[], error_code, message}`，绝不造假数据/卡片；同时保留旧 `items`（≤3 条）兼容旧客户端。
-        刷新/换一批：`mode="refresh"`（或旧字段 `refresh=true`）绕过缓存并生成全新一批（随机种子/更高温度/避免重复）；单卡替换（换一个建议）：`mode="replace"` + `replace_card_id`（在缓存/上一次结果中替换该卡并保留其他卡，新卡沿用该 id；若无可替换上下文则等同 refresh 返回全新一批）。
+        刷新/换一批：`mode="refresh"`（或旧字段 `refresh=true`）绕过缓存并生成全新一批（随机种子/更高温度/避免重复构图）；单卡替换（换一个建议）：`mode="replace"` + `replace_card_id`（在缓存/上一次结果中替换该卡并保留其他卡，新卡沿用该 id；新卡的 layout/块组合须与旧卡及现有卡明显不同；若无可替换上下文则等同 refresh 返回全新一批）。
         `hint`（旧字段 `context`，≤200 字）为用户补充关注点并参与缓存键；成功结果短时缓存 120s（`AI_SUGGESTIONS_CACHE_SECS`）；refresh/replace 强制绕过并刷新缓存，缓存命中 `replaced_card_id=null`。
         无 key 返回 200 `{status:"ai_not_configured", degraded:true, items:[], cards:[]}`；每用户限流（默认 10 次/60s，`AI_SUGGESTIONS_RATE_LIMIT_PER_MIN`，缓存命中不计数），超出返回 429 `rate_limited` + `Retry-After`。
       requestBody:
@@ -2172,7 +2175,8 @@ paths:
         样本不足 3 条返回 422 `validation_error`（`details.reason="insufficient_impersonation_samples"`）。
         `mode="apply"` 时成功后自动写回 `distilled_persona`；`force=true` 取消待执行的自动去抖任务并立即重新蒸馏。
         无 key/失败时任务 `failed` 并记录 `error_code`（如 `ai_not_configured`/`invalid_output`/`network_timeout`/
-        `rate_limited`/`invalid_api_key`/`provider_http_400`/`provider_http_error`/`network_error`/`invalid_response`），
+        `rate_limited`/`invalid_api_key`/`provider_http_400`/`provider_http_error`/`network_error`/`invalid_response`）与
+        友好中文 `error_message`，失败时保留已解析的 `provider`/`model`（不含 Key）；worker 必须能访问外网（生产 worker 容器需加入 egress 网络）；
         旧 `distilled_persona` 保持不变，不产出假人格。每条新消息落库后还会按联系人 15s 去抖自动创建
         `trigger_source="auto"`、`mode="apply"` 的蒸馏任务。
       parameters:
@@ -3684,19 +3688,92 @@ components:
           description: 客户端白名单应用内路由（可选）
     AiSuggestionCard:
       type: object
-      description: 结构化建议卡片（一卡一建议；客户端原生 Compose/Mochi 渲染；服务端不返回 AI HTML）
-      required: [id, title, body, created_at]
+      description: 画板式建议卡片（一卡一建议；模型自由组合 blocks，客户端用原生 Compose + Mochi 组件 / SF Symbols 渲染；服务端不返回 HTML/CSS/JS/emoji）
+      required: [id, layout, blocks, title, body, created_at]
       properties:
         id: {type: string, minLength: 1, maxLength: 64, pattern: '^[a-z0-9][a-z0-9_-]*$', description: 卡片稳定 id（客户端 key / 单卡替换标识）}
-        title: {type: string, minLength: 1, maxLength: 30, description: '建议标题（Prompt 要求 ≤14 字）'}
-        body: {type: string, minLength: 1, maxLength: 160, description: '1–2 句简洁可执行的建议说明（Prompt 要求 ≤60 字）'}
+        layout: {type: string, enum: [stack, row, grid, hero], default: stack, description: 卡片画布布局提示（未知值回退 stack）}
+        blocks:
+          type: array
+          minItems: 1
+          maxItems: 12
+          description: 卡片画布上的块组合（按渲染顺序；≤12，非法块被丢弃；至少含 1 个非 divider 块）
+          items: {$ref: '#/components/schemas/AiSuggestionBlock'}
+        accent: {type: [string, 'null'], enum: [accent, accent2, neutral, null], description: '可选：客户端 Mochi 主题强调色 token（未知值服务端丢弃）'}
+        height: {type: [integer, 'null'], minimum: 96, maximum: 420, description: '可选：卡片高度提示（dp，clamp 96–420）'}
+        title: {type: string, minLength: 1, maxLength: 30, description: '旧客户端兼容摘要：由 blocks 派生（优先 text role=title；Prompt 要求 ≤14 字）'}
+        body: {type: string, maxLength: 160, description: '旧客户端兼容摘要：由 blocks 派生（text body/subtitle / quote / stat / timeline / chips；可为空字符串）'}
         icon:
           type: [string, 'null']
           enum: [lightbulb, clock, calendar, checkmark.circle, message.fill, person.2.fill, chart.bar.fill, sparkles, bell, location.fill, heart, star, flag, list.bullet, paperplane, envelope, bubble.left.and.bubble.right, book, cart, creditcard, gift, camera, photo, music.note, play.circle, shield, gearshape, house, magnifyingglass, checkmark.seal, exclamationmark.circle, info.circle, questionmark.circle, arrow.right, plus.circle, phone.fill, video.fill, folder.fill, doc.text.fill, link, tag.fill, sun.max.fill, moon.fill, cloud.fill, map.fill, pencil, trash, lock.fill, key.fill, wifi, megaphone.fill, person.fill, message.badge.fill, bell.badge.fill, null]
-          description: '可选：本机 SF Symbols 名称（服务端 SF_SYMBOL_ICONS 白名单；禁止 emoji/Lucide/HTML；空或非法由服务端省略）' 
-        accent: {type: [string, 'null'], enum: [accent, accent2, neutral, null], description: '可选：客户端 Mochi 主题强调色 token（未知值服务端丢弃）'}
-        action: {anyOf: [{$ref: '#/components/schemas/AiSuggestionAction'}, {type: 'null'}], description: '可选：卡片操作按钮（label + 白名单 route）'}
+          description: '旧客户端兼容摘要：由 blocks 派生（首个 SF Symbols 白名单图标；禁止 emoji/Lucide/HTML）'
+        action: {anyOf: [{$ref: '#/components/schemas/AiSuggestionAction'}, {type: 'null'}], description: '旧客户端兼容摘要：由 blocks 首个 button 派生（label + 白名单 route）'}
         created_at: {type: string, format: date-time, description: 服务端生成时间}
+    AiSuggestionTimelineItem:
+      type: object
+      required: [time, label]
+      properties:
+        time: {type: string, minLength: 1, maxLength: 16, description: 时间点文案（如 19:00 / 今天）}
+        label: {type: string, minLength: 1, maxLength: 30, description: 事项标签}
+        note: {type: [string, 'null'], maxLength: 60, description: 可选补充说明}
+        icon:
+          type: [string, 'null']
+          enum: [lightbulb, clock, calendar, checkmark.circle, message.fill, person.2.fill, chart.bar.fill, sparkles, bell, location.fill, heart, star, flag, list.bullet, paperplane, envelope, bubble.left.and.bubble.right, book, cart, creditcard, gift, camera, photo, music.note, play.circle, shield, gearshape, house, magnifyingglass, checkmark.seal, exclamationmark.circle, info.circle, questionmark.circle, arrow.right, plus.circle, phone.fill, video.fill, folder.fill, doc.text.fill, link, tag.fill, sun.max.fill, moon.fill, cloud.fill, map.fill, pencil, trash, lock.fill, key.fill, wifi, megaphone.fill, person.fill, message.badge.fill, bell.badge.fill, null]
+          description: '可选：SF Symbols 白名单图标（非法则省略）'
+    AiSuggestionChip:
+      type: object
+      required: [label]
+      properties:
+        label: {type: string, minLength: 1, maxLength: 20, description: 标签文案}
+        tone: {type: [string, 'null'], enum: [accent, accent2, neutral, muted, null], description: 可选色调 token}
+    AiSuggestionBlock:
+      type: object
+      description: |
+        画板块（以 `type` 区分；字段按 type 使用，其他字段被忽略；非法/空块被丢弃）：
+        - `text`: `{type, role: title|subtitle|body|caption, text, align?, span?, size?}`
+        - `icon`: `{type, sf: SF_SYMBOL_ICONS 白名单, size?: sm|md|lg, tone?: accent|muted, align?, span?}`
+        - `timeline`: `{type, items: [{time, label, note?, icon?}] (≤6), align?, span?}`
+        - `chips`: `{type, items: [{label, tone?: accent|accent2|neutral|muted}] (≤6), align?, span?}`
+        - `stat`: `{type, value, label, icon?, align?, span?, size?}`
+        - `progress`: `{type, value: 0-100, label?, align?, span?}`
+        - `button`: `{type, label, route: 白名单路由, align?, span?}`
+        - `quote`: `{type, text, source?, align?, span?}`
+        - `divider`: `{type, span?}`
+        - `sparkline` / `bars`: `{type, values: [0-100...] (1–16), label?, align?, span?}`
+      required: [type]
+      properties:
+        type: {type: string, enum: [text, icon, timeline, chips, stat, progress, button, quote, divider, sparkline, bars]}
+        role: {type: string, enum: [title, subtitle, body, caption]}
+        text: {type: string, maxLength: 160}
+        sf:
+          type: [string, 'null']
+          enum: [lightbulb, clock, calendar, checkmark.circle, message.fill, person.2.fill, chart.bar.fill, sparkles, bell, location.fill, heart, star, flag, list.bullet, paperplane, envelope, bubble.left.and.bubble.right, book, cart, creditcard, gift, camera, photo, music.note, play.circle, shield, gearshape, house, magnifyingglass, checkmark.seal, exclamationmark.circle, info.circle, questionmark.circle, arrow.right, plus.circle, phone.fill, video.fill, folder.fill, doc.text.fill, link, tag.fill, sun.max.fill, moon.fill, cloud.fill, map.fill, pencil, trash, lock.fill, key.fill, wifi, megaphone.fill, person.fill, message.badge.fill, bell.badge.fill, null]
+        size: {type: [string, 'null'], enum: [sm, md, lg, null]}
+        tone: {type: [string, 'null'], enum: [accent, accent2, neutral, muted, null]}
+        align: {type: [string, 'null'], enum: [start, center, end, null], description: 块对齐提示}
+        span: {type: [integer, 'null'], minimum: 1, maximum: 3, description: 'grid 列宽/跨列提示（clamp 1–3）'}
+        items:
+          type: [array, 'null']
+          maxItems: 6
+          description: 'timeline 项 `{time,label,note?,icon?}` 或 chips 项 `{label,tone?}`'
+          items: {type: object}
+        time: {type: string, maxLength: 16}
+        label: {type: string, maxLength: 30}
+        note: {type: [string, 'null'], maxLength: 60}
+        icon:
+          type: [string, 'null']
+          enum: [lightbulb, clock, calendar, checkmark.circle, message.fill, person.2.fill, chart.bar.fill, sparkles, bell, location.fill, heart, star, flag, list.bullet, paperplane, envelope, bubble.left.and.bubble.right, book, cart, creditcard, gift, camera, photo, music.note, play.circle, shield, gearshape, house, magnifyingglass, checkmark.seal, exclamationmark.circle, info.circle, questionmark.circle, arrow.right, plus.circle, phone.fill, video.fill, folder.fill, doc.text.fill, link, tag.fill, sun.max.fill, moon.fill, cloud.fill, map.fill, pencil, trash, lock.fill, key.fill, wifi, megaphone.fill, person.fill, message.badge.fill, bell.badge.fill, null]
+        value: {type: [string, integer, 'null'], description: 'stat 文案（≤16 字）或 progress 数值（0–100）'}
+        route:
+          type: [string, 'null']
+          enum: [open_chats, chats, 'zk://chats', 'zk://chat', 'zk://messages', 'zk://home/chats', open_contacts, contacts, 'zk://contacts', 'zk://home/contacts', open_moments, moments, 'zk://moments', 'zk://home/moments', open_me, me, 'zk://me', 'zk://profile', 'zk://home/me', compose_moment, new_moment, 'zk://moments/compose', 'zk://compose', open_ai_settings, ai_settings, 'zk://settings/ai', open_notifications, notifications, 'zk://settings/notifications', open_appearance, appearance, 'zk://settings/appearance', open_about, about, 'zk://settings/about', open_storage, storage, 'zk://settings/storage', refresh_suggestions, refresh, 'zk://refresh', 'zk://suggestions/refresh', null]
+          description: button 的白名单路由
+        source: {type: [string, 'null'], maxLength: 30, description: quote 来源}
+        values:
+          type: [array, 'null']
+          maxItems: 16
+          description: 'sparkline/bars 数值（0–100，≤16 个）'
+          items: {type: integer, minimum: 0, maximum: 100}
     AiSuggestionItem:
       type: object
       required: [title, detail]
@@ -3718,7 +3795,7 @@ components:
         cards:
           type: array
           maxItems: 5
-          description: 结构化建议卡片（一卡一建议，正常 3–5 张；降级时为空数组；不含 html 字段）
+          description: 画板式建议卡片（一卡一建议，正常 3–5 张；每张 card 含 layout + blocks 块组合与旧客户端兼容摘要；降级时为空数组；不含 html/css/script 字段）
           items: {$ref: '#/components/schemas/AiSuggestionCard'}
         generated_at: {type: string, format: date-time}
         cached: {type: boolean}
@@ -3787,6 +3864,7 @@ components:
         model: {type: [string, 'null'], description: 使用的模型名称}
         attempt_count: {type: integer, minimum: 0, description: 模型调用尝试次数（脏输出重试递增）}
         error_code: {type: [string, 'null'], description: 'ai_not_configured / invalid_output / network_timeout / rate_limited / invalid_api_key / provider_http_400 / provider_http_error / network_error / invalid_response / insufficient_impersonation_samples / virtual_contact_deleted'}
+        error_message: {type: [string, 'null'], description: '按 error_code 映射的友好中文说明（不含 API Key；成功为 null）'}
         applied_at: {type: [string, 'null'], format: date-time}
         created_at: {type: string, format: date-time}
         started_at: {type: [string, 'null'], format: date-time}

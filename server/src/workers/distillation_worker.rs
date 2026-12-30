@@ -306,11 +306,29 @@ impl DistillationWorker {
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(err) => {
+                // Key-free structured diagnostics: `error_code` alone hides
+                // DNS/connect/TLS/HTTP distinctions in worker logs.
+                tracing::warn!(
+                    distillation_id = %task.id,
+                    contact_id = %task.contact_id,
+                    owner_id = %owner_id,
+                    error_code = err.code,
+                    error = %err.message,
+                    provider = ?err.provider,
+                    model = ?err.model,
+                    "persona distillation failed"
+                );
                 let attempts = if err.code == "invalid_output" {
                     self.max_attempts as i32
                 } else {
                     1
                 };
+                if err.provider.is_some() {
+                    task.provider = err.provider.clone();
+                }
+                if err.model.is_some() {
+                    task.model = err.model.clone();
+                }
                 return self
                     .fail(
                         task,

@@ -19,13 +19,32 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
 - `migrations/20261228000001_message_delete_metadata.sql`（0.1.5）：`messages.delete_kind`（`recall`/`delete`）与 `messages.deleted_by`（操作者）及索引；历史已撤回行回填 `delete_kind='recall'`
 - `migrations/20261229000001_vc_memory_source_backfill.sql`（0.1.7）：将历史 `messages.source='impersonation'` 文本消息回填为全局 `memories(source='impersonation')`（去重/截断/每联系人保留 200 条）
 - `models/`、`repos/`（`traits.rs` + `pg.rs` + `memory.rs`：生产 PostgreSQL，测试同构内存实现）
-- `services/`：auth/user/friend/conversation/message/group/moment/media/memory/virtual_contact/sync/reply/pi/pi_cli/sandbox/sandbox_docker/sandbox_proxy/sandbox_token/vc_queue/mail（Resend）/email_code（验证码/找回密码）/**ai（BYOK 加密配置 + 统一 LLM 客户端 + 智能建议 + BYOK 回复引擎）**/**ai_cards（0.1.8 建议卡片 HTML 清洗/校验/单卡替换，分支）**/**reply_media（0.1.8 AI 媒体回复/workspace_send_file → 附件，分支）**/**persona（immortal-skill 七维人格蒸馏与去抖调度）**/**workspace（持久工作区文件工具/双手）**
+- `services/`：auth/user/friend/conversation/message/group/moment/media/memory/virtual_contact/sync/reply/pi/pi_cli/sandbox/sandbox_docker/sandbox_proxy/sandbox_token/vc_queue/mail（Resend）/email_code（验证码/找回密码）/**ai（BYOK 加密配置 + 统一 LLM 客户端 + 智能建议 + BYOK 回复引擎）**/**ai_cards（0.1.10 画板式建议卡片 blocks 解析/校验/单卡替换）**/**reply_media（0.1.8 AI 媒体回复/workspace_send_file → 附件，分支）**/**persona（immortal-skill 七维人格蒸馏与去抖调度）**/**workspace（持久工作区文件工具/双手）**
 - `gateway/`：宿主 `sandbox-gateway`（`mod.rs` HTTP 端点 + `proxy.rs` 白名单正向代理）
 - `realtime/`：`RealtimeTransport`（`HubTransport` WS 开发通道；`SidecarTransport` MobileIMSDK `/internal/push` + `/internal/kick`）
 - `workers/`：`ReplyWorker`（防抖合并/串行/幂等/策略复查/退避重试/工具记忆）、`DistillationWorker`（异步人格蒸馏）、空闲沙箱回收
 - `storage/`：S3 SigV4 预签名（MinIO / S3，PUT 直传 + GET 短时签名）
 - `routes/`：OpenAPI 全部 **110 个 operation / 82 paths** 路由（含 `/users/by-rain-id/{zak_id}` 与虚拟联系人 POV/审批兼容别名；0.1.8 分支 openapi 同为 82 paths / 110 operations，仅字段扩展）+ `/healthz` `/readyz` `/metrics`
-- 基线说明：本工作树 `server/` 代码为 0.1.7（`main` `d36972a`）；上方「0.1.8」小节记录服务端分支 `455815a` 已交付能力（尚未合并到 main，客户端接入见 `app/README.md` §7）。
+- 基线说明：本工作树 `server/` 代码基于 `main` `60c9f86`（含 0.1.8 结构化建议卡片 / AI 媒体 / 群聊代发与 0.1.9 media）；0.1.10 新增画板式建议卡片 blocks 组合与人格蒸馏网络错误修复（见下节）。
+
+## 0.1.10（AI 画板式建议卡片 + 人格蒸馏网络错误修复）
+
+- **人格蒸馏 `network_error` 根因与修复**：
+  - **根因（生产验证）**：蒸馏 worker 只在 `APP_ROLE=worker` 容器运行（`api.env` `DISTILL_WORKER_ENABLED=false`、`worker.env` `DISTILL_WORKER_ENABLED=true`）；生产 `worker` 容器只接入 `zakchat_private` + `zakchat_sandbox`（均为 `internal: true` 网络），**没有接入 `zakchat_egress`**，容器内 DNS/出站全部失败（`docker exec zakchat-worker-1 curl https://api.deepseek.com` 报 `Could not resolve host`）。`reqwest` 失败被 `LlmError::Network` 统一映射为 `network_error`，导致所有蒸馏任务（auto 11 条 + manual 3 条）全部失败且 `created_at≈finished_at`（毫秒级 DNS 失败）。API 容器接入 `egress`，故 `/me/ai-config/test` 正常；回复引擎 `REPLY_ENGINE=pi` 经 `sandbox-gateway`（有 egress）故回复正常，只有蒸馏恒失败。
+  - **修复**：生产 `worker` 容器加入 `zakchat_egress` 网络（compose `worker.networks: [private, sandbox, egress]`；部署前备份 compose/env/DB）；仓库 `infra/docker-compose.yml` 的 worker 需保持 egress 接入（本分支按范围不改 infra，详见部署记录）。
+  - **错误分类与提示**：`LlmError::Network` 新增 `NetworkErrorKind`（`dns`/`connect`/`tls`/`request`/`other`），`friendly_message` 按子类给出中文提示（DNS 解析失败 / 连接失败 / TLS 握手失败 / 请求发送失败），稳定 `error_code` 仍为 `network_error`；`network_timeout`（reqwest timeout）、`invalid_api_key`（401/403 或鉴权类上游错误）、`provider_http_400`、`provider_http_error`、`rate_limited`、`invalid_response` 保持独立。
+  - **可观测性**：`DistillationView` 新增 `error_message`（按 `error_code` 映射的友好中文说明，旧数据读时派生无需迁移；成功为 `null`）；失败时保留已解析的 `provider`/`model`；`DistillationWorker` 失败日志记录 `distillation_id/contact_id/owner_id/error_code/error/provider/model`（绝不含 API Key）；`persona.rs` 每次 LLM 失败/非法输出尝试也记录告警（含 `network_kind`/`upstream_status`）。
+  - **OpenCode Go / JSON 模式**：`opencode.ai/inference/go` 归一化为 `https://opencode.ai/inference/go/v1/chat/completions`；host 为 `opencode.ai` / `*.opencode.ai` 时自动带 `x-opencode-session`（生产假 key 探针验证：带头返回 401 `Invalid credential`，不带头返回 400 `MissingSessionID`，`/go/chat/completions` 返回 404）。上游对 `response_format` 返回 HTTP 400/422 时，`LlmClient::complete` 自动去掉 JSON 模式重试一次（Prompt 已要求纯 JSON）；蒸馏 `max_tokens` 调至 1600。
+  - **部署提醒**：worker 必须能出网（egress + DNS），否则蒸馏会以 `network_error` 失败，`error_message` 提示检查 Base URL 或服务端网络出口；可用 `docker exec zakchat-worker-1 curl ...` 或生产冒烟验证。
+- **AI 智能建议「画板式」卡片（mochi 风格，`POST /api/v1/ai/suggestions`）**：
+  - `cards` schema：`[{id, layout, blocks, accent?, height?, title, body, icon?, action?, created_at}]`；`layout ∈ stack|row|grid|hero`（默认 stack）；`height` 可选卡片高度提示（dp，clamp 96–420）；`blocks` 1–12 个块（每个块可带 `align`=start|center|end、`span`=1–3、`size`=sm|md|lg 布局提示）。
+  - block 类型：`text`(role=title|subtitle|body|caption, text, align?, span?, size?)、`icon`(sf∈`SF_SYMBOL_ICONS`, size?, tone?=accent|muted)、`timeline`(items≤6: time,label,note?,icon?)、`chips`(items≤6: label,tone?)、`stat`(value,label,icon?)、`progress`(value 0–100,label?)、`button`(label, route 白名单)、`quote`(text,source?)、`divider`、`sparkline`/`bars`(values 1–16 个 0–100,label?)。
+  - 解析/校验（`services/ai_cards.rs`）：`id` 归一化去重；`blocks` ≤12；文本按 role 截断（title ≤30 / subtitle ≤40 / body ≤160 / caption ≤80）；timeline/chips ≤6；图表 values ≤16 且 clamp 0–100；progress clamp 0–100；span clamp 1–3；`icon`/`sf` 仅 `SF_SYMBOL_ICONS` 白名单（emoji/Lucide/未知丢弃；icon 块非法即丢弃，timeline/stat 的非法 icon 省略字段）；`button.route` 非白名单整块丢弃；文本剥离 HTML 标签（`<...>`）与 emoji 范围；未知块跳过；至少 1 个非 divider 块，否则卡片无效；全部非法回退旧 `items` 或安全空态；无 `html/css/script` 字段输出。
+  - 兼容：每张卡仍返回由 blocks 派生的旧摘要 `title/body/icon?/action?`（旧客户端继续渲染列表行）；输入旧 `{title,body,icon,action}` 卡片（无有效 blocks 时）自动转换为 blocks（旧卡片仍需非空 title）；`items`（≤3）、`mode=default|refresh|replace`、`replace_card_id`、`hint`/`context`、缓存 120s、限流 429、无 key 降级、per-user 串行化全部保持。
+  - Prompt：要求 3–5 张 **构图各异** 的画板卡（hero/grid/stack/row 参考构图），一卡一建议、基于真实上下文、不编造数据、禁止 HTML/CSS/JS/SVG/Markdown/emoji；replace/refresh Prompt 携带旧卡 `layout` 与 blocks 类型序列避免重复构图。
+  - **Android 0.1.10 对齐字段**：`cards[].layout`、`cards[].blocks[]`（`type` 判别；字段见上）、`blocks[].align/span/size`、`cards[].height`（dp 提示）、`cards[].accent`（沿用 `accent|accent2|neutral`）、`cards[].blocks[].sf`（与旧 `cards[].icon` 共用 `SF_SYMBOL_ICONS` 白名单）、`button.route`（沿用旧路由白名单）；旧摘要字段保留可平滑过渡。
+- **测试**：`services/ai_cards.rs` 单测（各 block 解析/派生摘要/非法 icon·route 丢弃/emoji 与 HTML 剥离/超限裁剪/legacy 卡片转换/legacy items/单卡替换/5 卡上限）；`ai_suggestions_cards_flow.rs`（画板卡生成与 blocks 断言、非法 icon·route、超限、缓存/refresh/replace、legacy 卡片与 items 兼容、降级、限流、参数校验）；`ai_byok_persona_flow.rs` 新增（connection refused→`network_error`+Connect、stall→`network_timeout`、401→`invalid_api_key`、400→`provider_http_400`、`response_format` 被拒→自动回退成功、`error_message`/`provider`/`model` 持久化且不泄露 key）。
+- **公网冒烟**：`scripts/smoke_prod_010.py`（无 key 降级、参数校验、不可达 BYOK → `network_error` 降级、健康检查）+ 部署时 worker egress 探针与临时 mock BYOK 端到端蒸馏（不触碰真实 owner key）。
 
 ## 0.1.8（AI 自由创作卡片 + AI 媒体消息 + 群聊代发 + 文案中性化）
 

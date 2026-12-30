@@ -471,10 +471,56 @@ pub struct DistillationView {
     pub model: Option<String>,
     pub attempt_count: i32,
     pub error_code: Option<String>,
+    /// Friendly key-free Chinese explanation for `error_code` (null on success).
+    /// Derived at read time so older rows get readable errors without a migration.
+    pub error_message: Option<String>,
     pub applied_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// Maps a persisted distillation `error_code` to a friendly Chinese message
+/// safe to show in clients (no keys, no internal identifiers).
+pub fn distillation_error_message(code: &str) -> String {
+    match code {
+        "ai_not_configured" => "创建者尚未配置 AI Key，无法蒸馏人格".to_string(),
+        "ai_config_secret_not_configured" => {
+            "服务端未配置 AI_CONFIG_SECRET，暂无法读取 AI Key".to_string()
+        }
+        "ai_config_unreadable" => "已保存的 AI Key 无法解密，请重新填写".to_string(),
+        "ai_config_invalid" => "AI 配置无效（provider / base_url / model）".to_string(),
+        "invalid_api_key" => {
+            "模型服务认证失败（invalid_api_key），请检查 API Key 是否正确".to_string()
+        }
+        "provider_http_400" => {
+            "模型服务拒绝请求（provider_http_400），请检查模型名称/参数/Base URL".to_string()
+        }
+        "provider_http_error" => "模型服务返回错误（provider_http_error），请稍后重试".to_string(),
+        "network_timeout" => {
+            "请求模型服务超时（network_timeout），请检查网络或稍后重试".to_string()
+        }
+        "network_error" => {
+            "无法连接到模型服务（network_error），请检查 Base URL 或服务端网络出口".to_string()
+        }
+        "rate_limited" => "模型服务请求过于频繁（rate_limited），请稍后重试".to_string(),
+        "invalid_response" => {
+            "模型服务返回了无法解析的内容（invalid_response），请稍后重试".to_string()
+        }
+        "invalid_output" => {
+            "模型返回的人格 JSON 不符合七维结构（invalid_output），已重试仍失败".to_string()
+        }
+        "insufficient_impersonation_samples" => {
+            "代发文本样本不足 3 条，无法蒸馏人格（insufficient_impersonation_samples）".to_string()
+        }
+        "no_impersonation_memories" => {
+            "没有可用于蒸馏的代发文本样本（no_impersonation_memories）".to_string()
+        }
+        "virtual_contact_deleted" => {
+            "虚拟联系人已注销，无法蒸馏（virtual_contact_deleted）".to_string()
+        }
+        other => format!("人格蒸馏失败（{other}）"),
+    }
 }
 
 impl From<&PersonaDistillation> for DistillationView {
@@ -484,6 +530,7 @@ impl From<&PersonaDistillation> for DistillationView {
             .as_deref()
             .and_then(|raw| crate::models::persona::parse_stored_persona(raw, ""))
             .map(|p| PersonaView::from(&p));
+        let error_message = d.error_code.as_deref().map(distillation_error_message);
         Self {
             id: d.id,
             contact_id: d.contact_id,
@@ -498,6 +545,7 @@ impl From<&PersonaDistillation> for DistillationView {
             model: d.model.clone(),
             attempt_count: d.attempt_count,
             error_code: d.error_code.clone(),
+            error_message,
             applied_at: d.applied_at,
             created_at: d.created_at,
             started_at: d.started_at,

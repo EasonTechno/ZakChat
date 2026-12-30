@@ -375,14 +375,14 @@ Role:    member --owner 提升--> admin --owner 撤销--> member；owner --转�
   - 卡片头像/标识一律使用 mochi 图标（`MochiLucideIcon` 承托于 `MochiListIconTile`）；不得使用文字/首字母头像、emoji 或自绘图形。
   - 每张卡片必须实现四态：加载（`MochiSkeleton`/`MochiActivityIndicator`）、空态（`MochiEmptyState` + 图标 + 文案，可带 1 个行动 `MochiButton`）、错误态（卡内重试 `MochiButton` 或 `MochiToast`）、有数据态。
   - 卡片容器 `MochiListCard`；有数据时使用 `MochiListRow` / `MochiStatRow`+`MochiStat` / `MochiBarChart` / `MochiSwitch` / `MochiExpandableText` 等 mochi 组件。
-- **卡片数据（P2 起，真实派生，零新增后端硬依赖）**：智能日程 = 今日含时间约定的消息/群公告规则提取；待处理消息 = 本地未读 + 被 @ + 好友申请；今日总结 = 本地真实统计（消息/动态/新联系人/近 7 天柱图）；智能建议 = 0.1.6 起接 `/ai/suggestions`（BYOK 生成的建议/0.1.8 自由卡片；无 key 明确空态，不造假）；智能控制 = 本地设置开关（勿扰/免打扰概览）+ 虚拟联系人状态概览 + 创建入口（入口只在面板/创建流程，不在普通文案出现专属词）。
+- **卡片数据（P2 起，真实派生，零新增后端硬依赖）**：智能日程 = 今日含时间约定的消息/群公告规则提取；待处理消息 = 本地未读 + 被 @ + 好友申请；今日总结 = 本地真实统计（消息/动态/新联系人/近 7 天柱图）；智能建议 = 0.1.6 起接 `/ai/suggestions`（BYOK 生成的建议/0.1.10 画板 blocks 卡片；无 key 明确空态，不造假）；智能控制 = 本地设置开关（勿扰/免打扰概览）+ 虚拟联系人状态概览 + 创建入口（入口只在面板/创建流程，不在普通文案出现专属词）。
 
 | # | 卡片 | 图标（`MochiLucideIcon` 建议名） | 有数据态内容 | 数据来源 | 空态文案与行动 | 点击行为 |
 |---|---|---|---|---|---|---|
 | 1 | **智能日程** | `calendar` | 今日日程/约定条目（时间、标题、来源会话） | 规则提取今日含时间约定的消息/群公告 | 「今天还没有日程」+ `MochiButton("去消息里看看")` → 切到消息 Tab | 点条目跳来源会话 |
 | 2 | **待处理消息** | `message-circle`/`inbox` | 未读会话、被 @ 消息、待处理好友申请 | 本地缓存 + `/sync/*` | 「没有待处理的消息」 | 点条目跳会话/好友申请 |
 | 3 | **今日总结** | `sparkles` | 今日收到/发出消息数、活跃会话数、新动态数（`MochiStatRow`/`MochiStat` + 近 7 天 `MochiBarChart`） | 本地缓存聚合 | 「今天还没有聊天记录」 | 展开今日摘要 |
-| 4 | **智能建议** | `lightbulb` | 基于真实上下文的建议 ≤3 条；0.1.8 服务端可返回自由创作 `cards`（HTML 片段，客户端接入后按卡片渲染） | 0.1.6 起 `/ai/suggestions`（BYOK；无 key 降级空态） | 「暂时没有建议」 | 点建议执行或跳转；可换一批/替换（0.1.8 客户端接入后） |
+| 4 | **智能建议** | `lightbulb` | 基于真实上下文的建议 ≤3 条；0.1.10 服务端返回画板式 `cards[].blocks` 块组合（text/icon/timeline/chips/stat/progress/button/quote/divider/sparkline/bars，客户端 0.1.10 用 Mochi 原生渲染） | 0.1.6 起 `/ai/suggestions`（BYOK；无 key 降级空态） | 「暂时没有建议」 | 点建议执行或跳转；可换一批/替换（0.1.10 客户端接入） |
 | 5 | **智能控制** | `sliders-horizontal` | 快捷控制：勿扰/免打扰概览、虚拟联系人概览、创建入口 | 本地设置 + `/virtual-contacts/mine` | 「还没有可控制的智能功能」 | 切换开关/跳转 |
 
 - **状态机**：每卡 `loading → (empty | data | error)`；下拉刷新重新进入 loading；无数据时保持 empty，**永不回退到演示数据**；网络失败且有缓存时展示缓存 + 顶部 `MochiNotificationHost` 提示；无缓存则 error 态可重试。
@@ -654,17 +654,17 @@ friend override 字段(非 NULL) > default policy 字段 > 代码默认值(auto_
 20. **记忆来源（0.1.7）**：创建者代发文本落库后规则写入 `memories(source='impersonation')`（全局按 `contact_id`、`content_hash` 去重、超长切块、每来源保留最近 200 条，无 BYOK key 也落记忆）；`AI 回复`/`memory_save` 写 `source='ai'`；手动新增 `source='manual'`；`GET/POST/DELETE .../memories` 返回并支持按来源筛选/清空；回复 prompt 注入带来源标注；蒸馏只读 `impersonation`，绝不读 `ai`/`manual`（对应 `vc_memory_sources_flow.rs`）。
 21. **AI 媒体消息（0.1.8，OD-07）**：虚拟联系人 AI 回复支持 `content_type=image|file`（`source='ai'`、`sender_id=虚拟联系人`、附件结构与普通图片/文件完全一致、稳定可下载）；来源为工作区 `workspace_send_file` 或 BYOK 结构化输出 `{"text":"...","attachments":[{"path":"...","caption":"..."}]}`（最多 9 个）；越界/非法路径忽略只发文本；客户端渲染无 AI 专属标识/样式（对应 `vc_media_flow.rs`、`services/reply_media.rs`）。
 22. **群聊代发（0.1.8）**：`POST /virtual-contacts/{contact_id}/impersonate` 支持群会话与 text/image/file；创建者与虚拟联系人均须为群活跃成员（否则 403 `not_in_conversation`）；`group_id` 正确、群成员可见并可下载；非创建者 403 `not_virtual_owner`；直连 POV 仍可用（对应 `impersonation_group_media_flow.rs`）。
-23. **智能建议自由卡片（0.1.8）**：`POST /ai/suggestions` 保留旧 `items`（≤3）并新增 `cards:[{id,html,height?}]`（3–5 张、自包含 HTML ≤12KB、内联 CSS/JS、无外部资源/iframe/外链、可用 `--zk-*` CSS 变量）；`mode=default|refresh|replace` + `replace_card_id`/`hint`；服务端白名单清洗/校验（`services/ai_cards.rs`）；无 key/失败明确降级 `cards:[]`+`items:[]` 不造假；每用户限流 429 `rate_limited` + `Retry-After`（对应 `ai_suggestions_cards_flow.rs`）。
+23. **智能建议画板式卡片（0.1.10；取代 0.1.8 HTML 卡片）**：`POST /ai/suggestions` 保留旧 `items`（≤3）并返回 `cards:[{id,layout,blocks,accent?,height?,title,body,icon?,action?,created_at}]`（3–5 张、一卡一建议、构图各异；blocks 1–12 个：text/icon/timeline/chips/stat/progress/button/quote/divider/sparkline/bars，块可带 align/span/size；无 HTML/CSS/JS/emoji，内容由服务端校验/裁剪，icon 仅 SF Symbols 白名单，button route 仅白名单；旧 `{title,body,icon,action}` 卡片输入自动转 blocks，每卡保留派生摘要字段）；`mode=default|refresh|replace` + `replace_card_id`/`hint`；无 key/失败明确降级 `cards:[]`+`items:[]` 不造假；每用户限流 429 `rate_limited` + `Retry-After`（对应 `ai_suggestions_cards_flow.rs`、`services/ai_cards.rs`）。
 
-### 9.13 AI 能力与配置（BYOK / 七维人格 / 记忆来源 / 智能建议 / AI 媒体，0.1.3–0.1.8 回写）
+### 9.13 AI 能力与配置（BYOK / 七维人格 / 记忆来源 / 智能建议 / AI 媒体，0.1.3–0.1.10 回写）
 
 - **BYOK（0.1.3，0.1.7 修复）**：`user_ai_settings` 保存用户级 Provider/Base URL/模型/Key（Key 以 AES-256-GCM 密文存储，`AI_CONFIG_SECRET≥32` 主密钥；接口只返回掩码/`api_key_last4`）。接口：`GET/PUT/DELETE /api/v1/me/ai-config`、`POST /api/v1/me/ai-config/test`。Provider：OpenAI / Anthropic / DeepSeek / OpenRouter / OpenCode Go / 自定义；`base_url` 归一化（补/保留版本段、去 `/chat/completions` 等）；OpenCode Go 自动补 `/v1` 并带 `x-opencode-session`。测试/生成错误语义：`invalid_api_key`、`provider_http_400`、`provider_http_error`、`network_timeout`、`network_error`、`rate_limited`、`invalid_response`、`ai_config_invalid`、`ai_config_unreadable`、`ai_config_secret_not_configured`；不泄露 Key。无 BYOK/失败明确降级，不造假。
-- **智能建议（0.1.6 items → 0.1.8 自由卡片）**：`POST /api/v1/ai/suggestions` 收集当前用户真实上下文（未读/申请/好友/动态/虚拟联系人/时间；不泄露会话/用户 ID）生成；0.1.8 响应 `cards:[{id,html,height?}]`（3–5 张自包含 HTML，内联 CSS/JS，无外部资源/iframe/外链；`--zk-*` 主题变量；≤12KB）并保留 `items`（≤3）；`mode=default|refresh|replace` + `replace_card_id` + `hint`；服务端 `services/ai_cards.rs` 白名单清洗/校验；无 key/失败 `degraded:true, cards:[], items:[]`；每用户限流 `AI_SUGGESTIONS_RATE_LIMIT_PER_MIN`（默认 10/60s，缓存命中不计）→ 429 `rate_limited` + `Retry-After`。
-- **immortal-skill 七维人格蒸馏（0.1.3）**：维度 `closeness/initiative/stability/expressiveness/humor/boundaries/routine`（0..1）+ `quirks/catchphrases/topics/summary`，标签与版本 `immortal-skill-7d-v1`；仅读创建者 `source='impersonation' AND actor_id=owner AND content_type='text' AND deleted_at IS NULL` 文本样本（绝不读 `ai` 与 `manual`）；样本 <3 → 422 `insufficient_impersonation_samples`；异步任务 `pending→running→succeeded/failed`，`preview`/`apply`，新代发消息 15s 去抖自动重蒸馏并 apply；无 key/失败显式失败并保留旧人格；`distilled_persona` 注入下一轮 Run。
+- **智能建议（0.1.6 items → 0.1.8 结构化卡片 → 0.1.10 画板式 blocks）**：`POST /api/v1/ai/suggestions` 收集当前用户真实上下文（未读/申请/好友/动态/虚拟联系人/时间；不泄露会话/用户 ID）生成；0.1.10 响应 `cards:[{id,layout,blocks,accent?,height?,title,body,icon?,action?,created_at}]`（`layout∈stack|row|grid|hero`；`blocks` 1–12 个，类型 text/icon/timeline/chips/stat/progress/button/quote/divider/sparkline/bars，可带 align/span/size；文本/数组超限裁剪、非法块丢弃；icon 仅 `SF_SYMBOL_ICONS` 白名单；无 HTML/CSS/JS/emoji）并保留 `items`（≤3）与派生摘要字段；`mode=default|refresh|replace` + `replace_card_id` + `hint`；`services/ai_cards.rs` 解析/校验；无 key/失败 `degraded:true, cards:[], items:[]`；每用户限流 `AI_SUGGESTIONS_RATE_LIMIT_PER_MIN`（默认 10/60s，缓存命中不计）→ 429 `rate_limited` + `Retry-After`。
+- **immortal-skill 七维人格蒸馏（0.1.3）**：维度 `closeness/initiative/stability/expressiveness/humor/boundaries/routine`（0..1）+ `quirks/catchphrases/topics/summary`，标签与版本 `immortal-skill-7d-v1`；仅读创建者 `source='impersonation' AND actor_id=owner AND content_type='text' AND deleted_at IS NULL` 文本样本（绝不读 `ai` 与 `manual`）；样本 <3 → 422 `insufficient_impersonation_samples`；异步任务 `pending→running→succeeded/failed`，`preview`/`apply`，新代发消息 15s 去抖自动重蒸馏并 apply；无 key/失败显式失败并保留旧人格；`distilled_persona` 注入下一轮 Run。0.1.10 修复：蒸馏 worker 必须有外网出口（生产 worker 容器缺 egress 曾导致 DNS/连接失败恒报 `network_error`）；错误细分（DNS/TLS/连接/超时/鉴权/HTTP）+ `error_message` + 失败时保留 `provider`/`model` + worker 结构化告警日志 + `response_format` 被拒自动回退。
 - **记忆来源（0.1.7）**：`memory.source ∈ {manual, impersonation, ai}`；代发文本落库后写 `impersonation` 全局记忆（按 contact_id、去重/切块/每来源 200 条，无 key 也写）；AI 回复/`memory_save` 写 `ai`；手动 `manual`；prompt 注入带来源标注；`memory_search` 返回 source；记忆接口按来源筛选/清空（非创建者 403）。
 - **AI 媒体消息（0.1.8 服务端，OD-07）**：AI 回复支持 `content_type=image|file`；来源为沙箱工作区 `workspace_send_file` 工具或 BYOK/结构化输出 `{"text":"...","attachments":[{"path":"...","caption":"..."}]}`（最多 9 个；非法/越界忽略仅发文本）；`services/reply_media.rs` 读取工作区文件→内部端点写入对象存储→创建 `uploader_id=虚拟联系人` 附件；`ReplyWorker` 以 `client_msg_id=run_id` 落库并拆分为图片/文件消息；附件复用稳定内容 URL 与会话成员鉴权；消息 DTO 无新增字段（`content_type/source/sender_id/attachments` 与普通图片/文件一致）。
 - **沙箱/双手**：见 §9.7（持久工作区 + `workspace_*` + owner workspace API + `workspace_send_file`）。
-- **客户端**：AI 设置页（Provider 预设/Base URL/模型/Key 掩码/测试/删除；0.1.7 页脚含「虚拟联系人」待 WP-5 修复）、主页智能建议卡、面板人格/记忆/日志（0.1.8 `cards` 渲染与 AI 媒体气泡由 WP-2/5 接入）。
+- **客户端**：AI 设置页（Provider 预设/Base URL/模型/Key 掩码/测试/删除；0.1.7 页脚含「虚拟联系人」待 WP-5 修复）、主页智能建议卡、面板人格/记忆/日志（0.1.10 画板式 `cards[].blocks` 渲染与 AI 媒体气泡由客户端 0.1.10 接入）。
 
 ## 10. 控制面板（创建者 App 内；0.1.7 实现回写）
 
@@ -781,16 +781,16 @@ friend override 字段(非 NULL) > default policy 字段 > 代码默认值(auto_
 2. **删除 Elite 门槛（0.1.2）**：`users.is_elite` 字段保留兼容，但不再作为创建虚拟联系人或任何其他操作的权限门槛；移除 `elite_required` 错误与提示。
 3. **虚拟联系人好友申请（0.1.2）**：不再默认自动通过；好友申请默认 `pending`，由创建者在面板/审批接口通过或拒绝；默认策略新增 `auto_accept_friends`（默认 false），开启后自动通过。创建者拥有虚拟联系人 POV 接口（好友/会话/好友申请）并可代其发起申请/私聊/代发。
 
-### 14.1.2 0.1.3–0.1.8 已落地能力（回写，2026-12-29）
+### 14.1.2 0.1.3–0.1.10 已落地能力（回写）
 
 1. **用户级 BYOK（0.1.3）**：`user_ai_settings` 表（API Key AES-256-GCM 加密，`AI_CONFIG_SECRET≥32` 主密钥）；`GET/PUT/DELETE /me/ai-config`、`POST /me/ai-config/test`（仅本人、Key 掩码、错误语义明确不泄露 Key）；支持 OpenAI/Anthropic/DeepSeek/OpenRouter/OpenCode Go/自定义 Provider；`base_url` 归一化与 OpenCode Go 会话头（0.1.7）；智能建议 + 虚拟联系人回复/蒸馏共用创建者 Key（Key 不进入沙箱/Pi）。
-2. **智能建议（0.1.6 items → 0.1.8 自由卡片）**：`POST /ai/suggestions` 收集真实上下文由 BYOK 生成；0.1.8 新增 `cards:[{id,html,height?}]`（3–5 张自包含 HTML、服务端 `ai_cards.rs` 白名单清洗/校验）、`mode=default|refresh|replace`、单卡替换、无 key/失败明确降级不造假、每用户限流 429；保留旧 `items` 兼容（详见 §9.13/§9.12 #23）。
+2. **智能建议（0.1.6 items → 0.1.8 结构化卡片 → 0.1.10 画板 blocks）**：`POST /ai/suggestions` 收集真实上下文由 BYOK 生成；0.1.10 新增画板式 `cards:[{id,layout,blocks,...}]`（blocks 1–12；text/icon/timeline/chips/stat/progress/button/quote/divider/sparkline/bars；服务端 `services/ai_cards.rs` 校验/裁剪、无 HTML/CSS/JS/emoji）、`mode=default|refresh|replace`、单卡替换、无 key/失败明确降级不造假、每用户限流 429；保留旧 `items` 兼容（详见 §9.13/§9.12 #23）。
 3. **immortal-skill 七维人格蒸馏（0.1.3）**：维度固定 `closeness/initiative/stability/expressiveness/humor/boundaries/routine`（0..1）+ `quirks/catchphrases/topics/summary`，来源版本 `immortal-skill-7d-v1`；仅读创建者 `source='impersonation' AND actor_id=owner AND content_type='text'` 消息（绝不读 `ai`/`manual`）；样本 <3 → 422；异步 `DistillationWorker`（preview/apply）+ 15s 去抖自动重蒸馏并 apply；无 Key/失败保留旧人格。
 4. **记忆来源区分（0.1.7）**：`memories.source ∈ {manual, impersonation, ai}`；代发文本自动落 `impersonation`（全局按 contact_id、去重/切块/每来源 200 条、无 key 也写）；AI 回复/`memory_save` 写 `ai`；手动 `manual`；回复 prompt 标注来源；蒸馏只读 impersonation；记忆接口支持按来源筛选/清空。
 5. **沙箱双手/持久工作区（0.1.3–0.1.8）**：每联系人宿主目录 `{WORKSPACE_ROOT}/{contact_id}` 绑定 `/workspace`；宿主 `services/workspace.rs` 文件工具 + 面板/接口 `workspace` 列表/下载/软删；`allowTools=false` 仅保留 `memory_search`+`reply` 且网关 403 `tool_not_allowed`；0.1.8 `workspace_send_file` 支持 AI 回复把工作区文件发成图片/文件消息。
 6. **软件内更新（0.1.5 服务端 + 0.1.6 客户端）**：`GET /api/v1/app/latest`（匿名，ETag/304）+ 客户端下载/SHA-256 校验/安装权限/检查更新（§8.5）。
 7. **G1 图片编辑移除（0.1.6）**：见 §8.3；当前无 editor 路由/源码/Canvas 豁免，是否恢复 OD-02。
-8. **0.1.8 服务端（分支 `455815a`，未进 main）**：AI 自由卡片、AI 媒体消息（`workspace_send_file`/`reply_media.rs`）、群聊代发（创建者须在群）、文案中性化（系统消息/错误不含「虚拟联系人」）；测试 `ai_suggestions_cards_flow.rs`、`vc_media_flow.rs`、`impersonation_group_media_flow.rs`、`smoke_prod_018.py`。
+8. **0.1.8/0.1.10 服务端**：0.1.8 AI 媒体消息（`workspace_send_file`/`reply_media.rs`）、群聊代发（创建者须在群）、文案中性化（系统消息/错误不含「虚拟联系人」）；0.1.10 画板式建议卡片 blocks（取代 0.1.8 HTML 卡片）与人格蒸馏 `network_error` 修复（worker 容器须接入 egress 网络；错误细分/`error_message`/`response_format` 自动回退）；测试 `ai_suggestions_cards_flow.rs`、`ai_byok_persona_flow.rs`、`vc_media_flow.rs`、`impersonation_group_media_flow.rs`、`smoke_prod_010.py`。
 
 ### 14.2 仍待 owner 确认（保持待定）
 

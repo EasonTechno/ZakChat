@@ -19,6 +19,7 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
 - `migrations/20261228000001_message_delete_metadata.sql`（0.1.5）：`messages.delete_kind`（`recall`/`delete`）与 `messages.deleted_by`（操作者）及索引；历史已撤回行回填 `delete_kind='recall'`
 - `migrations/20261229000001_vc_memory_source_backfill.sql`（0.1.7）：将历史 `messages.source='impersonation'` 文本消息回填为全局 `memories(source='impersonation')`（去重/截断/每联系人保留 200 条）
 - `migrations/20261230000001_media_security.sql`（0.1.9）：历史已 tombstone 消息关联附件失效回填（幂等）；`attachments(status, created_at)` 索引供孤儿/过期 pending 清理 worker 使用
+- `migrations/20261230000002_vc_auto_distill.sql`（0.1.11）：`virtual_contact_policies.auto_distill boolean`（仅 default 必填，旧数据回填 `false`）与 CHECK 约束更新
 - `models/`、`repos/`（`traits.rs` + `pg.rs` + `memory.rs`：生产 PostgreSQL，测试同构内存实现）
 - `services/`：auth/user/friend/conversation/message/group/moment/media/memory/virtual_contact/sync/reply/pi/pi_cli/sandbox/sandbox_docker/sandbox_proxy/sandbox_token/vc_queue/mail（Resend）/email_code（验证码/找回密码）/**ai（BYOK 加密配置 + 统一 LLM 客户端 + 智能建议 + BYOK 回复引擎）**/**ai_cards（0.1.10 画板式建议卡片 blocks 解析/校验/单卡替换）**/**reply_media（0.1.8 AI 媒体回复/workspace_send_file → 附件，分支）**/**persona（immortal-skill 七维人格蒸馏与去抖调度）**/**workspace（持久工作区文件工具/双手）**
 - `gateway/`：宿主 `sandbox-gateway`（`mod.rs` HTTP 端点 + `proxy.rs` 白名单正向代理）
@@ -27,6 +28,14 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
 - `storage/`：S3 SigV4 预签名（MinIO / S3，PUT 直传 + GET 短时签名）
 - `routes/`：OpenAPI 全部 **110 个 operation / 82 paths** 路由（含 `/users/by-rain-id/{zak_id}` 与虚拟联系人 POV/审批兼容别名；0.1.8 分支 openapi 同为 82 paths / 110 operations，仅字段扩展）+ `/healthz` `/readyz` `/metrics`
 - 基线说明：本工作树 `server/` 代码基于 `main` `60c9f86`（含 0.1.8 结构化建议卡片 / AI 媒体 / 群聊代发与 0.1.9 media）；0.1.10 新增画板式建议卡片 blocks 组合与人格蒸馏网络错误修复（见下节）。
+
+## 0.1.11（人格自动蒸馏开关 `auto_distill`，默认关闭）
+
+- **开关与契约**：默认策略 `virtual_contact_policies.auto_distill`（boolean，默认 `false`；`migrations/20261230000002_vc_auto_distill.sql` 加列，旧 default 行回填 `false`，`vc_policies_default_values` / `vc_policies_friend_shape` 约束更新）。随 `GET /api/v1/virtual-contacts/{id}/policies` 的 `default.auto_distill` 与 `PUT /api/v1/virtual-contacts/{id}/policies/default`（`PolicyValues` 新字段，旧客户端省略按 `false`；创建虚拟联系人 `policy` 也可指定）读写；仅创建者（非创建者 403 `not_virtual_owner`）；`PUT .../policies/friends/{uid}` 仍只覆盖 `auto_reply`/`allow_tools`。
+- **触发逻辑**：仅当默认策略 `auto_distill=true` 时，新 `user`/`impersonation` 文本消息落库后 `schedule_auto_distill_for_message` 才 upsert `vc_persona_distill_jobs`（15s 去抖、自动 `mode=apply`）；`false` 时直接跳过（不创建 job、不消耗模型 token）。关闭开关时 `put_default_policy` 删除该联系人待执行去抖 job，`DistillationWorker::process_due_jobs` 消费前再次校验 `auto_distill`（残留/并发 job 也不会触发）。
+- **不受影响**：手动 `POST /virtual-contacts/{id}/persona/distillations` 始终可用（preview/apply/force，不检查开关）；impersonation/ai 记忆规则写入照常；自动回复/触发器（`auto_reply`/`allow_tools`）与 BYOK 回复引擎照常；样本不足/无 key/失败语义不变。
+- **测试**：`ai_byok_persona_flow.rs` 新增 `auto_distill_policy_default_off_manual_always_and_opt_in`（默认 false 不建 job 但 impersonation 记忆仍写 3 条；手动蒸馏成功；开启后去抖合并自动成功并 apply；关闭后撤销待执行 job + worker 二次检查跳过手工残留 job；非 owner GET/PUT 403）；原 `auto_distill_debounces_coalesces_...` 显式开启开关；`virtual_contacts_flow.rs` 默认策略 JSON 断言补 `auto_distill:false`。
+- **公网冒烟**：`scripts/smoke_prod_011.py`（默认策略 false 且无自动蒸馏行；手动蒸馏可入队；开启后产生 `trigger_source=auto` 的自动蒸馏行；非 owner 403；impersonation 记忆仍写入；清理零残留）。
 
 ## 0.1.10（AI 画板式建议卡片 + 人格蒸馏网络错误修复）
 

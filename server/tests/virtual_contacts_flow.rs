@@ -50,7 +50,7 @@ async fn owner_control_plane_crud_and_permission_matrix() {
     assert_eq!(created.body["is_owner"], true);
     assert_eq!(
         created.body["policy"],
-        json!({"auto_reply": true, "allow_tools": false, "auto_accept_friends": false})
+        json!({"auto_reply": true, "allow_tools": false, "auto_accept_friends": false, "auto_distill": false})
     );
     assert_eq!(created.body["distilling"], false);
 
@@ -355,7 +355,7 @@ async fn policies_inheritance_and_trigger_decisions() {
     assert_eq!(initial.body["contact_id"], contact_id);
     assert_eq!(
         initial.body["default"],
-        json!({"auto_reply": true, "allow_tools": true, "auto_accept_friends": false})
+        json!({"auto_reply": true, "allow_tools": true, "auto_accept_friends": false, "auto_distill": false})
     );
     assert!(initial.body["overrides"].as_array().unwrap().is_empty());
 
@@ -411,7 +411,7 @@ async fn policies_inheritance_and_trigger_decisions() {
     assert_eq!(set_default.status, StatusCode::OK, "{}", set_default.body);
     assert_eq!(
         set_default.body["default"],
-        json!({"auto_reply": false, "allow_tools": false, "auto_accept_friends": false})
+        json!({"auto_reply": false, "allow_tools": false, "auto_accept_friends": false, "auto_distill": false})
     );
 
     // Per-friend override: only auto_reply overridden (true); allow_tools inherits false.

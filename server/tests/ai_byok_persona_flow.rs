@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use zakchat_server::config::Config;
 use zakchat_server::models::message::{MessageContentType, MessageSource};
+use zakchat_server::models::virtual_contact::PersonaDistillJob;
 use zakchat_server::services::ai::{
     decrypt_api_key, AiProvider, ChatMessage, LlmRequest, NetworkErrorKind, ResolvedAiConfig,
 };
@@ -1200,6 +1201,27 @@ async fn auto_distill_debounces_coalesces_and_injects_persona_into_reply_prompt(
     .await;
     assert_eq!(cfg.status, StatusCode::OK, "{}", cfg.body);
 
+    // Automatic re-distillation is opt-in: enable auto_distill on the default policy.
+    let enabled = app
+        .put(
+            &format!("{base}/policies/default"),
+            Some(&owner.token),
+            json!({
+                "auto_reply": true,
+                "allow_tools": true,
+                "auto_accept_friends": false,
+                "auto_distill": true
+            }),
+        )
+        .await;
+    assert_eq!(enabled.status, StatusCode::OK, "{}", enabled.body);
+    assert_eq!(enabled.body["default"]["auto_distill"], true);
+    assert_eq!(
+        mock.requests().len(),
+        0,
+        "policy update must not call the model"
+    );
+
     // Burst of 3 impersonation messages -> one debounced job (coalesced).
     for text in ["我喜欢乌龙茶", "嗯嗯", "好呀"] {
         let res = impersonate_text(&app, &owner, &contact_id, &owner_conv, text).await;
@@ -1611,4 +1633,239 @@ async fn distillation_timeout_maps_to_network_timeout_and_json_mode_fallback_wor
         Some("Bearer sk-json-key-1234")
     );
     assert!(!reqs[1].all_text().contains("sk-json-key-1234"));
+}
+
+#[tokio::test]
+async fn auto_distill_policy_default_off_manual_always_and_opt_in() {
+    let persona = dirty_persona_text("自动蒸馏开关测试人格");
+    let mock = MockLlm::start(vec![
+        MockLlmResponse::openai_text(&persona),
+        MockLlmResponse::openai_text(&persona),
+    ])
+    .await;
+    let mut config = Config::for_tests();
+    config.distill_debounce_ms = 10_000;
+    let app = test_app_with_runtime(config).await;
+    let owner = user(&app, "optin_owner_01", "Owner").await;
+    let stranger = user(&app, "optin_stranger_01", "Stranger").await;
+    let contact_id = create_virtual(&app, &owner, "Mochi").await;
+    let contact_uuid = Uuid::parse_str(&contact_id).unwrap();
+    let base = format!("/api/v1/virtual-contacts/{contact_id}");
+    let (owner_conv, _) = start_direct(&app, &owner, &contact_id).await;
+
+    // Default policy: auto_distill=false (old data / legacy clients omit field).
+    let policies = app
+        .get(&format!("{base}/policies"), Some(&owner.token))
+        .await;
+    assert_eq!(policies.status, StatusCode::OK, "{}", policies.body);
+    assert_eq!(policies.body["default"]["auto_distill"], false);
+    assert_eq!(policies.body["default"]["auto_reply"], true);
+    // Only the creator may read or update policies.
+    assert_error(
+        &app.get(&format!("{base}/policies"), Some(&stranger.token))
+            .await,
+        StatusCode::FORBIDDEN,
+        "not_virtual_owner",
+    );
+    assert_error(
+        &app.put(
+            &format!("{base}/policies/default"),
+            Some(&stranger.token),
+            json!({
+                "auto_reply": true,
+                "allow_tools": true,
+                "auto_accept_friends": false,
+                "auto_distill": true
+            }),
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        "not_virtual_owner",
+    );
+    // Legacy payload without auto_distill defaults to false.
+    let legacy_update = app
+        .put(
+            &format!("{base}/policies/default"),
+            Some(&owner.token),
+            json!({"auto_reply": true, "allow_tools": true}),
+        )
+        .await;
+    assert_eq!(
+        legacy_update.status,
+        StatusCode::OK,
+        "{}",
+        legacy_update.body
+    );
+    assert_eq!(legacy_update.body["default"]["auto_distill"], false);
+
+    // auto_distill=false: 3 impersonation samples still write memories, but no
+    // auto job/distillation is created even after the debounce window.
+    for text in ["开关样本一", "开关样本二", "开关样本三"] {
+        let res = impersonate_text(&app, &owner, &contact_id, &owner_conv, text).await;
+        assert_eq!(res.status, StatusCode::CREATED, "{}", res.body);
+    }
+    let memories = app
+        .get(
+            &format!("{base}/memories?source=impersonation"),
+            Some(&owner.token),
+        )
+        .await;
+    assert_eq!(memories.status, StatusCode::OK, "{}", memories.body);
+    assert_eq!(memories.arr("items").len(), 3, "{}", memories.body);
+    let worker = DistillationWorker::new(app.state.clone());
+    assert_eq!(
+        worker
+            .run_once_at(Utc::now() + chrono::Duration::seconds(60))
+            .await
+            .unwrap(),
+        0,
+        "auto_distill=false must not enqueue/create auto distillation"
+    );
+    let listed = app
+        .get(&format!("{base}/persona/distillations"), Some(&owner.token))
+        .await;
+    assert!(listed.arr("items").is_empty(), "{}", listed.body);
+
+    // Manual trigger always works while auto_distill=false.
+    let cfg = configure_byok(
+        &app,
+        &owner.token,
+        &mock.base_url,
+        "openai",
+        "mock-model",
+        "sk-optin-owner-key-6666",
+    )
+    .await;
+    assert_eq!(cfg.status, StatusCode::OK, "{}", cfg.body);
+    let manual = app
+        .post(
+            &format!("{base}/persona/distillations"),
+            Some(&owner.token),
+            Some(json!({"mode": "preview"})),
+        )
+        .await;
+    assert_eq!(manual.status, StatusCode::ACCEPTED, "{}", manual.body);
+    let manual_id = manual.id().to_string();
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    let manual_done = app
+        .get(
+            &format!("{base}/persona/distillations/{manual_id}"),
+            Some(&owner.token),
+        )
+        .await;
+    assert_eq!(
+        manual_done.body["status"], "succeeded",
+        "{}",
+        manual_done.body
+    );
+    assert_eq!(manual_done.body["trigger_source"], "manual");
+    assert_eq!(
+        manual_done.body["persona"]["summary"],
+        "自动蒸馏开关测试人格"
+    );
+    assert_eq!(mock.requests().len(), 1);
+
+    // Turn the switch on -> new message schedules one debounced auto job.
+    let enabled = app
+        .put(
+            &format!("{base}/policies/default"),
+            Some(&owner.token),
+            json!({
+                "auto_reply": true,
+                "allow_tools": true,
+                "auto_accept_friends": false,
+                "auto_distill": true
+            }),
+        )
+        .await;
+    assert_eq!(enabled.status, StatusCode::OK, "{}", enabled.body);
+    assert_eq!(enabled.body["default"]["auto_distill"], true);
+    let after = impersonate_text(&app, &owner, &contact_id, &owner_conv, "开关样本四").await;
+    assert_eq!(after.status, StatusCode::CREATED, "{}", after.body);
+    // Before debounce window: nothing.
+    assert_eq!(worker.run_once_at(Utc::now()).await.unwrap(), 0);
+    assert_eq!(mock.requests().len(), 1);
+    // After window: auto distillation created + applied.
+    let due = Utc::now() + chrono::Duration::seconds(20);
+    assert_eq!(worker.run_once_at(due).await.unwrap(), 1);
+    let listed = app
+        .get(&format!("{base}/persona/distillations"), Some(&owner.token))
+        .await;
+    let items = listed.arr("items");
+    assert_eq!(items.len(), 2, "{}", listed.body);
+    let auto_item = items
+        .iter()
+        .find(|item| item["trigger_source"].as_str() == Some("auto"))
+        .cloned()
+        .expect("auto distillation row");
+    assert_eq!(auto_item["status"], "succeeded", "{auto_item:#?}");
+    assert_eq!(auto_item["mode"], "apply");
+    assert_eq!(mock.requests().len(), 2);
+
+    // Turning the switch off cancels pending debounced jobs and stops new ones.
+    let pending = impersonate_text(&app, &owner, &contact_id, &owner_conv, "开关样本五").await;
+    assert_eq!(pending.status, StatusCode::CREATED, "{}", pending.body);
+    let disabled = app
+        .put(
+            &format!("{base}/policies/default"),
+            Some(&owner.token),
+            json!({
+                "auto_reply": true,
+                "allow_tools": true,
+                "auto_accept_friends": false,
+                "auto_distill": false
+            }),
+        )
+        .await;
+    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.body);
+    assert_eq!(disabled.body["default"]["auto_distill"], false);
+    assert_eq!(
+        worker
+            .run_once_at(Utc::now() + chrono::Duration::seconds(60))
+            .await
+            .unwrap(),
+        0,
+        "pending auto job must be cancelled when switch turns off"
+    );
+    assert_eq!(mock.requests().len(), 2);
+    let listed = app
+        .get(&format!("{base}/persona/distillations"), Some(&owner.token))
+        .await;
+    assert_eq!(listed.arr("items").len(), 2);
+
+    // Defense in depth: even a queued job left in the repo is skipped by the
+    // worker while auto_distill=false.
+    app.state
+        .repos
+        .virtual_contacts
+        .upsert_distill_job(PersonaDistillJob {
+            contact_id: contact_uuid,
+            owner_id: Uuid::parse_str(&owner.id).unwrap(),
+            due_at: Utc::now() + chrono::Duration::seconds(1),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        worker
+            .run_once_at(Utc::now() + chrono::Duration::seconds(30))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(mock.requests().len(), 2);
+    // Memory rules are independent of auto_distill (impersonation memories kept).
+    let memories_after = app
+        .get(
+            &format!("{base}/memories?source=impersonation"),
+            Some(&owner.token),
+        )
+        .await;
+    assert_eq!(
+        memories_after.arr("items").len(),
+        5,
+        "{}",
+        memories_after.body
+    );
 }

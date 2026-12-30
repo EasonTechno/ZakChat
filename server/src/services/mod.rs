@@ -47,6 +47,9 @@ use crate::state::AppState;
 pub const DEFAULT_AUTO_REPLY: bool = true;
 pub const DEFAULT_ALLOW_TOOLS: bool = true;
 pub const DEFAULT_AUTO_ACCEPT_FRIENDS: bool = false;
+/// Automatic debounced persona re-distillation is opt-in (default false) so
+/// messages never spend model tokens unless the owner turns it on.
+pub const DEFAULT_AUTO_DISTILL: bool = false;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedPolicy {
@@ -113,6 +116,9 @@ pub fn default_policy_values(policies: &[VirtualContactPolicy]) -> PolicyValues 
         auto_accept_friends: row
             .and_then(|p| p.auto_accept_friends)
             .unwrap_or(DEFAULT_AUTO_ACCEPT_FRIENDS),
+        auto_distill: row
+            .and_then(|p| p.auto_distill)
+            .unwrap_or(DEFAULT_AUTO_DISTILL),
     }
 }
 
@@ -327,6 +333,7 @@ mod tests {
             auto_reply,
             allow_tools,
             auto_accept_friends: None,
+            auto_distill: None,
             updated_by: None,
             created_at: now,
             updated_at: now,

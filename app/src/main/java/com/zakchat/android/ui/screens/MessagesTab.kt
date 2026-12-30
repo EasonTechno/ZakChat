@@ -38,7 +38,7 @@ import ui.feice.mochi.basic.rememberMochiSheetState
 import ui.feice.mochi.effect.glass.LocalMochiBackdrop
 import ui.feice.mochi.effect.glass.mochiBackdropSource
 import ui.feice.mochi.effect.glass.rememberMochiBackdrop
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiIndexBar
 import ui.feice.mochi.navigation.MochiLazyCompactTitleScaffold
 
@@ -209,7 +209,7 @@ fun MessagesTab(page: Int, onPageChange: (Int) -> Unit) {
                     .align(Alignment.BottomEnd)
                     .padding(end = 24.dp, bottom = fabBottomPadding),
             ) {
-                MochiLucideIcon(
+                SfIcon(
                     if (safePage == 0) "square-pen" else "user-round-plus",
                     contentDescription = if (safePage == 0) "发起聊天" else "添加好友",
                 )

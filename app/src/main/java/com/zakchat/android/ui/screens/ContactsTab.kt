@@ -25,7 +25,7 @@ import ui.feice.mochi.basic.MochiEditMenuItem
 import ui.feice.mochi.basic.MochiEmptyState
 import ui.feice.mochi.basic.Text
 import ui.feice.mochi.basic.mochiEditMenu
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListButton
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.mochiListSection
@@ -97,7 +97,7 @@ fun LazyListScope.contactsListItems(
             MochiListRow(
                 title = "新的朋友",
                 subtitle = if (requestsCount == 0) "暂无好友申请" else if (pendingCount > 0) "$pendingCount 条待处理申请" else "共 $requestsCount 条申请",
-                leading = { MochiLucideIcon("user-round-plus") },
+                leading = { SfIcon("user-round-plus") },
                 trailing = if (pendingCount > 0) {
                     { MochiBadge(text = pendingCount.coerceAtMost(99).toString()) }
                 } else {
@@ -152,7 +152,7 @@ fun LazyListScope.contactsListItems(
             MochiEmptyState(
                 title = "还没有好友",
                 message = "添加好友后可以发起聊天或创建群聊。",
-                icon = { MochiLucideIcon("users-round", size = 48.dp) },
+                icon = { SfIcon("users-round", size = 48.dp) },
                 action = {
                     MochiButton(onClick = { nav.push(Routes.CONTACT_REQUESTS) }) {
                         Text("添加好友")
@@ -165,7 +165,7 @@ fun LazyListScope.contactsListItems(
             MochiEmptyState(
                 title = "没有匹配的好友",
                 message = "换个关键词试试。",
-                icon = { MochiLucideIcon("search", size = 48.dp) },
+                icon = { SfIcon("search", size = 48.dp) },
             )
         }
     } else {
@@ -181,7 +181,7 @@ fun LazyListScope.contactsListItems(
                             persistentListOf(
                                 MochiEditMenuItem(
                                     label = "发消息",
-                                    icon = { tint -> MochiLucideIcon("message-circle", tint = tint, size = 18.dp) },
+                                    icon = { tint -> SfIcon("message-circle", tint = tint, size = 18.dp) },
                                 ) {
                                     scope.launch {
                                         runCatching {
@@ -201,7 +201,7 @@ fun LazyListScope.contactsListItems(
                                 MochiEditMenuItem(
                                     label = "删除",
                                     destructive = true,
-                                    icon = { tint -> MochiLucideIcon("trash-2", tint = tint, size = 18.dp) },
+                                    icon = { tint -> SfIcon("trash-2", tint = tint, size = 18.dp) },
                                 ) {
                                     scope.launch {
                                         val ownedVirtual = graph.findVirtual(person.id) != null

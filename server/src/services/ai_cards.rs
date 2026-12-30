@@ -22,11 +22,71 @@ pub const MAX_ITEMS: usize = 3;
 pub const MAX_TITLE_CHARS: usize = 30;
 pub const MAX_BODY_CHARS: usize = 160;
 pub const MAX_ID_CHARS: usize = 64;
-pub const MAX_ICON_CHARS: usize = 32;
 pub const MAX_ACTION_LABEL_CHARS: usize = 20;
 
 /// Accent tokens the client maps to theme colors; unknown values are dropped.
 pub const ALLOWED_ACCENTS: &[&str] = &["accent", "accent2", "neutral"];
+
+/// SF Symbols allow-list for card `icon` (owner 2026-12-29: iOS app uses native
+/// SF Symbols; no emoji, no Lucide names, no HTML). The client maps these names
+/// to `UIImage(systemName:)`; unknown/empty icons are omitted.
+pub const SF_SYMBOL_ICONS: &[&str] = &[
+    "lightbulb",
+    "clock",
+    "calendar",
+    "checkmark.circle",
+    "message.fill",
+    "person.2.fill",
+    "chart.bar.fill",
+    "sparkles",
+    "bell",
+    "location.fill",
+    "heart",
+    "star",
+    "flag",
+    "list.bullet",
+    "paperplane",
+    "envelope",
+    "bubble.left.and.bubble.right",
+    "book",
+    "cart",
+    "creditcard",
+    "gift",
+    "camera",
+    "photo",
+    "music.note",
+    "play.circle",
+    "shield",
+    "gearshape",
+    "house",
+    "magnifyingglass",
+    // Common additional SF Symbols (also valid SF Symbols names).
+    "checkmark.seal",
+    "exclamationmark.circle",
+    "info.circle",
+    "questionmark.circle",
+    "arrow.right",
+    "plus.circle",
+    "phone.fill",
+    "video.fill",
+    "folder.fill",
+    "doc.text.fill",
+    "link",
+    "tag.fill",
+    "sun.max.fill",
+    "moon.fill",
+    "cloud.fill",
+    "map.fill",
+    "pencil",
+    "trash",
+    "lock.fill",
+    "key.fill",
+    "wifi",
+    "megaphone.fill",
+    "person.fill",
+    "message.badge.fill",
+    "bell.badge.fill",
+];
 
 /// Client allow-listed routes / actions for card CTA buttons.
 pub const ALLOWED_ROUTES: &[&str] = &[
@@ -149,30 +209,18 @@ fn normalize_id(raw: &str, used: &mut Vec<String>) -> String {
     id
 }
 
-/// Icon: Lucide/Mochi kebab-case name (<= 32 ASCII chars) or a single emoji /
-/// short symbol (<= 4 non-control chars, no URL/HTML punctuation).
+/// Icon: must be an SF Symbol name from [`SF_SYMBOL_ICONS`] (case-insensitive
+/// trim, e.g. `message.fill`). Emoji, Lucide names, HTML/URLs and unknown names
+/// are rejected (`None` → omit `icon`).
 pub fn sanitize_icon(raw: &str) -> Option<String> {
-    let value = raw.trim();
-    if value.is_empty() {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized.len() > 64 {
         return None;
     }
-    if value
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '<' | '>' | '&' | '"' | '\'' | '/' | '\\' | ';'))
-    {
-        return None;
-    }
-    if value.len() <= MAX_ICON_CHARS
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return Some(value.to_ascii_lowercase());
-    }
-    if value.chars().count() <= 4 && !value.chars().any(|c| c.is_whitespace()) {
-        return Some(value.to_string());
-    }
-    None
+    SF_SYMBOL_ICONS
+        .iter()
+        .find(|name| **name == normalized)
+        .map(|name| (*name).to_string())
 }
 
 pub fn sanitize_accent(raw: &str) -> Option<String> {
@@ -371,7 +419,7 @@ mod tests {
                     "id": "Unread Focus!",
                     "title": "回复未读消息",
                     "body": "有 2 条未读消息，回一句就好",
-                    "icon": "message-circle",
+                    "icon": "message.fill",
                     "accent": "accent",
                     "action": {"label": "查看会话", "route": "open_chats"},
                     "html": "<script>alert(1)</script>",
@@ -381,7 +429,7 @@ mod tests {
                     "id": "unread-focus",
                     "title": "处理好友申请",
                     "body": "有 1 个好友申请等待处理",
-                    "icon": "👋",
+                    "icon": "flag",
                     "accent": "secondary",
                     "action": "打开"
                 },
@@ -398,7 +446,7 @@ mod tests {
         assert_eq!(parsed.cards[1].id, "unread-focus-2");
         assert_eq!(parsed.cards[0].title, "回复未读消息");
         assert_eq!(parsed.cards[0].body, "有 2 条未读消息，回一句就好");
-        assert_eq!(parsed.cards[0].icon.as_deref(), Some("message-circle"));
+        assert_eq!(parsed.cards[0].icon.as_deref(), Some("message.fill"));
         assert_eq!(parsed.cards[0].accent.as_deref(), Some("accent"));
         assert_eq!(
             parsed.cards[0].action,
@@ -407,7 +455,7 @@ mod tests {
                 route: Some("open_chats".into())
             })
         );
-        assert_eq!(parsed.cards[1].icon.as_deref(), Some("👋"));
+        assert_eq!(parsed.cards[1].icon.as_deref(), Some("flag"));
         assert_eq!(parsed.cards[1].accent.as_deref(), Some("accent2"));
         assert_eq!(parsed.cards[1].action.as_ref().unwrap().label, "打开");
         assert!(parsed.cards[1].action.as_ref().unwrap().route.is_none());
@@ -427,7 +475,7 @@ mod tests {
         let long_body = "文".repeat(300);
         let out = json!({
             "cards": [
-                {"title": long_title, "body": long_body, "icon": "<img src=x>", "accent": "rainbow", "action": {"label": "打开", "route": "javascript:alert(1)"}}
+                {"title": long_title, "body": long_body, "icon": "👋", "accent": "rainbow", "action": {"label": "打开", "route": "javascript:alert(1)"}}
             ]
         });
         let parsed = parse_ai_output(&out.to_string(), now()).unwrap();
@@ -463,8 +511,17 @@ mod tests {
         assert_eq!(sanitize_accent("primary"), Some("accent".into()));
         assert!(sanitize_accent("hotpink").is_none());
         assert_eq!(sanitize_icon("Bell"), Some("bell".into()));
-        assert_eq!(sanitize_icon("✨"), Some("✨".into()));
+        assert_eq!(sanitize_icon("message.fill"), Some("message.fill".into()));
+        // emoji / Lucide names / HTML / unknown names are rejected (no icon).
+        assert!(sanitize_icon("✨").is_none());
+        assert!(sanitize_icon("👋").is_none());
+        assert!(sanitize_icon("message-circle").is_none());
         assert!(sanitize_icon("<script>").is_none());
+        assert!(sanitize_icon("").is_none());
+        assert!(sanitize_icon("lightbulb.fill").is_none());
+        assert!(SF_SYMBOL_ICONS.contains(&"lightbulb"));
+        assert!(SF_SYMBOL_ICONS.contains(&"bubble.left.and.bubble.right"));
+        assert!(!SF_SYMBOL_ICONS.contains(&"message-circle"));
     }
 
     #[test]

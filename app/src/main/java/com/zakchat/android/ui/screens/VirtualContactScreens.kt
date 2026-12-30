@@ -38,6 +38,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.zakchat.android.data.model.Conversation
 import com.zakchat.android.data.model.ConversationKind
 import com.zakchat.android.data.model.FriendRequestStatus
 import com.zakchat.android.data.model.Distillation
@@ -60,11 +61,13 @@ import com.zakchat.android.domain.Passcode
 import com.zakchat.android.domain.VirtualContactEngine
 import com.zakchat.android.ui.glue.LocalGraph
 import com.zakchat.android.ui.glue.LocalNav
+import com.zakchat.android.ui.glue.GroupAvatarFor
 import com.zakchat.android.ui.glue.LocalToast
 import com.zakchat.android.ui.glue.MochiAvatarFor
 import com.zakchat.android.ui.glue.Routes
 import com.zakchat.android.ui.glue.formatFullTime
 import com.zakchat.android.ui.glue.formatLogTime
+import com.zakchat.android.ui.glue.groupAvatarMembersOf
 import com.zakchat.android.ui.glue.formatRelativeTime
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
@@ -105,7 +108,7 @@ import ui.feice.mochi.basic.Text
 import ui.feice.mochi.basic.mochiEditMenu
 import ui.feice.mochi.basic.rememberMochiSheetState
 import ui.feice.mochi.effect.content.MochiExpandableText
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListButton
 import ui.feice.mochi.list.MochiListInputRow
 import ui.feice.mochi.list.MochiListRow
@@ -288,7 +291,7 @@ fun VirtualContactProfileScreen(virtualId: String) {
                 MochiEmptyState(
                     title = "好友不存在",
                     message = "该好友可能已被删除。",
-                    icon = { MochiLucideIcon("user-round-x", size = 48.dp) },
+                    icon = { SfIcon("user-round-x", size = 48.dp) },
                 )
             }
         }
@@ -417,7 +420,7 @@ fun VirtualUnlockScreen(virtualId: String) {
                 MochiEmptyState(
                     title = "联系人不存在",
                     message = "它可能已被删除。",
-                    icon = { MochiLucideIcon("user-round-x", size = 48.dp) },
+                    icon = { SfIcon("user-round-x", size = 48.dp) },
                 )
             }
         }
@@ -561,6 +564,8 @@ fun VirtualControlPanelScreen(virtualId: String) {
     val scope = rememberCoroutineScope()
     val virtuals by graph.virtualContacts.virtualContacts.collectAsState()
     val contacts by graph.contacts.contacts.collectAsState()
+    val groups by graph.groups.groups.collectAsState()
+    val profile by graph.auth.profile.collectAsState()
     val memoriesAll by graph.virtualContacts.memories.collectAsState()
     val logsAll by graph.virtualContacts.logs.collectAsState()
     val socialRequests by graph.virtualSocial.requests.collectAsState()
@@ -572,7 +577,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                 MochiEmptyState(
                     title = "联系人不存在",
                     message = "它可能已被删除。",
-                    icon = { MochiLucideIcon("user-round-x", size = 48.dp) },
+                    icon = { SfIcon("user-round-x", size = 48.dp) },
                 )
             }
         }
@@ -588,11 +593,34 @@ fun VirtualControlPanelScreen(virtualId: String) {
     var sendingFriendRequest by remember { mutableStateOf(false) }
     val virtualFriends = povFriendsMap[virtual.id] ?: emptyList()
     val virtualRequests = socialRequests.filter { it.virtualId == virtual.id }
+    var virtualGroups by remember(virtual.id) { mutableStateOf<List<Conversation>>(emptyList()) }
+    var virtualGroupsLoading by remember(virtual.id) { mutableStateOf(false) }
 
     LaunchedEffect(virtual.id, tab) {
         if (tab == 2 || tab == 3) {
             graph.virtualSocial.refreshFriends(virtual.id)
             graph.virtualSocial.refreshRequests(virtual.id)
+        }
+        if (tab == 2) {
+            virtualGroupsLoading = true
+            graph.virtualSocial.fetchConversations(virtual.id).onSuccess { list ->
+                virtualGroups = list.filter { it.kind == ConversationKind.Group && it.groupId != null }
+                list.forEach { serverConv ->
+                    runCatching {
+                        graph.chat.ensureConversation(
+                            kind = serverConv.kind,
+                            peerId = serverConv.peerId,
+                            groupId = serverConv.groupId,
+                            title = serverConv.title,
+                            avatarPath = serverConv.avatarPath,
+                            impersonatorId = virtual.id,
+                            povServerId = serverConv.id,
+                        )
+                    }
+                }
+                runCatching { graph.groups.refresh() }
+            }
+            virtualGroupsLoading = false
         }
     }
     val policiesMap by graph.virtualContacts.policies.collectAsState()
@@ -726,6 +754,39 @@ fun VirtualControlPanelScreen(virtualId: String) {
         }
     }
 
+    fun openGroupAsVirtual(serverConv: Conversation) {
+        scope.launch {
+            val existing = graph.chat.conversations.value.firstOrNull { c ->
+                c.impersonatorId == virtual.id && c.povServerId == serverConv.id
+            }
+            if (existing != null) {
+                nav.push(Routes.chat(existing.id))
+                return@launch
+            }
+            val groupId = serverConv.groupId
+                ?: groups.firstOrNull { it.conversationId == serverConv.id }?.id
+            if (groupId == null) {
+                toast.show("群聊信息缺失，请刷新后重试")
+                return@launch
+            }
+            runCatching {
+                graph.chat.ensureConversation(
+                    kind = ConversationKind.Group,
+                    peerId = null,
+                    groupId = groupId,
+                    title = serverConv.title,
+                    avatarPath = serverConv.avatarPath,
+                    impersonatorId = virtual.id,
+                    povServerId = serverConv.id,
+                )
+            }.onSuccess { conversation ->
+                nav.push(Routes.chat(conversation.id))
+            }.onFailure { error ->
+                toast.show(authErrorMessage(error))
+            }
+        }
+    }
+
     MochiLazyCompactTitleScaffold(
         title = "控制面板",
         subtitle = virtual.name,
@@ -802,7 +863,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                             MochiListRow(
                                 title = "暂无按好友覆盖",
                                 subtitle = "所有好友使用默认策略",
-                                leading = { MochiLucideIcon("users-round") },
+                                leading = { SfIcon("users-round") },
                             )
                         } else {
                             overrides.forEach { override ->
@@ -853,7 +914,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                             MochiEmptyState(
                                 title = "还没有人格描述",
                                 message = "人格会作为自动回复的语气与背景前缀。",
-                                icon = { MochiLucideIcon("sparkles", size = 40.dp) },
+                                icon = { SfIcon("sparkles", size = 40.dp) },
                             )
                         } else {
                             Column(Modifier.fillMaxWidth().padding(14.dp)) {
@@ -897,7 +958,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                             MochiEmptyState(
                                 title = "还没有人格蒸馏",
                                 message = "积累「代它说话」文字消息后即可生成七维人格。",
-                                icon = { MochiLucideIcon("sparkles", size = 44.dp) },
+                                icon = { SfIcon("sparkles", size = 44.dp) },
                                 action = {
                                     MochiLoadingButton(
                                         onClick = { startDistill() },
@@ -996,7 +1057,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                                     title = task.persona?.name?.takeIf { it.isNotBlank() } ?: "蒸馏结果",
                                     subtitle = "${formatRelativeTime(task.createdAt)} · 样本 ${task.messageCount} 条 · $modeLabel" +
                                         if (task.triggerSource == "auto") " · 自动" else "",
-                                    leading = { MochiLucideIcon(if (task.triggerSource == "auto") "sparkles" else "history") },
+                                    leading = { SfIcon(if (task.triggerSource == "auto") "sparkles" else "history") },
                                     trailing = if (isSelected) {
                                         { MochiListStatusChip(text = "已选", containerColor = MochiTheme.colorScheme.primaryContainer, contentColor = MochiTheme.colorScheme.onPrimaryContainer) }
                                     } else null,
@@ -1027,7 +1088,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                                 MochiListRow(
                                     title = "蒸馏失败",
                                     subtitle = task.errorCode?.let { "错误：$it" } ?: "模型未返回有效结果",
-                                    leading = { MochiLucideIcon("circle-alert") },
+                                    leading = { SfIcon("circle-alert") },
                                 )
                             }
                         }
@@ -1039,7 +1100,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                             MochiListRow(
                                 title = "蒸馏失败",
                                 subtitle = distillError.orEmpty(),
-                                leading = { MochiLucideIcon("circle-alert") },
+                                leading = { SfIcon("circle-alert") },
                             )
                         }
                     }
@@ -1068,12 +1129,23 @@ fun VirtualControlPanelScreen(virtualId: String) {
             }
 
             2 -> {
+                item(key = "virtual-actas-pov-entry") {
+                    MochiListSection {
+                        MochiListRow(
+                            title = "消息与会话",
+                            subtitle = "以 ${virtual.name} 的身份查看会话与好友",
+                            leading = { SfIcon("message-circle") },
+                            chevron = true,
+                            onClick = { nav.push(Routes.virtualActAs(virtual.id)) },
+                        )
+                    }
+                }
                 item(key = "virtual-actas-friends") {
                     MochiListSection(header = "好友列表（${virtualFriends.size}）") {
                         if (virtualFriends.isEmpty()) {
                             MochiListRow(
                                 title = "还没有好友",
-                                leading = { MochiLucideIcon("users-round") },
+                                leading = { SfIcon("users-round") },
                             )
                         } else {
                             virtualFriends.forEach { friend ->
@@ -1083,6 +1155,31 @@ fun VirtualControlPanelScreen(virtualId: String) {
                                     leading = { MochiAvatarFor(friend.name, friend.avatarPath, 36.dp) },
                                     chevron = true,
                                     onClick = { openAsVirtual(friend) },
+                                )
+                            }
+                        }
+                    }
+                }
+                item(key = "virtual-actas-groups") {
+                    MochiListSection(header = "群聊（${virtualGroups.size}）") {
+                        if (virtualGroups.isEmpty()) {
+                            MochiListRow(
+                                title = if (virtualGroupsLoading) "正在加载群聊…" else "还没有群聊",
+                                leading = { SfIcon("users-round") },
+                            )
+                        } else {
+                            virtualGroups.forEach { conv ->
+                                val group = groups.firstOrNull { it.id == conv.groupId || it.conversationId == conv.id }
+                                val groupTitle = group?.name ?: conv.title.ifBlank { "群聊" }
+                                val avatarMembers = group?.let {
+                                    groupAvatarMembersOf(it, contacts, virtuals, profile.nickname, profile.avatarPath)
+                                }.orEmpty()
+                                MochiListRow(
+                                    title = groupTitle,
+                                    subtitle = "群聊",
+                                    leading = { GroupAvatarFor(members = avatarMembers, size = 36.dp) },
+                                    chevron = true,
+                                    onClick = { openGroupAsVirtual(conv) },
                                 )
                             }
                         }
@@ -1105,7 +1202,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                         if (virtualFriends.isEmpty()) {
                             MochiListRow(
                                 title = "还没有好友",
-                                leading = { MochiLucideIcon("users-round") },
+                                leading = { SfIcon("users-round") },
                             )
                         } else {
                             virtualFriends.forEach { friend ->
@@ -1127,7 +1224,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                         if (incomingPending.isEmpty()) {
                             MochiListRow(
                                 title = "暂无待处理的申请",
-                                leading = { MochiLucideIcon("inbox") },
+                                leading = { SfIcon("inbox") },
                             )
                         } else {
                             incomingPending.forEach { request ->
@@ -1178,7 +1275,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                             MochiListRow(
                                 title = request.name,
                                 subtitle = request.note.ifBlank { null },
-                                leading = { MochiLucideIcon("send") },
+                                leading = { SfIcon("send") },
                                 status = {
                                     MochiListStatusChip(
                                         text = request.status.label,
@@ -1280,7 +1377,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                             },
                             placeholder = "例如：喜欢周末去爬山",
                             validate = { if (it.isBlank()) "内容不能为空" else null },
-                            leading = { MochiLucideIcon("plus") },
+                            leading = { SfIcon("plus") },
                         )
                     }
                 }
@@ -1297,7 +1394,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                         MochiEmptyState(
                             title = "没有记忆",
                             message = "手动添加，或通过代发 / AI 自动回复积累记忆。",
-                            icon = { MochiLucideIcon("sparkles", size = 48.dp) },
+                            icon = { SfIcon("sparkles", size = 48.dp) },
                         )
                     }
                 } else {
@@ -1317,7 +1414,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                             MochiListRow(
                                 title = memory.content,
                                 subtitle = formatRelativeTime(memory.createdAt),
-                                leading = { MochiLucideIcon(sourceIcon) },
+                                leading = { SfIcon(sourceIcon) },
                                 status = {
                                     MochiListStatusChip(
                                         text = memory.source.displayName,
@@ -1330,7 +1427,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                                         MochiEditMenuItem(
                                             label = "删除",
                                             destructive = true,
-                                            icon = { tint -> MochiLucideIcon("trash-2", tint = tint, size = 18.dp) },
+                                            icon = { tint -> SfIcon("trash-2", tint = tint, size = 18.dp) },
                                         ) {
                                             scope.launch {
                                                 runCatching { graph.virtualContacts.deleteMemory(memory.id) }
@@ -1384,7 +1481,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                         MochiEmptyState(
                             title = "暂无日志",
                             message = "策略变更、记忆、自动回复与代它说话都会记录在这里。",
-                            icon = { MochiLucideIcon("scroll-text", size = 48.dp) },
+                            icon = { SfIcon("scroll-text", size = 48.dp) },
                         )
                     }
                 } else {
@@ -1409,7 +1506,7 @@ fun VirtualControlPanelScreen(virtualId: String) {
                             title = "沙箱状态",
                             subtitle = sb?.let { "容器 ${it.containerName} / 空闲回收 ${it.idleTimeoutSeconds}s" }
                                 ?: (sandboxError ?: "尚未获取"),
-                            leading = { MochiLucideIcon("terminal") },
+                            leading = { SfIcon("terminal") },
                             status = {
                                 MochiListStatusChip(
                                     text = sb?.statusLabel ?: "未知",
@@ -1472,7 +1569,7 @@ fun VirtualSandboxScreen(virtualId: String) {
                 MochiEmptyState(
                     title = "联系人不存在",
                     message = "它可能已被删除。",
-                    icon = { MochiLucideIcon("user-round-x", size = 48.dp) },
+                    icon = { SfIcon("user-round-x", size = 48.dp) },
                 )
             }
         }
@@ -1555,7 +1652,7 @@ fun VirtualSandboxScreen(virtualId: String) {
                 MochiListRow(
                     title = "状态",
                     subtitle = sb?.let { "${it.containerName} / 空闲回收 ${it.idleTimeoutSeconds}s" } ?: "尚未获取",
-                    leading = { MochiLucideIcon("terminal") },
+                    leading = { SfIcon("terminal") },
                     status = {
                         MochiListStatusChip(
                             text = sb?.statusLabel ?: "未知",
@@ -1602,7 +1699,7 @@ fun VirtualSandboxScreen(virtualId: String) {
                     value = command,
                     onValueChange = { command = it.take(2000) },
                     placeholder = "在沙箱内执行命令，例如 id && ls -la /workspace",
-                    leading = { MochiLucideIcon("square-terminal", size = 20.dp) },
+                    leading = { SfIcon("square-terminal", size = 20.dp) },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -1640,7 +1737,7 @@ fun VirtualSandboxScreen(virtualId: String) {
                     MochiEmptyState(
                         title = "暂无沙箱日志",
                         message = "启动沙箱或执行命令后，stdout / stderr / exec 记录会显示在这里。",
-                        icon = { MochiLucideIcon("scroll-text", size = 44.dp) },
+                        icon = { SfIcon("scroll-text", size = 44.dp) },
                     )
                 } else {
                     MochiLogView(
@@ -1659,7 +1756,7 @@ fun VirtualSandboxScreen(virtualId: String) {
                 MochiListRow(
                     title = "当前联系人",
                     value = virtual.name,
-                    leading = { MochiLucideIcon("user-round") },
+                    leading = { SfIcon("user-round") },
                 )
             }
         }

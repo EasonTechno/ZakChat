@@ -86,7 +86,7 @@ import ui.feice.mochi.basic.MochiSwitch
 import ui.feice.mochi.basic.MochiToastState
 import ui.feice.mochi.basic.Text
 import ui.feice.mochi.basic.rememberMochiSheetState
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListButton
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
@@ -200,14 +200,14 @@ private fun AdminLoadFailureScaffold(
                 MochiListSection {
                     MochiListRow(
                         title = "正在加载…",
-                        leading = { MochiLucideIcon("users-round") },
+                        leading = { SfIcon("users-round") },
                     )
                 }
             } else {
                 MochiEmptyState(
                     title = "无法访问群聊",
                     message = error,
-                    icon = { MochiLucideIcon("users-round", size = 48.dp) },
+                    icon = { SfIcon("users-round", size = 48.dp) },
                     action = {
                         MochiButton(onClick = onRetry) {
                             Text("重试")
@@ -346,7 +346,7 @@ fun GroupSettingsScreen(groupId: String) {
             MochiBarIconButton(onClick = {
                 if (!adminState.loading) scope.launch { controller.load(showLoading = false) }
             }) {
-                MochiLucideIcon("refresh-cw", contentDescription = "刷新")
+                SfIcon("refresh-cw", contentDescription = "刷新")
             }
         },
     ) {
@@ -404,7 +404,7 @@ fun GroupSettingsScreen(groupId: String) {
                     MochiListRow(
                         title = "你已被禁言",
                         subtitle = "解除时间：${formatMuteUntil(selfMutedUntil, nowMs)}",
-                        leading = { MochiLucideIcon("clock", tint = MochiTheme.colorScheme.error) },
+                        leading = { SfIcon("clock", tint = MochiTheme.colorScheme.error) },
                     )
                 }
             }
@@ -417,7 +417,7 @@ fun GroupSettingsScreen(groupId: String) {
                     MochiListRow(
                         title = "群资料加载失败",
                         subtitle = adminError,
-                        leading = { MochiLucideIcon("circle-alert", tint = MochiTheme.colorScheme.error) },
+                        leading = { SfIcon("circle-alert", tint = MochiTheme.colorScheme.error) },
                     )
                     MochiListButton(
                         text = "重试",
@@ -458,7 +458,7 @@ fun GroupSettingsScreen(groupId: String) {
                 MochiListRow(
                     title = "群名称",
                     value = currentName,
-                    leading = { MochiLucideIcon("users-round") },
+                    leading = { SfIcon("users-round") },
                     chevron = canEdit,
                     onClick = if (canEdit) {
                         {
@@ -472,7 +472,7 @@ fun GroupSettingsScreen(groupId: String) {
                 MochiListRow(
                     title = "群公告",
                     value = announcementPreview,
-                    leading = { MochiLucideIcon("megaphone") },
+                    leading = { SfIcon("megaphone") },
                     status = if (announcementUnread) {
                         {
                             MochiListStatusChip(
@@ -494,7 +494,7 @@ fun GroupSettingsScreen(groupId: String) {
                 if (active && isAdmin) {
                     MochiListRow(
                         title = "@全体成员",
-                        leading = { MochiLucideIcon("at-sign") },
+                        leading = { SfIcon("at-sign") },
                         chevron = true,
                         onClick = {
                             mentionAllDraft = ""
@@ -505,7 +505,7 @@ fun GroupSettingsScreen(groupId: String) {
                 MochiListRow(
                     title = "我的群昵称",
                     value = self?.groupNickname?.trim()?.takeIf { it.isNotEmpty() } ?: "未设置",
-                    leading = { MochiLucideIcon("user-round") },
+                    leading = { SfIcon("user-round") },
                     chevron = active,
                     onClick = if (active) {
                         {
@@ -539,7 +539,7 @@ fun GroupSettingsScreen(groupId: String) {
             MochiListSection(header = "群聊设置") {
                 MochiListRow(
                     title = "置顶会话",
-                    leading = { MochiLucideIcon("pin") },
+                    leading = { SfIcon("pin") },
                     trailing = {
                         MochiSwitch(
                             checked = conversation?.pinned == true,
@@ -565,7 +565,7 @@ fun GroupSettingsScreen(groupId: String) {
                 )
                 MochiListRow(
                     title = "消息免打扰",
-                    leading = { MochiLucideIcon("bell-off") },
+                    leading = { SfIcon("bell-off") },
                     trailing = {
                         MochiSwitch(
                             checked = conversation?.muted == true,
@@ -601,7 +601,7 @@ fun GroupSettingsScreen(groupId: String) {
                     MochiListRow(
                         title = "群聊已解散",
                         subtitle = "仅可查看历史记录",
-                        leading = { MochiLucideIcon("circle-alert", tint = MochiTheme.colorScheme.error) },
+                        leading = { SfIcon("circle-alert", tint = MochiTheme.colorScheme.error) },
                     )
                 }
                 if (isOwner && active) {
@@ -610,7 +610,7 @@ fun GroupSettingsScreen(groupId: String) {
                     MochiListRow(
                         title = "退出群聊",
                         subtitle = "群主需先转让群主或解散群聊",
-                        leading = { MochiLucideIcon("log-out") },
+                        leading = { SfIcon("log-out") },
                     )
                 } else if (!isOwner && active) {
                     MochiListButton(text = "退出群聊", destructive = true, onClick = { confirmLeave = true })
@@ -626,7 +626,7 @@ fun GroupSettingsScreen(groupId: String) {
             title = "修改群名称",
             navigationIcon = {
                 MochiBarIconButton(onClick = { if (!savingName) nameSheet.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )
@@ -679,7 +679,7 @@ fun GroupSettingsScreen(groupId: String) {
             title = if (canEdit) "编辑群公告" else "群公告",
             navigationIcon = {
                 MochiBarIconButton(onClick = { if (!savingAnnouncement) announcementSheet.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )
@@ -735,7 +735,7 @@ fun GroupSettingsScreen(groupId: String) {
                         MochiEmptyState(
                             title = "暂无群公告",
                             message = "群主或管理员还没有发布群公告。",
-                            icon = { MochiLucideIcon("megaphone", size = 40.dp) },
+                            icon = { SfIcon("megaphone", size = 40.dp) },
                         )
                     } else {
                         Column(Modifier.fillMaxWidth().padding(16.dp)) {
@@ -820,7 +820,7 @@ fun GroupSettingsScreen(groupId: String) {
             title = "转让群主",
             navigationIcon = {
                 MochiBarIconButton(onClick = { transferSheet.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )
@@ -832,7 +832,7 @@ fun GroupSettingsScreen(groupId: String) {
                 MochiEmptyState(
                     title = if (adminState.loading) "正在加载…" else "暂无可转让成员",
                     message = if (adminState.loading) "请稍候。" else "请先邀请其他成员入群。",
-                    icon = { MochiLucideIcon("user-round-plus", size = 40.dp) },
+                    icon = { SfIcon("user-round-plus", size = 40.dp) },
                 )
             } else {
                 MochiListSection(header = "选择新群主", footer = "转让后你将成为管理员。") {
@@ -1033,7 +1033,7 @@ fun GroupMembersScreen(groupId: String) {
             MochiBarIconButton(onClick = {
                 if (!adminState.loading) scope.launch { controller.load(showLoading = false) }
             }) {
-                MochiLucideIcon("refresh-cw", contentDescription = "刷新")
+                SfIcon("refresh-cw", contentDescription = "刷新")
             }
         },
     ) {
@@ -1059,7 +1059,7 @@ fun GroupMembersScreen(groupId: String) {
                     MochiListRow(
                         title = "你已被禁言",
                         subtitle = "解除时间：${formatMuteUntil(selfMutedUntil, nowMs)}",
-                        leading = { MochiLucideIcon("clock", tint = MochiTheme.colorScheme.error) },
+                        leading = { SfIcon("clock", tint = MochiTheme.colorScheme.error) },
                     )
                 }
             }
@@ -1070,7 +1070,7 @@ fun GroupMembersScreen(groupId: String) {
                     MochiListRow(
                         title = "群聊已解散",
                         subtitle = "成员列表仅供查看",
-                        leading = { MochiLucideIcon("circle-alert", tint = MochiTheme.colorScheme.error) },
+                        leading = { SfIcon("circle-alert", tint = MochiTheme.colorScheme.error) },
                     )
                 }
             }
@@ -1089,7 +1089,7 @@ fun GroupMembersScreen(groupId: String) {
                     MochiListRow(
                         title = "刷新失败",
                         subtitle = adminError,
-                        leading = { MochiLucideIcon("circle-alert", tint = MochiTheme.colorScheme.error) },
+                        leading = { SfIcon("circle-alert", tint = MochiTheme.colorScheme.error) },
                     )
                     MochiListButton(text = "重试", onClick = { scope.launch { controller.load() } })
                 }
@@ -1099,7 +1099,7 @@ fun GroupMembersScreen(groupId: String) {
             adminState.loading && adminMembers.isEmpty() && adminError == null -> {
                 item(key = "members-loading") {
                     MochiListSection {
-                        MochiListRow(title = "正在加载…", leading = { MochiLucideIcon("users-round") })
+                        MochiListRow(title = "正在加载…", leading = { SfIcon("users-round") })
                     }
                 }
             }
@@ -1108,7 +1108,7 @@ fun GroupMembersScreen(groupId: String) {
                     MochiEmptyState(
                         title = "群成员加载失败",
                         message = adminError,
-                        icon = { MochiLucideIcon("circle-alert", size = 44.dp) },
+                        icon = { SfIcon("circle-alert", size = 44.dp) },
                         action = {
                             MochiButton(onClick = { scope.launch { controller.load() } }) {
                                 Text("重试")
@@ -1122,7 +1122,7 @@ fun GroupMembersScreen(groupId: String) {
                     MochiEmptyState(
                         title = "暂无成员",
                         message = "邀请联系人加入群聊。",
-                        icon = { MochiLucideIcon("users-round", size = 44.dp) },
+                        icon = { SfIcon("users-round", size = 44.dp) },
                     )
                 }
             }
@@ -1131,7 +1131,7 @@ fun GroupMembersScreen(groupId: String) {
                     MochiEmptyState(
                         title = "没有匹配的成员",
                         message = "换个关键词或筛选条件试试。",
-                        icon = { MochiLucideIcon("search", size = 44.dp) },
+                        icon = { SfIcon("search", size = 44.dp) },
                     )
                 }
             }
@@ -1158,7 +1158,7 @@ fun GroupMembersScreen(groupId: String) {
                                     add(
                                         MochiItem(
                                             label = "修改群昵称",
-                                            icon = { tint -> MochiLucideIcon("user-round", tint = tint) },
+                                            icon = { tint -> SfIcon("user-round", tint = tint) },
                                         ) to { openNicknameSheet(member, isSelf = false) },
                                     )
                                 }
@@ -1167,7 +1167,7 @@ fun GroupMembersScreen(groupId: String) {
                                     add(
                                         MochiItem(
                                             label = if (makingAdmin) "设为管理员" else "取消管理员",
-                                            icon = { tint -> MochiLucideIcon("shield", tint = tint) },
+                                            icon = { tint -> SfIcon("shield", tint = tint) },
                                         ) to {
                                             if (!actionInFlight) {
                                                 runGroupAction(
@@ -1202,7 +1202,7 @@ fun GroupMembersScreen(groupId: String) {
                                         add(
                                             MochiItem(
                                                 label = "解除禁言",
-                                                icon = { tint -> MochiLucideIcon("volume-2", tint = tint) },
+                                                icon = { tint -> SfIcon("volume-2", tint = tint) },
                                             ) to {
                                                 if (!actionInFlight) {
                                                     runGroupAction(
@@ -1224,7 +1224,7 @@ fun GroupMembersScreen(groupId: String) {
                                         add(
                                             MochiItem(
                                                 label = "禁言",
-                                                icon = { tint -> MochiLucideIcon("clock", tint = tint) },
+                                                icon = { tint -> SfIcon("clock", tint = tint) },
                                             ) to {
                                                 muteTarget = member
                                                 muteOptionIndex = DEFAULT_MUTE_OPTION_INDEX
@@ -1237,7 +1237,7 @@ fun GroupMembersScreen(groupId: String) {
                                     add(
                                         MochiItem(
                                             label = "转让群主",
-                                            icon = { tint -> MochiLucideIcon("crown", tint = tint) },
+                                            icon = { tint -> SfIcon("crown", tint = tint) },
                                         ) to { pendingTransfer = member },
                                     )
                                 }
@@ -1247,7 +1247,7 @@ fun GroupMembersScreen(groupId: String) {
                                             label = "移出群聊",
                                             destructive = true,
                                             divider = canEditNickname || canToggleAdmin || canMute || canTransfer,
-                                            icon = { tint -> MochiLucideIcon("user-minus", tint = tint) },
+                                            icon = { tint -> SfIcon("user-minus", tint = tint) },
                                         ) to { pendingRemove = member },
                                     )
                                 }
@@ -1297,7 +1297,7 @@ fun GroupMembersScreen(groupId: String) {
                                                 menuItems.getOrNull(index)?.second?.invoke()
                                             },
                                         ) {
-                                            MochiLucideIcon("ellipsis", contentDescription = "成员操作")
+                                            SfIcon("ellipsis", contentDescription = "成员操作")
                                         }
                                     }
                                 } else {
@@ -1339,7 +1339,7 @@ fun GroupMembersScreen(groupId: String) {
                     MochiListRow(
                         title = "退出群聊",
                         subtitle = "群主需先转让群主或解散群聊",
-                        leading = { MochiLucideIcon("log-out") },
+                        leading = { SfIcon("log-out") },
                     )
                 }
             }
@@ -1524,7 +1524,7 @@ private fun AddMembersSheet(
             title = "邀请成员",
             navigationIcon = {
                 MochiBarIconButton(onClick = { if (!inviting) state.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )
@@ -1548,7 +1548,7 @@ private fun AddMembersSheet(
                 MochiEmptyState(
                     title = if (keyword.isEmpty()) "没有可邀请的联系人" else "没有匹配的联系人",
                     message = if (keyword.isEmpty()) "先在「新的朋友」添加好友，再邀请入群。" else "换一个关键词试试。",
-                    icon = { MochiLucideIcon("user-round-plus", size = 44.dp) },
+                    icon = { SfIcon("user-round-plus", size = 44.dp) },
                 )
             } else {
                 MochiListSection(

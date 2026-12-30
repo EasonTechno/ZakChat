@@ -5,6 +5,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,6 +29,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -38,6 +41,8 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -70,6 +75,7 @@ import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import ui.feice.mochi.basic.MochiBarIconButton
 import ui.feice.mochi.basic.MochiButton
 import ui.feice.mochi.basic.MochiButtonStyle
@@ -103,8 +109,9 @@ import ui.feice.mochi.effect.content.MochiExpandableText
 import ui.feice.mochi.effect.glass.mochiBackdropSource
 import ui.feice.mochi.effect.glass.rememberMochiBackdrop
 import ui.feice.mochi.icons.MochiIconStyle
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiEditableGrid
+import ui.feice.mochi.list.MochiListButton
 import ui.feice.mochi.list.MochiListCard
 import ui.feice.mochi.list.MochiListIconTile
 import ui.feice.mochi.list.MochiListRow
@@ -130,6 +137,7 @@ fun MomentsTab() {
     val shareSheet = rememberMochiSheetState()
     val shareOptionsSheet = rememberMochiSheetState()
     val photoViewer = rememberMochiSheetState()
+    val coverSheet = rememberMochiSheetState()
     var viewerPhotos by remember { mutableStateOf<List<Attachment>>(emptyList()) }
     var sharingMoment by remember { mutableStateOf<Moment?>(null) }
     val clipboard = LocalClipboardManager.current
@@ -188,8 +196,36 @@ fun MomentsTab() {
         }
     }
     val pageBackground = MochiDefaults.groupedBackground().copy(alpha = scrollFade)
+    val currentCoverVisible by rememberUpdatedState(coverControlsVisible)
+    val coverHeightPx = with(density) { coverHeight.toPx() }
+    val coverTopGuardPx = with(density) { (statusBarTop + 56.dp).toPx() }
 
-    Box(Modifier.fillMaxSize()) {
+    Box(
+        Modifier.fillMaxSize().pointerInput(Unit) {
+            // 参考微信朋友圈：长按封面（非顶栏按钮区域）打开封面设置菜单
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                if (!currentCoverVisible || down.isConsumed) return@awaitEachGesture
+                if (down.position.y < coverTopGuardPx || down.position.y > coverHeightPx) return@awaitEachGesture
+                val pointerId = down.id
+                val start = down.position
+                val slop = viewConfiguration.touchSlop
+                val timeout = viewConfiguration.longPressTimeoutMillis.coerceAtMost(500L)
+                val finished = withTimeoutOrNull(timeout) {
+                    var keepWaiting = true
+                    while (keepWaiting) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull { it.id == pointerId }
+                        if (change == null || !change.pressed || (change.position - start).getDistance() > slop) {
+                            keepWaiting = false
+                        }
+                    }
+                    true
+                }
+                if (finished == null) coverSheet.show()
+            }
+        },
+    ) {
         MomentsCoverHeader(
             coverPath = coverPath,
             coverHeight = coverHeight,
@@ -202,7 +238,7 @@ fun MomentsTab() {
             subtitle = if (moments.isEmpty()) null else "${moments.size} 条动态",
             actions = {
                 MochiBarIconButton(onClick = { nav.push(Routes.MOMENT_COMPOSE) }) {
-                    MochiLucideIcon("camera", contentDescription = "发布动态")
+                    SfIcon("camera", contentDescription = "发布动态")
                 }
             },
             onRefresh = {
@@ -248,7 +284,7 @@ fun MomentsTab() {
                     MochiEmptyState(
                         title = "还没有动态",
                         message = "发布第一条朋友圈，图片与文字会保存在本机。",
-                        icon = { MochiLucideIcon("images", size = 48.dp) },
+                        icon = { SfIcon("images", size = 48.dp) },
                         action = {
                             MochiButton(onClick = { nav.push(Routes.MOMENT_COMPOSE) }) {
                                 Text("发布动态")
@@ -278,36 +314,6 @@ fun MomentsTab() {
             }
         }
 
-        if (coverControlsVisible) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = coverHeight - 56.dp, end = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                MochiButton(
-                    onClick = {
-                        coverPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    },
-                    style = MochiButtonStyle.Tonal,
-                ) {
-                    Text(if (coverPath == null) "设置封面" else "更换封面")
-                }
-                if (coverPath != null) {
-                    MochiIconButton(
-                        onClick = {
-                            graph.settings.setMomentsCover(null)
-                            toast.show("已恢复默认封面")
-                        },
-                        style = MochiButtonStyle.Tonal,
-                        size = 40.dp,
-                    ) {
-                        MochiLucideIcon("rotate-ccw", contentDescription = "恢复默认封面")
-                    }
-                }
-            }
-        }
         MochiLightbox(
             state = lightbox,
             backdrop = backdrop,
@@ -334,6 +340,38 @@ fun MomentsTab() {
             }
         }
         PhotoViewerSheet(state = photoViewer, images = viewerPhotos, title = "照片")
+        MochiSheet(state = coverSheet) {
+            MochiSheetHeader(
+                title = "朋友圈封面",
+                navigationIcon = {
+                    MochiBarIconButton(onClick = { coverSheet.hide() }) {
+                        SfIcon("x", contentDescription = "关闭")
+                    }
+                },
+            )
+            MochiSheetContent {
+                MochiListSection {
+                    MochiListButton(
+                        text = if (coverPath == null) "设置封面" else "更换封面",
+                        onClick = {
+                            coverSheet.hide()
+                            coverPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        },
+                    )
+                    if (coverPath != null) {
+                        MochiListButton(
+                            text = "恢复默认封面",
+                            destructive = true,
+                            onClick = {
+                                coverSheet.hide()
+                                graph.settings.setMomentsCover(null)
+                                toast.show("已恢复默认封面")
+                            },
+                        )
+                    }
+                }
+            }
+        }
     }
 
     // ---------------------------------------------------------------- 朋友圈分享面板（MochiShareSheet）
@@ -406,7 +444,7 @@ fun MomentsTab() {
             destructive = meta.destructive,
             pinned = item.pinned,
             group = meta.group,
-            icon = { tint -> MochiLucideIcon(meta.icon, tint = tint) },
+            icon = { tint -> SfIcon(meta.icon, tint = tint) },
             onClick = {
                 when (meta.id) {
                     "copy" -> copyMomentText()
@@ -535,7 +573,7 @@ fun MomentsTab() {
             MochiShareTarget(
                 id = "system",
                 label = "系统分享",
-                icon = { MochiLucideIcon("share-2", size = 24.dp, tint = MochiTheme.colorScheme.primary) },
+                icon = { SfIcon("share-2", size = 24.dp, tint = MochiTheme.colorScheme.primary) },
                 onClick = {
                     shareSheet.hide()
                     val first = sharingImages.firstOrNull()?.path
@@ -548,7 +586,7 @@ fun MomentsTab() {
             MochiShareTarget(
                 id = "copy-text",
                 label = "复制文字",
-                icon = { MochiLucideIcon("copy", size = 24.dp, tint = MochiTheme.colorScheme.secondary) },
+                icon = { SfIcon("copy", size = 24.dp, tint = MochiTheme.colorScheme.secondary) },
                 onClick = {
                     shareSheet.hide()
                     copyMomentText()
@@ -560,7 +598,7 @@ fun MomentsTab() {
                 MochiShareTarget(
                     id = "save",
                     label = "保存图片",
-                    icon = { MochiLucideIcon("download", size = 24.dp, tint = MochiTheme.colorScheme.tertiary) },
+                    icon = { SfIcon("download", size = 24.dp, tint = MochiTheme.colorScheme.tertiary) },
                     onClick = {
                         shareSheet.hide()
                         saveMomentImages()
@@ -573,7 +611,7 @@ fun MomentsTab() {
                 MochiShareTarget(
                     id = "copy-link",
                     label = "复制链接",
-                    icon = { MochiLucideIcon("link", size = 24.dp, tint = MochiTheme.colorScheme.primary) },
+                    icon = { SfIcon("link", size = 24.dp, tint = MochiTheme.colorScheme.primary) },
                     onClick = {
                         shareSheet.hide()
                         clipboard.setText(AnnotatedString(sharingUrl))
@@ -585,7 +623,7 @@ fun MomentsTab() {
                 MochiShareTarget(
                     id = "browser",
                     label = "浏览器",
-                    icon = { MochiLucideIcon("globe", size = 24.dp, tint = MochiTheme.colorScheme.tertiary) },
+                    icon = { SfIcon("globe", size = 24.dp, tint = MochiTheme.colorScheme.tertiary) },
                     onClick = {
                         shareSheet.hide()
                         browser.open(sharingUrl)
@@ -597,7 +635,7 @@ fun MomentsTab() {
             MochiShareTarget(
                 id = "favorite",
                 label = if (isFavorited) "已收藏" else "收藏",
-                icon = { MochiLucideIcon("bookmark", size = 24.dp, tint = MochiTheme.colorScheme.secondary) },
+                icon = { SfIcon("bookmark", size = 24.dp, tint = MochiTheme.colorScheme.secondary) },
                 onClick = {
                     shareSheet.hide()
                     toggleMomentFavorite()
@@ -648,7 +686,7 @@ fun MomentsTab() {
                             size = MochiShareSheetDefaults.PreviewThumbnailSize,
                             cornerRadius = MochiShareSheetDefaults.PreviewThumbnailCorner,
                         ) {
-                            MochiLucideIcon("images", size = 22.dp, tint = MochiTheme.colorScheme.onPrimaryContainer)
+                            SfIcon("images", size = 22.dp, tint = MochiTheme.colorScheme.onPrimaryContainer)
                         }
                     }
                 }
@@ -669,7 +707,7 @@ fun MomentsTab() {
             title = "动态详情",
             navigationIcon = {
                 MochiBarIconButton(onClick = { shareOptionsSheet.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )
@@ -679,22 +717,22 @@ fun MomentsTab() {
                 MochiListRow(
                     title = "作者",
                     value = moment?.authorName.orEmpty().ifBlank { authorName },
-                    leading = { MochiLucideIcon("user-round") },
+                    leading = { SfIcon("user-round") },
                 )
                 MochiListRow(
                     title = "发布时间",
                     value = if (moment != null) formatFullTime(moment.createdAt) else "-",
-                    leading = { MochiLucideIcon("clock") },
+                    leading = { SfIcon("clock") },
                 )
                 MochiListRow(
                     title = "互动",
                     value = if (moment != null) "${moment.likeCount} 赞 · ${moment.comments.size} 条评论" else "-",
-                    leading = { MochiLucideIcon("heart") },
+                    leading = { SfIcon("heart") },
                 )
                 MochiListRow(
                     title = "收藏状态",
                     value = if (isFavorited) "已收藏" else "未收藏",
-                    leading = { MochiLucideIcon("bookmark") },
+                    leading = { SfIcon("bookmark") },
                 )
             }
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -783,7 +821,7 @@ private fun MomentsCoverHeader(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                MochiLucideIcon("images", size = 30.dp, tint = cs.onSurfaceVariant.copy(alpha = 0.78f))
+                SfIcon("images", size = 30.dp, tint = cs.onSurfaceVariant.copy(alpha = 0.78f))
                 Text(
                     text = "还没有封面背景",
                     style = MochiTheme.textStyles.footnote.emphasized(),
@@ -845,19 +883,19 @@ private fun MomentCard(
                     items = persistentListOf(
                         MochiItem(
                             label = "复制文字",
-                            icon = { tint -> MochiLucideIcon("copy", tint = tint) },
+                            icon = { tint -> SfIcon("copy", tint = tint) },
                         ),
                         if (own) {
                             MochiItem(
                                 label = "删除",
                                 destructive = true,
                                 divider = true,
-                                icon = { tint -> MochiLucideIcon("trash-2", tint = tint) },
+                                icon = { tint -> SfIcon("trash-2", tint = tint) },
                             )
                         } else {
                             MochiItem(
                                 label = "分享",
-                                icon = { tint -> MochiLucideIcon("share-2", tint = tint) },
+                                icon = { tint -> SfIcon("share-2", tint = tint) },
                             )
                         },
                     ),
@@ -876,7 +914,7 @@ private fun MomentCard(
                         }
                     },
                 ) {
-                    MochiLucideIcon("ellipsis", contentDescription = "更多操作")
+                    SfIcon("ellipsis", contentDescription = "更多操作")
                 }
             }
 
@@ -899,7 +937,7 @@ private fun MomentCard(
                         items = persistentListOf(
                             MochiItem(
                                 label = "查看大图",
-                                icon = { tint -> MochiLucideIcon("image", tint = tint) },
+                                icon = { tint -> SfIcon("image", tint = tint) },
                                 onClick = { lightbox.open(att.path) },
                             ),
                         ),
@@ -960,7 +998,7 @@ private fun MomentCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    MochiLucideIcon("map-pin", size = 14.dp, tint = MochiTheme.colorScheme.onSurfaceVariant)
+                    SfIcon("map-pin", size = 14.dp, tint = MochiTheme.colorScheme.onSurfaceVariant)
                     Text(
                         text = moment.location.orEmpty(),
                         style = MochiTheme.textStyles.footnote,
@@ -984,7 +1022,7 @@ private fun MomentCard(
                         }
                     },
                     leadingIcon = {
-                        MochiLucideIcon(
+                        SfIcon(
                             "heart",
                             size = 16.dp,
                             style = if (moment.likedByMe) MochiIconStyle.Filled else MochiIconStyle.Outline,
@@ -998,11 +1036,11 @@ private fun MomentCard(
                         commenting = !commenting
                         if (!commenting) replyToName = null
                     },
-                    leadingIcon = { MochiLucideIcon("message-circle", size = 16.dp) },
+                    leadingIcon = { SfIcon("message-circle", size = 16.dp) },
                 )
                 Spacer(Modifier.weight(1f))
                 MochiIconButton(onClick = { onShare(moment) }) {
-                    MochiLucideIcon("share-2", contentDescription = "分享动态")
+                    SfIcon("share-2", contentDescription = "分享动态")
                 }
             }
 
@@ -1012,7 +1050,7 @@ private fun MomentCard(
                         val deleteMenu = persistentListOf(
                             MochiEditMenuItem(
                                 label = "回复",
-                                icon = { tint -> MochiLucideIcon("reply", tint = tint, size = 18.dp) },
+                                icon = { tint -> SfIcon("reply", tint = tint, size = 18.dp) },
                             ) {
                                 replyToName = comment.authorName
                                 commenting = true
@@ -1020,7 +1058,7 @@ private fun MomentCard(
                             MochiEditMenuItem(
                                 label = "删除",
                                 destructive = true,
-                                icon = { tint -> MochiLucideIcon("trash-2", tint = tint, size = 18.dp) },
+                                icon = { tint -> SfIcon("trash-2", tint = tint, size = 18.dp) },
                             ) {
                                 scope.launch {
                                     runCatching { graph.moments.deleteComment(moment.id, comment.id) }
@@ -1086,7 +1124,7 @@ private fun MomentCard(
                             style = MochiButtonStyle.Filled,
                             size = 36.dp,
                         ) {
-                            MochiLucideIcon("send", size = 16.dp, contentDescription = "发送评论")
+                            SfIcon("send", size = 16.dp, contentDescription = "发送评论")
                         }
                     },
                 )

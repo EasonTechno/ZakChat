@@ -58,10 +58,10 @@ class ApiException(
 
     /** 按错误码映射面向用户的中文提示（不直接展示服务端 message）。 */
     fun userMessage(): String {
-        if (isNetwork) return message.orEmpty().ifBlank { "无法连接服务端，请检查网络与服务端地址" }
-        return when (code) {
+        if (isNetwork) return neutralizeCopy(message.orEmpty().ifBlank { "无法连接服务端，请检查网络与服务端地址" })
+        val mapped = when (code) {
             "invalid_credentials" -> "账号或密码错误"
-            "virtual_login_forbidden" -> "虚拟联系人账号不能登录"
+            "virtual_login_forbidden" -> "该账号不能登录"
             "account_disabled" -> "账号已注销或停用"
             "unauthorized", "token_expired" -> "登录已过期，请重新登录"
             "refresh_token_invalid", "refresh_token_reused" -> "登录已失效，请重新登录"
@@ -135,12 +135,21 @@ class ApiException(
                 }
             }
         }
+        return neutralizeCopy(mapped)
     }
+
+    private fun neutralizeCopy(text: String): String = text
+        .replace("虚拟联系人", "联系人")
+        .replace("AI 联系人", "联系人")
+        .replace("虚拟", "")
+        .replace("机器人", "助手")
+        .replace("代它说话", "发送")
+        .replace("代发", "发送")
 
     private fun validationMessage(): String {
         val reason = details?.optString("reason", "").orEmpty()
         if (reason == "insufficient_impersonation_samples") {
-            return "代它说话样本少于 3 条，无法进行人格蒸馏"
+            return "样本少于 3 条，无法进行人格蒸馏"
         }
         val field = details?.optString("field", "").orEmpty()
         return when (field) {
@@ -261,7 +270,12 @@ interface ZakChatApi {
     suspend fun putAiConfig(provider: String, baseUrl: String?, model: String, apiKey: String?): AiConfig
     suspend fun deleteAiConfig()
     suspend fun testAiConfig(): AiConfigTestResult
-    suspend fun createAiSuggestions(refresh: Boolean = false, context: String? = null): AiSuggestionsResult
+    suspend fun createAiSuggestions(
+        refresh: Boolean = false,
+        context: String? = null,
+        mode: String? = null,
+        replaceCardId: String? = null,
+    ): AiSuggestionsResult
 
     // ---------------------------------------------------------------- 应用内更新
     /** GET /api/v1/app/latest；服务端未提供时返回 null。 */

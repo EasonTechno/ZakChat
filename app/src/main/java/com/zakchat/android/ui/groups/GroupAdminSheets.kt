@@ -17,7 +17,7 @@ import ui.feice.mochi.basic.MochiSheet
 import ui.feice.mochi.basic.MochiSheetContent
 import ui.feice.mochi.basic.MochiSheetHeader
 import ui.feice.mochi.basic.MochiSheetState
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.picker.MochiWheelPicker
 import ui.feice.mochi.picker.MochiWheelPickerGroup
@@ -41,7 +41,7 @@ fun MuteDurationSheet(
             title = if (targetName.isBlank()) "禁言" else "禁言「$targetName」",
             navigationIcon = {
                 MochiBarIconButton(onClick = { if (!submitting) state.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )
@@ -89,7 +89,7 @@ fun GroupNicknameSheet(
             title = "修改群昵称",
             navigationIcon = {
                 MochiBarIconButton(onClick = { if (!saving) state.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )
@@ -135,7 +135,7 @@ fun MentionAllSheet(
             title = "@全体成员",
             navigationIcon = {
                 MochiBarIconButton(onClick = { if (!sending) state.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )

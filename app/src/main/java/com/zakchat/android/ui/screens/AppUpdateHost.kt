@@ -34,7 +34,7 @@ import ui.feice.mochi.basic.MochiSheetHeader
 import ui.feice.mochi.basic.Text
 import ui.feice.mochi.basic.rememberMochiSheetState
 import ui.feice.mochi.effect.content.MochiExpandableText
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.theme.MochiTheme
@@ -85,7 +85,7 @@ fun AppUpdateHost(graph: AppGraph) {
                     graph.appUpdate.dismiss()
                     sheet.hide()
                 }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )
@@ -99,7 +99,7 @@ fun AppUpdateHost(graph: AppGraph) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    MochiLucideIcon("download", size = 24.dp, tint = MochiTheme.colorScheme.primary)
+                    SfIcon("download", size = 24.dp, tint = MochiTheme.colorScheme.primary)
                     Column(Modifier.weight(1f)) {
                         Text(
                             text = "ZakChat ${current.versionName}",
@@ -195,7 +195,7 @@ fun AppUpdateHost(graph: AppGraph) {
                         MochiListRow(
                             title = "下载失败",
                             subtitle = state.message,
-                            leading = { MochiLucideIcon("circle-alert") },
+                            leading = { SfIcon("circle-alert") },
                         )
                         MochiLoadingButton(
                             onClick = {
@@ -215,7 +215,7 @@ fun AppUpdateHost(graph: AppGraph) {
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                MochiLucideIcon("circle-check", size = 18.dp, tint = MochiTheme.colorScheme.primary)
+                                SfIcon("circle-check", size = 18.dp, tint = MochiTheme.colorScheme.primary)
                                 Text(
                                     text = "安装包已校验，点击安装完成更新",
                                     style = MochiTheme.textStyles.subhead,

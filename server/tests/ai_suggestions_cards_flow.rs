@@ -15,7 +15,7 @@ fn batch_cards(tag: &str) -> String {
                 "id": "Focus Card!",
                 "title": "回复未读消息",
                 "body": format!("{tag} 有 2 条未读消息，回一句就好"),
-                "icon": "message-circle",
+                "icon": "message.fill",
                 "accent": "accent",
                 "action": {"label": "查看会话", "route": "open_chats"},
                 // Legacy/hostile HTML fields must be ignored and never echoed.
@@ -47,7 +47,7 @@ fn second_batch_cards() -> String {
     json!({
         "cards": [
             {"id": "stats", "title": "看看动态", "body": "第二批：今日动态 2 条", "icon": "camera", "accent": "accent2", "action": {"label": "看朋友圈", "route": "open_moments"}},
-            {"id": "mood", "title": "轻松一刻", "body": "第二批：休息一下喝杯茶", "icon": "coffee", "accent": "accent"},
+            {"id": "mood", "title": "轻松一刻", "body": "第二批：休息一下喝杯茶", "icon": "clock", "accent": "accent"},
             {"id": "quote", "title": "给自己打气", "body": "第二批：今天也可以慢慢来", "icon": "sparkles", "accent": "neutral"}
         ]
     })
@@ -107,7 +107,7 @@ async fn structured_cards_cache_refresh_replace_and_legacy_compat() {
     let card = &cards[0];
     assert_eq!(card["title"], "回复未读消息");
     assert_eq!(card["body"], "第一版 有 2 条未读消息，回一句就好");
-    assert_eq!(card["icon"], "message-circle");
+    assert_eq!(card["icon"], "message.fill");
     assert_eq!(card["accent"], "accent");
     assert_eq!(card["action"]["label"], "查看会话");
     assert_eq!(card["action"]["route"], "open_chats");
@@ -117,11 +117,13 @@ async fn structured_cards_cache_refresh_replace_and_legacy_compat() {
     assert!(card.get("height").is_none());
     assert!(!first.body.to_string().contains("<script"));
     assert!(!first.body.to_string().contains("window.parent"));
-    // Invalid route dropped, accent alias mapped, string action accepted, emoji icon kept.
+    // Invalid route dropped, accent alias mapped, string action accepted.
     assert_eq!(cards[1]["accent"], "accent2");
     assert_eq!(cards[1]["action"]["label"], "打开");
     assert!(cards[1]["action"].get("route").is_none());
-    assert_eq!(cards[2]["icon"], "👋");
+    // Emoji icon is rejected (icon omitted); no emoji leaks in response.
+    assert!(cards[2].get("icon").is_none());
+    assert!(!first.body.to_string().contains("👋"));
     assert_eq!(cards[2]["action"]["label"], "处理");
     assert_eq!(first.body["items"].as_array().unwrap().len(), 3);
     assert_eq!(first.body["items"][0]["title"], "回复未读消息");

@@ -881,10 +881,18 @@ class LocalChatRepository(
             updateConversationPreviewLocked(message.conversationId, _messages.value.lastOrNull { it.conversationId == message.conversationId })
         }
         try {
-            val remote = mapPovRemoteMessage(
-                api.recallMessage(serverConversationId(message.conversationId), serverMessageId(message)),
-                message,
-            )
+            val recallConvId = serverConversationId(message.conversationId)
+            val recallMsgId = serverMessageId(message)
+            val rawRemote = try {
+                api.recallMessage(recallConvId, recallMsgId)
+            } catch (e: ApiException) {
+                if (recallConvId != message.conversationId || recallMsgId != message.id) {
+                    api.recallMessage(message.conversationId, message.id)
+                } else {
+                    throw e
+                }
+            }
+            val remote = mapPovRemoteMessage(rawRemote, message)
             locked {
                 val merged = remote.copy(
                     text = if (remote.deleted && remote.deleteKind != "delete") optimistic.text else remote.text,

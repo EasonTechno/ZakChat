@@ -755,7 +755,21 @@ fun ChatScreen(conversationId: String) {
                                                 viewerPhotos = photos
                                                 photoViewer.show()
                                             },
-                                            canRecall = message.outgoing || message.senderId in ownedVirtualIds,
+                                            canRecall = run {
+                                                val nowMs = System.currentTimeMillis()
+                                                val virtualOwned = message.senderId in ownedVirtualIds &&
+                                                    message.source in setOf("ai", "impersonation")
+                                                val callerInConversation = conversation.impersonatorId == null ||
+                                                    conversation.kind == ConversationKind.Group ||
+                                                    conversation.peerId == profile.id.ifBlank { ME_ID }
+                                                if (virtualOwned) {
+                                                    callerInConversation
+                                                } else {
+                                                    message.outgoing && message.source == "user" &&
+                                                        nowMs >= message.createdAt &&
+                                                        nowMs - message.createdAt <= 120_000L
+                                                }
+                                            },
                                             onReply = { replyToId = it.id },
                                             onForward = {
                                                 forwardMessage = it
@@ -1100,8 +1114,16 @@ fun ChatScreen(conversationId: String) {
     // 对照官方 ShareSheetPage：MochiSharePreview + MochiShareContact 最近联系人 + MochiShareTarget 目标条
     // + MochiShareAction 分组/置顶/拖拽排序（顺序持久化）+ mochiSheetBackdrop 背景收缩。
     val forward = forwardMessage
-    val forwardText = forward?.let { it.text.ifBlank { messagePreviewText(it) } }.orEmpty()
-    val forwardUrl = remember(forward) { findFirstUrl(forward?.text.orEmpty()) }
+    val forwardText = forward?.let { msg ->
+        if (msg.kind == MessageKind.Text) {
+            ChatRecordCodec.decode(msg.text)?.let { ChatRecordCodec.toPlainText(it) } ?: msg.text.ifBlank { messagePreviewText(msg) }
+        } else {
+            msg.text.ifBlank { messagePreviewText(msg) }
+        }
+    }.orEmpty()
+    val forwardUrl = remember(forward) {
+        if (forward?.kind == MessageKind.Text && ChatRecordCodec.isRecord(forward.text)) null else findFirstUrl(forward?.text.orEmpty())
+    }
     val forwardImages = forward?.attachments?.filter { it.isImage }.orEmpty()
     val favoriteKey = forward?.let { "message:${it.id}" }
     val isFavorited = favoriteKey != null && favoriteKey in favoriteIds
@@ -1384,6 +1406,7 @@ fun ChatScreen(conversationId: String) {
         preview = MochiSharePreview(
             title = forward?.let { msg ->
                 when {
+                    msg.kind == MessageKind.Text && ChatRecordCodec.isRecord(msg.text) -> ChatRecordCodec.previewTitle(msg.text) ?: "聊天记录"
                     msg.text.isNotBlank() -> msg.text.replace('\n', ' ').take(28)
                     msg.attachments.isNotEmpty() -> "${attachmentLabel(msg.attachments.first())}（${msg.attachments.size}）"
                     else -> messagePreviewText(msg)
@@ -1671,7 +1694,7 @@ private fun MessageBubbleBlock(
         saveableAttachments,
     ) {
         val list = mutableListOf<MochiItem>()
-        if (linkUrl != null && !message.deleted) {
+        if (linkUrl != null && !message.deleted && chatRecord == null) {
             list += MochiItem(
                 label = "在浏览器中打开",
                 icon = { tint -> SfIcon("globe", tint = tint) },
@@ -1831,11 +1854,35 @@ private fun MessageBubbleBlock(
                 previewCornerRadius = 24.dp,
                 onPreviewClick = when {
                     selectionMode -> null
+                    chatRecord != null -> null
                     firstImagePath != null -> ({ lightbox.open(firstImagePath) })
                     linkUrl != null -> ({ browser.open(linkUrl) })
                     else -> null
                 },
                 preview = when {
+                    chatRecord != null -> ({
+                        Column(
+                            modifier = Modifier
+                                .width(300.dp)
+                                .clip(MochiRoundedRectangle(24.dp))
+                                .background(MochiTheme.colorScheme.surfaceContainerHigh)
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = chatRecord.title.ifBlank { "聊天记录" },
+                                style = MochiTheme.textStyles.subhead.emphasized(),
+                                color = MochiTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${chatRecord.entries.size} 条聊天记录",
+                                style = MochiTheme.textStyles.footnote,
+                                color = MochiTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    })
                     firstImagePath != null -> ({
                         Box(
                             modifier = Modifier

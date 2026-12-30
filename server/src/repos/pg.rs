@@ -1252,7 +1252,7 @@ impl AttachmentRepo for PgAttachmentRepo {
         limit: i64,
     ) -> AppResult<Vec<Attachment>> {
         Ok(sqlx::query_as::<_, Attachment>(&format!(
-            "SELECT {A_COLS} FROM attachments a WHERE a.status='ready' AND a.purpose IN ('avatar','moment_image') AND a.created_at < $1 AND NOT EXISTS (SELECT 1 FROM users u WHERE u.avatar_attachment_id=a.id) AND NOT EXISTS (SELECT 1 FROM groups g WHERE g.avatar_attachment_id=a.id) AND NOT EXISTS (SELECT 1 FROM moments_media mm WHERE mm.attachment_id=a.id) ORDER BY a.created_at ASC LIMIT $2"
+            "SELECT {A_COLS} FROM attachments a WHERE a.status='ready' AND a.purpose IN ('avatar','moment_image') AND a.created_at < $1 AND NOT EXISTS (SELECT 1 FROM users u WHERE u.avatar_attachment_id=a.id OR u.avatar_url LIKE '%'||a.id::text||'%') AND NOT EXISTS (SELECT 1 FROM groups g WHERE g.avatar_attachment_id=a.id) AND NOT EXISTS (SELECT 1 FROM moments_media mm WHERE mm.attachment_id=a.id) AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id) ORDER BY a.created_at ASC LIMIT $2"
         ))
         .bind(created_before)
         .bind(limit)

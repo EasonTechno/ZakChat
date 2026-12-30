@@ -1263,6 +1263,29 @@ async fn moments_avatars_unaffected_and_orphan_cleanup() {
         PNG_HEADER,
     )
     .await;
+    // An avatar referenced only through a legacy avatar_url (which embeds the
+    // attachment id in its path) must not be treated as an orphan.
+    let (legacy_avatar_id, _legacy_avatar_url, legacy_avatar_key) = upload_with_meta(
+        &app,
+        &bob.token,
+        "avatar",
+        "legacy-avatar.png",
+        "image/png",
+        PNG_HEADER,
+    )
+    .await;
+    let legacy_url = format!(
+        "https://example.com/u/{}/avatar/{}/legacy.png",
+        bob.id, legacy_avatar_id
+    );
+    let patched_bob = app
+        .patch(
+            "/api/v1/me",
+            Some(&bob.token),
+            json!({"avatar_url": legacy_url}),
+        )
+        .await;
+    assert_eq!(patched_bob.status, StatusCode::OK, "{}", patched_bob.body);
 
     let future = chrono::Utc::now()
         + chrono::Duration::seconds(app.state.config.media_orphan_ttl_secs + 3600);
@@ -1286,6 +1309,10 @@ async fn moments_avatars_unaffected_and_orphan_cleanup() {
     assert!(
         !mock.contains(&loose_moment_key),
         "unlinked moment image object must be deleted"
+    );
+    assert!(
+        mock.contains(&legacy_avatar_key),
+        "avatar referenced by legacy avatar_url must remain"
     );
     assert!(mock.contains(&live_key), "linked live object must remain");
     for loose_id in [&loose_avatar_id, &loose_moment_id] {

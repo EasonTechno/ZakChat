@@ -1416,9 +1416,15 @@ impl AttachmentRepo for MemoryAttachmentRepo {
                         && a.created_at < created_before
                         && !db.moments_media.iter().any(|mm| mm.attachment_id == a.id)
                         && !db
-                            .users
+                            .message_attachments
                             .iter()
-                            .any(|u| u.avatar_attachment_id == Some(a.id))
+                            .any(|(_, aid, _)| *aid == a.id)
+                        && !db.users.iter().any(|u| {
+                            u.avatar_attachment_id == Some(a.id)
+                                || u.avatar_url
+                                    .as_deref()
+                                    .is_some_and(|url| url.contains(&a.id.to_string()))
+                        })
                         && !db
                             .groups
                             .iter()

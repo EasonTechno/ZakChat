@@ -19,7 +19,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use zakchat_server::config::Config;
-use zakchat_server::models::attachment::AttachmentStatus;
+use zakchat_server::models::attachment::{AttachmentPurpose, AttachmentStatus};
 use zakchat_server::models::virtual_contact::VcRunEventKind;
 use zakchat_server::services::reply::{
     ReplyContext, ReplyEngine, ReplyEngineError, ReplyGeneration, ReplyProgressEvent,
@@ -441,4 +441,50 @@ async fn workspace_send_file_tool_and_tool_events_attach_media() {
     assert_eq!(bytes, b"EVENT-PNG-BYTES");
 
     let _ = std::fs::remove_dir_all(&app_b.state.config.workspace_root);
+}
+
+#[tokio::test]
+async fn workspace_file_publish_enforces_purpose_mime_and_size_limits() {
+    let (mock_s3, _store) = spawn_mock_s3().await;
+    let mut config = media_config(&mock_s3);
+    config.media_max_image_bytes = 16;
+    let app = build_test_app_with(config, Arc::new(StubReplyEngine), None, None).await;
+    let (_owner, _friend, contact_id, _conv_id) = setup_vc_conversation(&app, "cap").await;
+    let contact_uuid = Uuid::parse_str(&contact_id).unwrap();
+    let write = app.state.workspace.execute_tool(
+        contact_uuid,
+        "workspace_write",
+        &json!({"path": "pics/big.png", "content": "0123456789abcdefX"}),
+    );
+    assert_eq!(write["ok"], true, "{write}");
+    let err = zakchat_server::services::reply_media::publish_workspace_file(
+        &app.state,
+        contact_uuid,
+        "pics/big.png",
+        None,
+    )
+    .await
+    .expect_err("image above purpose cap must be rejected");
+    assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(err.code(), "payload_too_large");
+
+    // Non-image files keep the larger file-purpose cap.
+    let write_txt = app.state.workspace.execute_tool(
+        contact_uuid,
+        "workspace_write",
+        &json!({"path": "docs/note.txt", "content": "0123456789abcdefX"}),
+    );
+    assert_eq!(write_txt["ok"], true, "{write_txt}");
+    let att = zakchat_server::services::reply_media::publish_workspace_file(
+        &app.state,
+        contact_uuid,
+        "docs/note.txt",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(att.purpose, AttachmentPurpose::ChatFile);
+    assert_eq!(att.mime_type, "text/plain");
+    assert_eq!(att.size_bytes, 17);
+    let _ = std::fs::remove_dir_all(&app.state.config.workspace_root);
 }

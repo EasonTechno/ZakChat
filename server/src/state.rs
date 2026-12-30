@@ -10,6 +10,7 @@ use crate::realtime::{RealtimeTransport, WsHub};
 use crate::repos::Repos;
 use crate::services::ai::AiService;
 use crate::services::mail::EmailSender;
+use crate::services::media_rate_limit::MediaRateLimiter;
 use crate::services::reply::{ReplyEngine, ToolRegistry};
 use crate::services::sandbox::SandboxOrchestrator;
 use crate::services::sandbox_token::SandboxJwtService;
@@ -41,6 +42,8 @@ pub struct AppState {
     pub email_sender: Arc<dyn EmailSender>,
     /// User-level BYOK AI service (encrypted keys, LLM client, suggestions).
     pub ai: Arc<AiService>,
+    /// Sliding-window limiter for media upload/complete/content endpoints.
+    pub media_rate_limiter: Arc<MediaRateLimiter>,
 }
 
 impl AppState {
@@ -67,6 +70,7 @@ impl AppState {
         );
         let workspace = Arc::new(WorkspaceStore::from_config(&config));
         let ai = Arc::new(AiService::from_config(&config, repos.clone()));
+        let media_rate_limiter = Arc::new(MediaRateLimiter::new());
         Self {
             config,
             repos,
@@ -84,6 +88,7 @@ impl AppState {
             workspace,
             email_sender,
             ai,
+            media_rate_limiter,
         }
     }
 }

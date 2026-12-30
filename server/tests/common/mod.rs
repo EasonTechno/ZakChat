@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt;
@@ -24,6 +24,144 @@ use zakchat_server::services::sandbox_docker::{
 use zakchat_server::services::vc_queue::VcQueue;
 use zakchat_server::state::AppState;
 use zakchat_server::storage::S3Presigner;
+
+#[derive(Clone, Default)]
+pub struct MockS3 {
+    objects: Arc<Mutex<HashMap<String, MockS3Object>>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MockS3Object {
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+}
+
+impl MockS3 {
+    fn key(path_and_query: &str) -> &str {
+        path_and_query.split('?').next().unwrap_or(path_and_query)
+    }
+
+    pub fn contains(&self, path_and_query: &str) -> bool {
+        self.objects
+            .lock()
+            .unwrap()
+            .contains_key(Self::key(path_and_query))
+    }
+
+    pub fn len(&self) -> usize {
+        self.objects.lock().unwrap().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, path_and_query: &str) -> Option<MockS3Object> {
+        self.objects
+            .lock()
+            .unwrap()
+            .get(Self::key(path_and_query))
+            .cloned()
+    }
+
+    /// Sorted snapshot of stored object paths (for diagnostics in assertions).
+    pub fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.objects.lock().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+}
+
+async fn mock_s3_handler(
+    AxumState(store): AxumState<MockS3>,
+    method: AxumMethod,
+    uri: AxumUri,
+    headers: AxumHeaderMap,
+    body: Bytes,
+) -> AxumResponse {
+    let key = uri.path().to_string();
+    match method {
+        AxumMethod::PUT => {
+            // S3 CopyObject: PUT to the destination key carrying the signed
+            // `x-amz-copy-source: /bucket/source_key` header.
+            if let Some(source) = headers
+                .get("x-amz-copy-source")
+                .and_then(|v| v.to_str().ok())
+            {
+                let source_obj = store.objects.lock().unwrap().get(source).cloned();
+                return match source_obj {
+                    Some(obj) => {
+                        store.objects.lock().unwrap().insert(key, obj);
+                        (StatusCode::OK, "ok").into_response()
+                    }
+                    None => (StatusCode::NOT_FOUND, "missing").into_response(),
+                };
+            }
+            let content_type = headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            store.objects.lock().unwrap().insert(
+                key,
+                MockS3Object {
+                    bytes: body.to_vec(),
+                    content_type,
+                },
+            );
+            (StatusCode::OK, "ok").into_response()
+        }
+        AxumMethod::GET | AxumMethod::HEAD => {
+            let obj = store.objects.lock().unwrap().get(&key).cloned();
+            match obj {
+                Some(o) => {
+                    let len = o.bytes.len();
+                    let body = if method == AxumMethod::HEAD {
+                        Body::empty()
+                    } else {
+                        Body::from(o.bytes)
+                    };
+                    axum::http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, o.content_type)
+                        .header(header::CONTENT_LENGTH, len.to_string())
+                        .body(body)
+                        .unwrap()
+                }
+                None => (StatusCode::NOT_FOUND, "missing").into_response(),
+            }
+        }
+        AxumMethod::DELETE => {
+            store.objects.lock().unwrap().remove(&key);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    }
+}
+
+/// Starts an in-memory S3-compatible mock server (PUT/GET/HEAD/DELETE).
+pub async fn spawn_mock_s3() -> (String, MockS3) {
+    let store = MockS3::default();
+    let router = AxumRouter::new()
+        .fallback(mock_s3_handler)
+        .with_state(store.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock s3");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}"), store)
+}
+
+async fn ensure_default_mock_s3(config: &mut Config) {
+    if config.s3.endpoint == "http://localhost:9000" && config.s3.internal_endpoint.is_none() {
+        let (url, _store) = spawn_mock_s3().await;
+        config.s3.endpoint = url.clone();
+        config.s3.internal_endpoint = Some(url);
+    }
+}
 
 pub struct TestApp {
     pub state: Arc<AppState>,
@@ -76,6 +214,8 @@ pub async fn build_test_app_with_transport(
     engine: Arc<dyn ReplyEngine>,
     extra: Arc<dyn RealtimeTransport>,
 ) -> TestApp {
+    let mut config = config;
+    ensure_default_mock_s3(&mut config).await;
     let repos = Repos::memory();
     let runtime = build_execution_runtime_with(&config, &repos, None).expect("test runtime");
     let ws_hub = Arc::new(WsHub::new());
@@ -106,6 +246,8 @@ pub async fn build_test_app_with_transport(
 /// Test app whose reply engine is built by `runtime::build_execution_runtime`
 /// from `config` (e.g. `SANDBOX_RUNNER=local` with a fake local agent CLI).
 pub async fn test_app_with_runtime(config: Config) -> TestApp {
+    let mut config = config;
+    ensure_default_mock_s3(&mut config).await;
     let repos = Repos::memory();
     let runtime = build_execution_runtime_with(&config, &repos, None).expect("test runtime");
     let ws_hub = Arc::new(WsHub::new());
@@ -134,6 +276,8 @@ pub async fn test_app_with_runtime(config: Config) -> TestApp {
 /// Test app wired with a real `DockerSandboxOrchestrator` over FakeDockerBackend
 /// sharing the same in-memory repos as the HTTP handlers.
 pub async fn test_app_with_fake_docker(config: Config, backend: Arc<FakeDockerBackend>) -> TestApp {
+    let mut config = config;
+    ensure_default_mock_s3(&mut config).await;
     let repos = Repos::memory();
     let orchestrator: Arc<dyn SandboxOrchestrator> = Arc::new(DockerSandboxOrchestrator::new(
         backend,
@@ -172,6 +316,8 @@ pub async fn build_test_app_with_email(
     engine: Arc<dyn ReplyEngine>,
     email_sender: Arc<dyn EmailSender>,
 ) -> TestApp {
+    let mut config = config;
+    ensure_default_mock_s3(&mut config).await;
     let repos = Repos::memory();
     let runtime = build_execution_runtime_with(&config, &repos, None).expect("test runtime");
     let ws_hub = Arc::new(WsHub::new());
@@ -202,6 +348,8 @@ pub async fn build_test_app_with(
     orchestrator: Option<Arc<dyn SandboxOrchestrator>>,
     queue: Option<Arc<dyn VcQueue>>,
 ) -> TestApp {
+    let mut config = config;
+    ensure_default_mock_s3(&mut config).await;
     let repos = Repos::memory();
     let runtime =
         build_execution_runtime_with(&config, &repos, orchestrator).expect("test runtime");
@@ -541,19 +689,46 @@ pub async fn send_text(app: &TestApp, token: &str, conv_id: &str, content: &str)
     .await
 }
 
-pub async fn upload_ready(
+pub const DEFAULT_UPLOAD_BYTES: &[u8] = b"zakchat-test-media-bytes";
+
+/// PUTs bytes directly to a (mock) S3 presigned upload URL with the headers
+/// returned by `POST /media/uploads`.
+pub async fn put_object_bytes(upload_url: &str, headers: &[Value], bytes: &[u8]) {
+    use reqwest::header::{HeaderName, HeaderValue};
+    let mut request = reqwest::Client::new().put(upload_url).body(bytes.to_vec());
+    for h in headers {
+        if let (Some(name), Some(value)) = (h["name"].as_str(), h["value"].as_str()) {
+            request = request.header(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+    }
+    let response = request.send().await.expect("PUT to mock S3 failed");
+    assert!(
+        response.status().is_success(),
+        "PUT to mock S3 returned {}",
+        response.status()
+    );
+}
+
+pub async fn upload_ready_with(
     app: &TestApp,
     token: &str,
     purpose: &str,
     filename: &str,
     mime: &str,
+    bytes: &[u8],
 ) -> String {
     let res = app
         .post(
             "/api/v1/media/uploads",
             Some(token),
             Some(json!({
-                "purpose": purpose, "filename": filename, "mime_type": mime, "size_bytes": 1234
+                "purpose": purpose,
+                "filename": filename,
+                "mime_type": mime,
+                "size_bytes": bytes.len() as i64
             })),
         )
         .await;
@@ -564,6 +739,8 @@ pub async fn upload_ready(
         res.body
     );
     let attachment_id = res.body["attachment_id"].as_str().unwrap().to_string();
+    let upload_url = res.str("upload_url").to_string();
+    put_object_bytes(&upload_url, res.arr("headers"), bytes).await;
     let complete = app
         .post(
             &format!("/api/v1/media/uploads/{attachment_id}/complete"),
@@ -578,6 +755,16 @@ pub async fn upload_ready(
         complete.body
     );
     attachment_id
+}
+
+pub async fn upload_ready(
+    app: &TestApp,
+    token: &str,
+    purpose: &str,
+    filename: &str,
+    mime: &str,
+) -> String {
+    upload_ready_with(app, token, purpose, filename, mime, DEFAULT_UPLOAD_BYTES).await
 }
 
 pub async fn send_friend_request(app: &TestApp, from: &TestUser, to_id: &str) -> TestResponse {

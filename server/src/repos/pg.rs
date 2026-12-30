@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::models::ai::UserAiSetting;
-use crate::models::attachment::Attachment;
+use crate::models::attachment::{Attachment, CompleteAttachmentParams};
 use crate::models::conversation::{Conversation, ConversationMember};
 use crate::models::email_code::{EmailCode, EmailCodePurpose};
 use crate::models::friend::{Friendship, FriendshipStatus};
@@ -987,10 +987,16 @@ impl MessageRepo for PgMessageRepo {
             .fetch_optional(&mut *tx)
             .await?;
         if row.is_some() {
-            sqlx::query("DELETE FROM message_attachments WHERE message_id=$1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            // Keep message_attachments rows so the tombstone ↔ attachment
+            // relation remains auditable and on-demand revocation can detect
+            // legacy tombstoned messages; invalidate linked attachments now.
+            sqlx::query(
+                "UPDATE attachments SET status='deleted', deleted_at=COALESCE(deleted_at,$2) WHERE id IN (SELECT attachment_id FROM message_attachments WHERE message_id=$1)",
+            )
+            .bind(id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(row)
@@ -1132,23 +1138,16 @@ impl AttachmentRepo for PgAttachmentRepo {
         .fetch_all(&self.pool)
         .await?)
     }
-    async fn complete(
-        &self,
-        id: Uuid,
-        uploader_id: Uuid,
-        width: Option<i32>,
-        height: Option<i32>,
-        sha256: Option<String>,
-        now: DateTime<Utc>,
-    ) -> AppResult<Option<Attachment>> {
-        let sql = format!("UPDATE attachments SET status='ready', width=COALESCE($3,width), height=COALESCE($4,height), sha256=COALESCE($5,sha256), completed_at=$6 WHERE id=$1 AND uploader_id=$2 AND status='pending' RETURNING {A_COLS}");
+    async fn complete(&self, params: CompleteAttachmentParams) -> AppResult<Option<Attachment>> {
+        let sql = format!("UPDATE attachments SET status='ready', object_key=$3, width=COALESCE($4,width), height=COALESCE($5,height), sha256=COALESCE($6,sha256), completed_at=$7 WHERE id=$1 AND uploader_id=$2 AND status='pending' RETURNING {A_COLS}");
         Ok(sqlx::query_as::<_, Attachment>(&sql)
-            .bind(id)
-            .bind(uploader_id)
-            .bind(width)
-            .bind(height)
-            .bind(sha256)
-            .bind(now)
+            .bind(params.id)
+            .bind(params.uploader_id)
+            .bind(&params.object_key)
+            .bind(params.width)
+            .bind(params.height)
+            .bind(params.sha256)
+            .bind(params.now)
             .fetch_optional(&self.pool)
             .await?)
     }
@@ -1169,12 +1168,19 @@ impl AttachmentRepo for PgAttachmentRepo {
         let visible: bool = sqlx::query_scalar(
             "SELECT EXISTS(
                 SELECT 1 FROM attachments a
-                WHERE a.id=$1 AND a.status='ready' AND (a.uploader_id=$2 OR a.purpose='avatar')
+                WHERE a.id=$1 AND a.status='ready' AND a.deleted_at IS NULL
+                  AND (a.uploader_id=$2 OR a.purpose='avatar')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM message_attachments ma2
+                    JOIN messages m2 ON m2.id=ma2.message_id
+                    WHERE ma2.attachment_id=a.id AND m2.deleted_at IS NOT NULL
+                  )
              ) OR EXISTS(
                 SELECT 1 FROM message_attachments ma
                 JOIN messages m ON m.id=ma.message_id
                 JOIN conversation_members cm ON cm.conversation_id=m.conversation_id
                 WHERE ma.attachment_id=$1 AND cm.user_id=$2 AND cm.left_at IS NULL
+                  AND m.deleted_at IS NULL
              ) OR EXISTS(
                 SELECT 1 FROM moments_media mm
                 JOIN moments mo ON mo.id=mm.moment_id
@@ -1196,6 +1202,62 @@ impl AttachmentRepo for PgAttachmentRepo {
         .fetch_one(&self.pool)
         .await?;
         Ok(visible)
+    }
+
+    async fn is_revoked_by_message(&self, attachment_id: Uuid) -> AppResult<bool> {
+        let revoked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM message_attachments ma
+                JOIN messages m ON m.id=ma.message_id
+                WHERE ma.attachment_id=$1 AND m.deleted_at IS NOT NULL
+             )",
+        )
+        .bind(attachment_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(revoked)
+    }
+
+    async fn list_expired_pending(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: i64,
+    ) -> AppResult<Vec<Attachment>> {
+        Ok(sqlx::query_as::<_, Attachment>(&format!(
+            "SELECT {A_COLS} FROM attachments WHERE status='pending' AND created_at < $1 ORDER BY created_at ASC LIMIT $2"
+        ))
+        .bind(created_before)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn list_unlinked_ready_message_attachments(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: i64,
+    ) -> AppResult<Vec<Attachment>> {
+        Ok(sqlx::query_as::<_, Attachment>(&format!(
+            "SELECT {A_COLS} FROM attachments a WHERE a.status='ready' AND a.purpose IN ('chat_image','chat_file') AND a.created_at < $1 AND NOT EXISTS (SELECT 1 FROM message_attachments ma JOIN messages m ON m.id=ma.message_id WHERE ma.attachment_id=a.id AND m.deleted_at IS NULL) ORDER BY a.created_at ASC LIMIT $2"
+        ))
+        .bind(created_before)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn list_unlinked_ready_aux_attachments(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: i64,
+    ) -> AppResult<Vec<Attachment>> {
+        Ok(sqlx::query_as::<_, Attachment>(&format!(
+            "SELECT {A_COLS} FROM attachments a WHERE a.status='ready' AND a.purpose IN ('avatar','moment_image') AND a.created_at < $1 AND NOT EXISTS (SELECT 1 FROM users u WHERE u.avatar_attachment_id=a.id OR u.avatar_url LIKE '%'||a.id::text||'%') AND NOT EXISTS (SELECT 1 FROM groups g WHERE g.avatar_attachment_id=a.id) AND NOT EXISTS (SELECT 1 FROM moments_media mm WHERE mm.attachment_id=a.id) AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id) ORDER BY a.created_at ASC LIMIT $2"
+        ))
+        .bind(created_before)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
     }
 }
 

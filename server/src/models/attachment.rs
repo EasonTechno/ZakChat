@@ -114,3 +114,16 @@ pub struct CompleteUploadRequest {
     pub height: Option<i32>,
     pub sha256: Option<String>,
 }
+
+/// Inputs for atomically marking a pending upload ready and pointing it at its
+/// immutable final object key.
+#[derive(Debug, Clone)]
+pub struct CompleteAttachmentParams {
+    pub id: Uuid,
+    pub uploader_id: Uuid,
+    pub object_key: String,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub sha256: Option<String>,
+    pub now: DateTime<Utc>,
+}

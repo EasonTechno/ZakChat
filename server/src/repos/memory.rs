@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::models::ai::UserAiSetting;
-use crate::models::attachment::Attachment;
+use crate::models::attachment::{Attachment, CompleteAttachmentParams};
 use crate::models::conversation::{Conversation, ConversationMember, ConversationType};
 use crate::models::email_code::{EmailCode, EmailCodePurpose};
 use crate::models::friend::{Friendship, FriendshipStatus};
@@ -1066,17 +1066,30 @@ impl MessageRepo for MemoryMessageRepo {
         now: DateTime<Utc>,
     ) -> AppResult<Option<Message>> {
         self.0.with(|db| {
-            let Some(m) = db.messages.iter_mut().find(|m| m.id == id) else {
+            let Some(index) = db.messages.iter().position(|m| m.id == id) else {
                 return Ok(None);
             };
-            if m.deleted_at.is_none() {
+            if db.messages[index].deleted_at.is_none() {
+                let m = &mut db.messages[index];
                 m.deleted_at = Some(now);
                 m.delete_kind = Some(delete_kind.to_string());
                 m.deleted_by = Some(deleted_by);
                 m.content = None;
-                db.message_attachments.retain(|(mid, _, _)| *mid != id);
             }
-            Ok(Some(m.clone()))
+            let message = db.messages[index].clone();
+            let linked: Vec<Uuid> = db
+                .message_attachments
+                .iter()
+                .filter(|(mid, _, _)| *mid == id)
+                .map(|(_, aid, _)| *aid)
+                .collect();
+            for att in db.attachments.iter_mut().filter(|a| linked.contains(&a.id)) {
+                att.status = crate::models::attachment::AttachmentStatus::Deleted;
+                if att.deleted_at.is_none() {
+                    att.deleted_at = Some(now);
+                }
+            }
+            Ok(Some(message))
         })
     }
     async fn list_message_attachments(
@@ -1228,29 +1241,20 @@ impl AttachmentRepo for MemoryAttachmentRepo {
                 .collect())
         })
     }
-    async fn complete(
-        &self,
-        id: Uuid,
-        uploader_id: Uuid,
-        width: Option<i32>,
-        height: Option<i32>,
-        sha256: Option<String>,
-        now: DateTime<Utc>,
-    ) -> AppResult<Option<Attachment>> {
+    async fn complete(&self, params: CompleteAttachmentParams) -> AppResult<Option<Attachment>> {
         self.0.with(|db| {
             let pending = crate::models::attachment::AttachmentStatus::Pending;
-            let Some(a) = db
-                .attachments
-                .iter_mut()
-                .find(|a| a.id == id && a.uploader_id == uploader_id && a.status == pending)
-            else {
+            let Some(a) = db.attachments.iter_mut().find(|a| {
+                a.id == params.id && a.uploader_id == params.uploader_id && a.status == pending
+            }) else {
                 return Ok(None);
             };
             a.status = crate::models::attachment::AttachmentStatus::Ready;
-            a.width = width.or(a.width);
-            a.height = height.or(a.height);
-            a.sha256 = sha256.or_else(|| a.sha256.clone());
-            a.completed_at = Some(now);
+            a.object_key = params.object_key;
+            a.width = params.width.or(a.width);
+            a.height = params.height.or(a.height);
+            a.sha256 = params.sha256.or_else(|| a.sha256.clone());
+            a.completed_at = Some(params.now);
             Ok(Some(a.clone()))
         })
     }
@@ -1276,7 +1280,17 @@ impl AttachmentRepo for MemoryAttachmentRepo {
             let Some(att) = db.attachments.iter().find(|a| a.id == attachment_id) else {
                 return Ok(false);
             };
-            if att.status != AttachmentStatus::Ready {
+            if att.status != AttachmentStatus::Ready || att.deleted_at.is_some() {
+                return Ok(false);
+            }
+            let revoked = db.message_attachments.iter().any(|(mid, aid, _)| {
+                *aid == attachment_id
+                    && db
+                        .messages
+                        .iter()
+                        .any(|m| m.id == *mid && m.deleted_at.is_some())
+            });
+            if revoked {
                 return Ok(false);
             }
             if att.uploader_id == user_id
@@ -1287,13 +1301,13 @@ impl AttachmentRepo for MemoryAttachmentRepo {
             let in_conversation = db.message_attachments.iter().any(|(mid, aid, _)| {
                 *aid == attachment_id
                     && db.messages.iter().any(|m| {
-                        m.id == *mid && {
-                            db.conversation_members.iter().any(|cm| {
+                        m.id == *mid
+                            && m.deleted_at.is_none()
+                            && db.conversation_members.iter().any(|cm| {
                                 cm.conversation_id == m.conversation_id
                                     && cm.user_id == user_id
                                     && cm.left_at.is_none()
                             })
-                        }
                     })
             });
             if in_conversation {
@@ -1317,6 +1331,110 @@ impl AttachmentRepo for MemoryAttachmentRepo {
                     })
             });
             Ok(in_moment)
+        })
+    }
+    async fn is_revoked_by_message(&self, attachment_id: Uuid) -> AppResult<bool> {
+        self.0.with(|db| {
+            Ok(db.message_attachments.iter().any(|(mid, aid, _)| {
+                *aid == attachment_id
+                    && db
+                        .messages
+                        .iter()
+                        .any(|m| m.id == *mid && m.deleted_at.is_some())
+            }))
+        })
+    }
+    async fn list_expired_pending(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: i64,
+    ) -> AppResult<Vec<Attachment>> {
+        self.0.with(|db| {
+            let mut items: Vec<Attachment> = db
+                .attachments
+                .iter()
+                .filter(|a| {
+                    a.status == crate::models::attachment::AttachmentStatus::Pending
+                        && a.created_at < created_before
+                })
+                .cloned()
+                .collect();
+            items.sort_by_key(|a| a.created_at);
+            items.truncate(limit.max(0) as usize);
+            Ok(items)
+        })
+    }
+    async fn list_unlinked_ready_message_attachments(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: i64,
+    ) -> AppResult<Vec<Attachment>> {
+        self.0.with(|db| {
+            use crate::models::attachment::{AttachmentPurpose, AttachmentStatus};
+            let mut items: Vec<Attachment> = db
+                .attachments
+                .iter()
+                .filter(|a| {
+                    a.status == AttachmentStatus::Ready
+                        && matches!(
+                            a.purpose,
+                            AttachmentPurpose::ChatImage | AttachmentPurpose::ChatFile
+                        )
+                        && a.created_at < created_before
+                        && !db.message_attachments.iter().any(|(mid, aid, _)| {
+                            *aid == a.id
+                                && db
+                                    .messages
+                                    .iter()
+                                    .any(|m| m.id == *mid && m.deleted_at.is_none())
+                        })
+                })
+                .cloned()
+                .collect();
+            items.sort_by_key(|a| a.created_at);
+            items.truncate(limit.max(0) as usize);
+            Ok(items)
+        })
+    }
+
+    async fn list_unlinked_ready_aux_attachments(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: i64,
+    ) -> AppResult<Vec<Attachment>> {
+        self.0.with(|db| {
+            use crate::models::attachment::{AttachmentPurpose, AttachmentStatus};
+            let mut items: Vec<Attachment> = db
+                .attachments
+                .iter()
+                .filter(|a| {
+                    a.status == AttachmentStatus::Ready
+                        && matches!(
+                            a.purpose,
+                            AttachmentPurpose::Avatar | AttachmentPurpose::MomentImage
+                        )
+                        && a.created_at < created_before
+                        && !db.moments_media.iter().any(|mm| mm.attachment_id == a.id)
+                        && !db
+                            .message_attachments
+                            .iter()
+                            .any(|(_, aid, _)| *aid == a.id)
+                        && !db.users.iter().any(|u| {
+                            u.avatar_attachment_id == Some(a.id)
+                                || u.avatar_url
+                                    .as_deref()
+                                    .is_some_and(|url| url.contains(&a.id.to_string()))
+                        })
+                        && !db
+                            .groups
+                            .iter()
+                            .any(|g| g.avatar_attachment_id == Some(a.id))
+                })
+                .cloned()
+                .collect();
+            items.sort_by_key(|a| a.created_at);
+            items.truncate(limit.max(0) as usize);
+            Ok(items)
         })
     }
 }
@@ -2883,5 +3001,122 @@ impl EmailCodeRepo for MemoryEmailCodeRepo {
             code.consumed_at = Some(now);
             Ok(true)
         })
+    }
+}
+
+#[cfg(test)]
+mod media_security_unit_tests {
+    use super::*;
+    use crate::models::attachment::{AttachmentPurpose, AttachmentStatus};
+    use crate::models::message::{MessageContentType, MessageSource};
+    use serde_json::json;
+
+    fn sample_attachment(id: Uuid, uploader: Uuid, status: AttachmentStatus) -> Attachment {
+        let now = Utc::now();
+        Attachment {
+            id,
+            uploader_id: uploader,
+            purpose: AttachmentPurpose::ChatImage,
+            bucket: "bucket".into(),
+            object_key: format!("u/{uploader}/chat_image/{id}/x.png"),
+            original_filename: "x.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 16,
+            width: None,
+            height: None,
+            sha256: None,
+            status,
+            created_at: now,
+            completed_at: None,
+            deleted_at: None,
+        }
+    }
+
+    fn sample_message(id: Uuid, conversation_id: Uuid, sender_id: Uuid) -> Message {
+        let now = Utc::now();
+        Message {
+            id,
+            conversation_id,
+            group_id: None,
+            seq: 1,
+            client_msg_id: Uuid::new_v4(),
+            sender_id: Some(sender_id),
+            source: MessageSource::User,
+            actor_id: None,
+            content_type: MessageContentType::Image,
+            content: None,
+            reply_to_message_id: None,
+            mention_user_ids: vec![],
+            meta: json!({}),
+            edited_at: None,
+            deleted_at: None,
+            delete_kind: None,
+            deleted_by: None,
+            created_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_tombstoned_message_revokes_attachment_on_demand() {
+        let store = MemoryStore::new();
+        let uploader = Uuid::new_v4();
+        let conversation_id = Uuid::new_v4();
+        let att_id = Uuid::new_v4();
+        let msg_id = Uuid::new_v4();
+        let now = Utc::now();
+
+        // Simulate a legacy row: message already tombstoned, link kept, but the
+        // attachment row itself was never flipped to `deleted`.
+        store.with(|db| {
+            db.attachments
+                .push(sample_attachment(att_id, uploader, AttachmentStatus::Ready));
+            let mut msg = sample_message(msg_id, conversation_id, uploader);
+            msg.deleted_at = Some(now - chrono::Duration::hours(2));
+            msg.delete_kind = Some("recall".into());
+            db.messages.push(msg);
+            db.message_attachments.push((msg_id, att_id, 0));
+        });
+
+        let repo = MemoryAttachmentRepo(store.clone());
+        assert!(repo.is_revoked_by_message(att_id).await.unwrap());
+        assert!(
+            !repo.is_visible_to_user(att_id, uploader).await.unwrap(),
+            "revoked attachment must be hidden even from its uploader"
+        );
+        // A tombstoned-only link has no live message: GC may reclaim it.
+        let cutoff = now + chrono::Duration::seconds(1);
+        let orphans = repo
+            .list_unlinked_ready_message_attachments(cutoff, 10)
+            .await
+            .unwrap();
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].id, att_id);
+
+        // If the message is still live (non-deleted), the same attachment is
+        // visible to the uploader and protected from orphan GC.
+        store.with(|db| {
+            db.messages[0].deleted_at = None;
+        });
+        assert!(!repo.is_revoked_by_message(att_id).await.unwrap());
+        assert!(repo.is_visible_to_user(att_id, uploader).await.unwrap());
+        let orphans = repo
+            .list_unlinked_ready_message_attachments(cutoff, 10)
+            .await
+            .unwrap();
+        assert!(orphans.is_empty());
+
+        // Expired pending uploads are listed for cleanup; ready ones are not.
+        let pending_id = Uuid::new_v4();
+        store.with(|db| {
+            let mut pending = sample_attachment(pending_id, uploader, AttachmentStatus::Pending);
+            pending.created_at = now - chrono::Duration::hours(25);
+            db.attachments.push(pending);
+        });
+        let expired = repo
+            .list_expired_pending(now - chrono::Duration::hours(24), 10)
+            .await
+            .unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, pending_id);
     }
 }

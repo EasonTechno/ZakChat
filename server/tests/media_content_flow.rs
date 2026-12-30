@@ -15,35 +15,13 @@ use zakchat_server::services::reply::StubReplyEngine;
 const IMAGE_BYTES: &[u8] = b"\x89PNG\r\n\x1a\nzakchat-media-content-probe";
 const FILE_BYTES: &[u8] = b"%PDF-1.4 zakchat file probe";
 
-/// Tiny HTTP server emulating MinIO GET responses (no signature verification).
-async fn spawn_mock_s3(body: &'static [u8]) -> String {
-    let app = axum::Router::new().fallback(move || {
-        let body = body.to_vec();
-        async move {
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "application/octet-stream")],
-                body,
-            )
-        }
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind mock s3");
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    format!("http://{addr}")
-}
-
-async fn app_with_mock_s3() -> (TestApp, String) {
-    let mock = spawn_mock_s3(IMAGE_BYTES).await;
+async fn app_with_mock_s3() -> (TestApp, MockS3) {
+    let (mock, store) = spawn_mock_s3().await;
     let mut config = Config::for_tests();
     config.s3.endpoint = mock.clone();
-    config.s3.internal_endpoint = Some(mock.clone());
+    config.s3.internal_endpoint = Some(mock);
     let app = build_test_app_with(config, Arc::new(StubReplyEngine), None, None).await;
-    (app, mock)
+    (app, store)
 }
 
 async fn raw_get(
@@ -98,6 +76,8 @@ async fn upload_complete(
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
     let id = created.body["attachment_id"].as_str().unwrap().to_string();
+    let upload_url = created.str("upload_url").to_string();
+    put_object_bytes(&upload_url, created.arr("headers"), IMAGE_BYTES).await;
     let completed = app
         .post(
             &format!("/api/v1/media/uploads/{id}/complete"),

@@ -96,6 +96,12 @@ async fn upload_lifecycle_permissions_and_limits() {
         "validation_error",
     );
 
+    put_object_bytes(
+        created.str("upload_url"),
+        created.arr("headers"),
+        &vec![b'x'; 2048],
+    )
+    .await;
     let complete = app
         .post(
             &format!("/api/v1/media/uploads/{attachment_id}/complete"),
@@ -118,7 +124,16 @@ async fn upload_lifecycle_permissions_and_limits() {
             Some(json!({})),
         )
         .await;
-    assert_error(&complete_again, StatusCode::CONFLICT, "conflict");
+    assert_eq!(
+        complete_again.status,
+        StatusCode::OK,
+        "{}",
+        complete_again.body
+    );
+    assert_eq!(complete_again.body["id"], attachment_id);
+    assert_eq!(complete_again.body["status"], "ready");
+    assert_eq!(complete_again.body["url"], content_url);
+    assert_eq!(complete_again.body["width"], 640);
 
     let get_ready = app
         .get(

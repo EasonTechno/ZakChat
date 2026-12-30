@@ -1498,16 +1498,11 @@ async fn distillation_timeout_maps_to_network_timeout_and_json_mode_fallback_wor
         .expect("bind stall listener");
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    tokio::spawn(async move {
-                        let _hold = stream;
-                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                    });
-                }
-                Err(_) => break,
-            }
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _hold = stream;
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            });
         }
     });
     let mut config = Config::for_tests();

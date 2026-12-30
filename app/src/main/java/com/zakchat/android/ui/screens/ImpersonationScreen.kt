@@ -32,7 +32,7 @@ import ui.feice.mochi.basic.MochiSearchBar
 import ui.feice.mochi.basic.MochiSegmentedControl
 import ui.feice.mochi.basic.MochiSegmentedDefaults
 import ui.feice.mochi.basic.Text
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.mochiListSection
 import ui.feice.mochi.list.rows
@@ -64,7 +64,7 @@ fun ImpersonationScreen(virtualId: String) {
                 MochiEmptyState(
                     title = "联系人不存在",
                     message = "该联系人可能已被删除。",
-                    icon = { MochiLucideIcon("user-round-x", size = 48.dp) },
+                    icon = { SfIcon("user-round-x", size = 48.dp) },
                 )
             }
         }
@@ -91,6 +91,7 @@ fun ImpersonationScreen(virtualId: String) {
                     povServerId = serverConv.id,
                 )
             }
+            runCatching { graph.groups.refresh() }
         }
         loading = false
     }
@@ -153,7 +154,7 @@ fun ImpersonationScreen(virtualId: String) {
                     MochiEmptyState(
                         title = if (loading) "正在加载会话…" else "还没有会话",
                         message = "在「联系人」页选择好友开始聊天。",
-                        icon = { MochiLucideIcon("message-circle", size = 48.dp) },
+                        icon = { SfIcon("message-circle", size = 48.dp) },
                         action = {
                             MochiButton(onClick = { page = 1 }) {
                                 Text("选择好友")
@@ -166,7 +167,7 @@ fun ImpersonationScreen(virtualId: String) {
                     MochiEmptyState(
                         title = "没有匹配的会话",
                         message = "换一个关键词试试。",
-                        icon = { MochiLucideIcon("search", size = 48.dp) },
+                        icon = { SfIcon("search", size = 48.dp) },
                     )
                 }
             } else {
@@ -182,7 +183,7 @@ fun ImpersonationScreen(virtualId: String) {
                     MochiEmptyState(
                         title = if (loading) "正在加载联系人…" else "还没有好友",
                         message = "好友申请通过后会显示在这里。",
-                        icon = { MochiLucideIcon("users-round", size = 48.dp) },
+                        icon = { SfIcon("users-round", size = 48.dp) },
                     )
                 }
             } else if (filteredFriends.isEmpty()) {
@@ -190,7 +191,7 @@ fun ImpersonationScreen(virtualId: String) {
                     MochiEmptyState(
                         title = "没有匹配的联系人",
                         message = "换一个关键词试试。",
-                        icon = { MochiLucideIcon("search", size = 48.dp) },
+                        icon = { SfIcon("search", size = 48.dp) },
                     )
                 }
             } else {

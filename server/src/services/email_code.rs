@@ -288,7 +288,7 @@ pub async fn reset_password(state: &AppState, req: ResetPasswordRequest) -> AppR
     if user.is_virtual {
         return Err(AppError::forbidden(
             "virtual_login_forbidden",
-            "虚拟联系人账号不能重置密码",
+            "该账号不能重置密码",
         ));
     }
     if user.deleted_at.is_some() {

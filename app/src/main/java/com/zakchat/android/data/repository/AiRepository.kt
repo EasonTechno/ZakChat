@@ -15,7 +15,12 @@ interface AiRepository {
     suspend fun saveConfig(provider: String, baseUrl: String?, model: String, apiKey: String?): Result<AiConfig>
     suspend fun removeConfig(): Result<Unit>
     suspend fun testConnection(): Result<AiConfigTestResult>
-    suspend fun suggestions(refresh: Boolean = false, context: String? = null): Result<AiSuggestionsResult>
+    suspend fun suggestions(
+        refresh: Boolean = false,
+        context: String? = null,
+        mode: String? = null,
+        replaceCardId: String? = null,
+    ): Result<AiSuggestionsResult>
     fun clearCache()
 }
 
@@ -40,8 +45,13 @@ class LocalAiRepository(private val api: ZakChatApi) : AiRepository {
         api.testAiConfig()
     }
 
-    override suspend fun suggestions(refresh: Boolean, context: String?): Result<AiSuggestionsResult> = runCatching {
-        api.createAiSuggestions(refresh, context)
+    override suspend fun suggestions(
+        refresh: Boolean,
+        context: String?,
+        mode: String?,
+        replaceCardId: String?,
+    ): Result<AiSuggestionsResult> = runCatching {
+        api.createAiSuggestions(refresh, context, mode, replaceCardId)
     }
 
     override fun clearCache() {

@@ -1124,6 +1124,14 @@ impl AttachmentRepo for PgAttachmentRepo {
         .fetch_all(&self.pool)
         .await?)
     }
+    async fn list_by_uploader(&self, uploader_id: Uuid) -> AppResult<Vec<Attachment>> {
+        Ok(sqlx::query_as::<_, Attachment>(&format!(
+            "SELECT {A_COLS} FROM attachments WHERE uploader_id=$1 ORDER BY created_at ASC"
+        ))
+        .bind(uploader_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
     async fn complete(
         &self,
         id: Uuid,
@@ -1979,17 +1987,27 @@ impl VirtualContactRepo for PgVirtualContactRepo {
         limit: i64,
         now: DateTime<Utc>,
         stale_before: DateTime<Utc>,
+        max_attempts: i32,
     ) -> AppResult<Vec<VcTrigger>> {
+        // Fail exhausted triggers (stale running or due queued) so lock-timeout
+        // reclaims cannot loop past max_attempts.
+        sqlx::query("UPDATE vc_triggers SET status='failed', skip_reason=COALESCE(skip_reason,'max_attempts_exceeded'), error_code=COALESCE(error_code,'max_attempts_exceeded'), updated_at=$1 WHERE attempt >= $3 AND ((status='running' AND updated_at < $2) OR (status='queued' AND available_at <= $1))")
+            .bind(now)
+            .bind(stale_before)
+            .bind(max_attempts)
+            .execute(&self.pool)
+            .await?;
         let returning = TRG_COLS
             .split(", ")
             .map(|c| format!("t.{c}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let sql = format!("WITH claimed AS (SELECT id FROM vc_triggers WHERE (status='queued' AND available_at <= $1) OR (status='running' AND updated_at < $2) ORDER BY available_at ASC, created_at ASC LIMIT $3 FOR UPDATE SKIP LOCKED) UPDATE vc_triggers t SET status='running', attempt=t.attempt+1, updated_at=$1 FROM claimed c WHERE t.id=c.id RETURNING {returning}");
+        let sql = format!("WITH claimed AS (SELECT id FROM vc_triggers WHERE attempt < $4 AND ((status='queued' AND available_at <= $1) OR (status='running' AND updated_at < $2)) ORDER BY available_at ASC, created_at ASC LIMIT $3 FOR UPDATE SKIP LOCKED) UPDATE vc_triggers t SET status='running', attempt=t.attempt+1, updated_at=$1 FROM claimed c WHERE t.id=c.id RETURNING {returning}");
         Ok(sqlx::query_as::<_, VcTrigger>(&sql)
             .bind(now)
             .bind(stale_before)
             .bind(limit)
+            .bind(max_attempts)
             .fetch_all(&self.pool)
             .await?)
     }

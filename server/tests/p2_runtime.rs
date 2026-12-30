@@ -71,11 +71,17 @@ impl ReplyEngine for TestEngine {
         }
         let mode = self.mode.lock().unwrap().clone();
         match mode {
-            Mode::Reply(text) => Ok(ReplyGeneration::Reply { content: text }),
+            Mode::Reply(text) => Ok(ReplyGeneration::Reply {
+                content: text,
+                attachments: vec![],
+            }),
             Mode::Blocking(text) => {
                 self.entered.add_permits(1);
                 let _ = self.release.acquire().await;
-                Ok(ReplyGeneration::Reply { content: text })
+                Ok(ReplyGeneration::Reply {
+                    content: text,
+                    attachments: vec![],
+                })
             }
         }
     }

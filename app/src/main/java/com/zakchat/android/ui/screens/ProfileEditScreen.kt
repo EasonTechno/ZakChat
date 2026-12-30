@@ -32,7 +32,7 @@ import ui.feice.mochi.basic.MochiDialogAction
 import ui.feice.mochi.basic.MochiDialogActionRole
 import ui.feice.mochi.basic.MochiListTextFieldRow
 import ui.feice.mochi.basic.Text
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.navigation.MochiBackButton
@@ -118,7 +118,7 @@ fun ProfileEditScreen() {
                 MochiListRow(
                     title = "邮箱",
                     value = profile.email.ifBlank { "本地账号" },
-                    leading = { MochiLucideIcon("mail") },
+                    leading = { SfIcon("mail") },
                 )
                 MochiListRow(
                     title = "头像",
@@ -145,7 +145,7 @@ fun ProfileEditScreen() {
                 MochiListRow(
                     title = "资料完成度",
                     value = if (profile.profileCompleted) "已完成" else if (nickname.isBlank() || avatarPath == null) "待完善（昵称 + 头像）" else "保存后生效",
-                    leading = { MochiLucideIcon("circle-check") },
+                    leading = { SfIcon("circle-check") },
                 )
             }
         }

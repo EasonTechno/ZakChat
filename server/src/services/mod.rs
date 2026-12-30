@@ -1,6 +1,7 @@
 //! Business services and shared helpers.
 
 pub mod ai;
+pub mod ai_cards;
 pub mod app_release;
 pub mod auth;
 pub mod conversation;
@@ -16,6 +17,7 @@ pub mod persona;
 pub mod pi;
 pub mod pi_cli;
 pub mod reply;
+pub mod reply_media;
 pub mod sandbox;
 pub mod sandbox_docker;
 pub mod sandbox_proxy;

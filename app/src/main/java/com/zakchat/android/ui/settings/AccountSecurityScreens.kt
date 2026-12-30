@@ -45,7 +45,7 @@ import ui.feice.mochi.basic.MochiEmptyState
 import ui.feice.mochi.basic.MochiListTextFieldRow
 import ui.feice.mochi.basic.MochiLoadingButton
 import ui.feice.mochi.basic.Text
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListButton
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
@@ -70,7 +70,7 @@ fun AccountSecurityScreen() {
                 MochiListRow(
                     title = profile.nickname.ifBlank { "未设置昵称" },
                     subtitle = profile.email.ifBlank { profile.zakId.ifBlank { profile.id.take(12) } },
-                    leading = { MochiLucideIcon("circle-user-round") },
+                    leading = { SfIcon("circle-user-round") },
                 )
             }
         }
@@ -79,21 +79,21 @@ fun AccountSecurityScreen() {
                 MochiListRow(
                     title = "设备管理",
                     subtitle = "查看已登录设备并下线其他设备",
-                    leading = { MochiLucideIcon("smartphone") },
+                    leading = { SfIcon("smartphone") },
                     chevron = true,
                     onClick = { nav.push(SettingsRoutes.DEVICE_MANAGEMENT) },
                 )
                 MochiListRow(
                     title = "修改密码",
                     subtitle = "修改后其他设备将下线",
-                    leading = { MochiLucideIcon("key-round") },
+                    leading = { SfIcon("key-round") },
                     chevron = true,
                     onClick = { nav.push(SettingsRoutes.CHANGE_PASSWORD) },
                 )
                 MochiListRow(
                     title = "注销账号",
                     subtitle = "停用账号并进入 30 天冷却期",
-                    leading = { MochiLucideIcon("user-round-x") },
+                    leading = { SfIcon("user-round-x") },
                     chevron = true,
                     onClick = { nav.push(SettingsRoutes.DELETE_ACCOUNT) },
                 )
@@ -152,7 +152,7 @@ fun DeviceManagementScreen() {
                     }
                 },
             ) {
-                MochiLucideIcon("refresh-cw", contentDescription = "刷新设备列表")
+                SfIcon("refresh-cw", contentDescription = "刷新设备列表")
             }
         },
     ) {
@@ -169,7 +169,7 @@ fun DeviceManagementScreen() {
                 MochiEmptyState(
                     title = "无法加载设备",
                     message = error,
-                    icon = { MochiLucideIcon("circle-alert", size = 48.dp) },
+                    icon = { SfIcon("circle-alert", size = 48.dp) },
                     action = {
                         MochiButton(
                             onClick = {
@@ -190,7 +190,7 @@ fun DeviceManagementScreen() {
                         MochiEmptyState(
                             title = "暂无登录设备",
                             message = "登录后的设备会显示在这里。",
-                            icon = { MochiLucideIcon("smartphone", size = 48.dp) },
+                            icon = { SfIcon("smartphone", size = 48.dp) },
                         )
                     }
                 } else {
@@ -209,7 +209,7 @@ fun DeviceManagementScreen() {
                                 MochiListRow(
                                     title = if (isCurrent) "${device.displayName}（当前设备）" else device.displayName,
                                     subtitle = subtitle,
-                                    leading = { MochiLucideIcon("smartphone") },
+                                    leading = { SfIcon("smartphone") },
                                     trailing = {
                                         if (isCurrent) {
                                             MochiListStatusChip(text = "当前设备")
@@ -237,7 +237,7 @@ fun DeviceManagementScreen() {
                             MochiListRow(
                                 title = "刷新失败",
                                 subtitle = error,
-                                leading = { MochiLucideIcon("circle-alert") },
+                                leading = { SfIcon("circle-alert") },
                                 trailing = {
                                     MochiButton(
                                         onClick = {
@@ -267,7 +267,7 @@ fun DeviceManagementScreen() {
         onDismissRequest = { pendingRemove = null },
         title = "下线该设备？",
         message = target?.let { "「${it.displayName}」将立即退出登录并停止同步。" },
-        icon = { MochiLucideIcon("smartphone", size = 28.dp) },
+        icon = { SfIcon("smartphone", size = 28.dp) },
         actions = persistentListOf(
             MochiDialogAction("取消", MochiDialogActionRole.Cancel),
             MochiDialogAction("下线", MochiDialogActionRole.Destructive) {
@@ -427,17 +427,17 @@ fun DeleteAccountScreen() {
                 MochiListRow(
                     title = "冷却期",
                     subtitle = "注销后账号立即停用，30 天内为冷却期",
-                    leading = { MochiLucideIcon("clock") },
+                    leading = { SfIcon("clock") },
                 )
                 MochiListRow(
                     title = "数据清理",
                     subtitle = "冷却期满后清理个人资料、聊天、联系人与朋友圈数据",
-                    leading = { MochiLucideIcon("trash-2") },
+                    leading = { SfIcon("trash-2") },
                 )
                 MochiListRow(
                     title = "登录设备",
                     subtitle = "所有设备将立即下线且无法再次登录",
-                    leading = { MochiLucideIcon("log-out") },
+                    leading = { SfIcon("log-out") },
                 )
             }
         }
@@ -496,7 +496,7 @@ fun DeleteAccountScreen() {
         onDismissRequest = { confirmVisible = false },
         title = "确认注销账号？",
         message = "账号将立即停用并进入 30 天冷却期，所有设备会下线且无法再次登录。",
-        icon = { MochiLucideIcon("circle-alert", size = 28.dp, tint = MochiTheme.colorScheme.error) },
+        icon = { SfIcon("circle-alert", size = 28.dp, tint = MochiTheme.colorScheme.error) },
         actions = persistentListOf(
             MochiDialogAction("取消", MochiDialogActionRole.Cancel),
             MochiDialogAction("确认注销", MochiDialogActionRole.Destructive) {

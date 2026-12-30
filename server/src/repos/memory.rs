@@ -1218,6 +1218,16 @@ impl AttachmentRepo for MemoryAttachmentRepo {
                 .collect())
         })
     }
+    async fn list_by_uploader(&self, uploader_id: Uuid) -> AppResult<Vec<Attachment>> {
+        self.0.with(|db| {
+            Ok(db
+                .attachments
+                .iter()
+                .filter(|a| a.uploader_id == uploader_id)
+                .cloned()
+                .collect())
+        })
+    }
     async fn complete(
         &self,
         id: Uuid,
@@ -2101,15 +2111,30 @@ impl VirtualContactRepo for MemoryVirtualContactRepo {
         limit: i64,
         now: DateTime<Utc>,
         stale_before: DateTime<Utc>,
+        max_attempts: i32,
     ) -> AppResult<Vec<VcTrigger>> {
         self.0.with(|db| {
+            // Lock-timeout reclaims (and any queued trigger) beyond max_attempts
+            // are terminated as failed instead of looping forever.
+            for t in db.triggers.iter_mut() {
+                let stale = t.status == VcTriggerStatus::Running && t.updated_at < stale_before;
+                let due = t.status == VcTriggerStatus::Queued && t.available_at <= now;
+                if (stale || due) && i32::from(t.attempt) >= max_attempts {
+                    t.status = VcTriggerStatus::Failed;
+                    t.skip_reason = Some("max_attempts_exceeded".to_string());
+                    t.error_code = Some("max_attempts_exceeded".to_string());
+                    t.updated_at = now;
+                }
+            }
             let mut indices: Vec<usize> = db
                 .triggers
                 .iter()
                 .enumerate()
                 .filter(|(_, t)| {
-                    (t.status == VcTriggerStatus::Queued && t.available_at <= now)
-                        || (t.status == VcTriggerStatus::Running && t.updated_at < stale_before)
+                    i32::from(t.attempt) < max_attempts
+                        && ((t.status == VcTriggerStatus::Queued && t.available_at <= now)
+                            || (t.status == VcTriggerStatus::Running
+                                && t.updated_at < stale_before))
                 })
                 .map(|(i, _)| i)
                 .collect();

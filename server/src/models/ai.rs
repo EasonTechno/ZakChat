@@ -94,15 +94,56 @@ pub struct AiConfigTestResponse {
 
 /// `POST /api/v1/ai/suggestions` body.
 ///
-/// Only an optional user hint (`context`, capped) and `refresh` are accepted;
-/// personal data (unread messages, today's moments, pending friend requests,
-/// virtual contact state) is always collected server-side.
+/// Backward compatible: legacy `{refresh, context}` still works. New fields:
+/// - `mode`: `default` | `refresh` | `replace`
+/// - `replace_card_id`: card id to replace when `mode=replace`
+/// - `hint`: optional user hint (alias of legacy `context`, `hint` wins)
+///
+/// Personal data (unread counts, today's moments, friend count, pending friend
+/// requests, virtual contact state, date/time) is always collected server-side.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct SuggestionsRequest {
     #[serde(default)]
     pub refresh: Option<bool>,
     #[serde(default)]
     pub context: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub replace_card_id: Option<String>,
+    #[serde(default)]
+    pub hint: Option<String>,
+}
+
+/// Optional call-to-action on a structured suggestion card. `route` is one of
+/// the client's allow-listed in-app routes (open_chats/... or zk://...).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuggestionAction {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+}
+
+/// One structured suggestion card (one card = one simple, actionable
+/// suggestion). The client renders `title`/`body`/`icon`/`accent`/`action`
+/// with native Compose + Mochi components; the server never returns AI-authored
+/// HTML/CSS/JS/SVG (the former free-form HTML card path was removed).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuggestionCard {
+    pub id: String,
+    /// Short heading (<= 30 chars; prompt asks <= 14).
+    pub title: String,
+    /// Concise 1-2 sentence suggestion (<= 160 chars; prompt asks <= 60).
+    pub body: String,
+    /// Optional Lucide/Mochi icon name (kebab-case) or a single emoji.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Optional theme accent token: `accent` | `accent2` | `neutral`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<SuggestionAction>,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -117,11 +158,17 @@ pub struct SuggestionItem {
 pub struct SuggestionsResponse {
     /// `ok` | `ai_not_configured` | `ai_error`
     pub status: String,
-    /// True when no AI content could be produced (never fabricates items).
+    /// True when no AI content could be produced (never fabricates items/cards).
     pub degraded: bool,
+    /// Legacy client compatibility summary (<= 3 items).
     pub items: Vec<SuggestionItem>,
+    /// Free-form AI cards (normally 3-5); empty on degraded/error.
+    pub cards: Vec<SuggestionCard>,
     pub generated_at: DateTime<Utc>,
     pub cached: bool,
+    /// Set only when a single card replace succeeded.
+    #[serde(default)]
+    pub replaced_card_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

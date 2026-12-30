@@ -67,7 +67,7 @@ pub async fn send_request(
         if u.is_virtual && u.deleted_at.is_some() {
             return Err(AppError::conflict(
                 "virtual_contact_deleted",
-                "虚拟联系人已注销",
+                "该账号已注销",
             ));
         }
         if u.deleted_at.is_some() {
@@ -86,7 +86,7 @@ pub async fn send_request(
         if u.is_virtual && u.deleted_at.is_some() {
             return Err(AppError::conflict(
                 "virtual_contact_deleted",
-                "虚拟联系人已注销",
+                "该账号已注销",
             ));
         }
         if u.deleted_at.is_some() {

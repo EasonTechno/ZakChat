@@ -54,7 +54,7 @@ import ui.feice.mochi.chart.MochiBarChart
 import ui.feice.mochi.chart.MochiChartPoint
 import ui.feice.mochi.effect.privacy.MochiPrivacyStyle
 import ui.feice.mochi.effect.privacy.mochiPrivacy
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListButton
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
@@ -250,7 +250,7 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    MochiLucideIcon(card.icon, size = 24.dp)
+                    SfIcon(card.icon, size = 24.dp)
                     Column(Modifier.weight(1f)) {
                         Text(
                             text = card.title,
@@ -292,7 +292,7 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                 MochiListRow(
                     title = "AI 设置",
                     subtitle = "Provider、模型与 API Key",
-                    leading = { MochiLucideIcon("sparkles") },
+                    leading = { SfIcon("sparkles") },
                     chevron = true,
                     onClick = { nav.push(Routes.SETTINGS_AI) },
                 )
@@ -300,7 +300,7 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                     title = "外观",
                     subtitle = "深浅色、字体大小、聊天背景与主题色",
                     value = settings.appearance.label,
-                    leading = { MochiLucideIcon("palette") },
+                    leading = { SfIcon("palette") },
                     chevron = true,
                     onClick = { nav.push(Routes.SETTINGS_APPEARANCE) },
                 )
@@ -308,7 +308,7 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                     title = "通知",
                     subtitle = "消息提醒、权限、声音与群聊免打扰",
                     value = if (settings.notifyMessages) "已开启" else "已关闭",
-                    leading = { MochiLucideIcon("bell") },
+                    leading = { SfIcon("bell") },
                     chevron = true,
                     onClick = { nav.push(Routes.SETTINGS_NOTIFICATIONS) },
                 )
@@ -316,7 +316,7 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                     title = "缓存与存储",
                     subtitle = "本地媒体与临时缓存",
                     value = formatBytes(mediaSize + cacheSize),
-                    leading = { MochiLucideIcon("hard-drive") },
+                    leading = { SfIcon("hard-drive") },
                     chevron = true,
                     onClick = { nav.push(Routes.SETTINGS_STORAGE) },
                 )
@@ -329,28 +329,28 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                         SyncStatus.Idle -> "Rust 服务 API 地址与同步"
                     },
                     value = hostOf(settings.apiBaseUrl).ifBlank { "默认" },
-                    leading = { MochiLucideIcon("server") },
+                    leading = { SfIcon("server") },
                     chevron = true,
                     onClick = { nav.push(Routes.SETTINGS_SERVER) },
                 )
                 MochiListRow(
                     title = "内置浏览器",
                     subtitle = "在应用内打开网页链接",
-                    leading = { MochiLucideIcon("compass") },
+                    leading = { SfIcon("compass") },
                     chevron = true,
                     onClick = { browserSheet.show() },
                 )
                 MochiListRow(
                     title = "新手引导",
                     subtitle = "重新查看主页建议面板的分步提示",
-                    leading = { MochiLucideIcon("sparkles") },
+                    leading = { SfIcon("sparkles") },
                     chevron = true,
                     onClick = { onReplayGuide() },
                 )
                 MochiListRow(
                     title = "关于 ZakChat",
                     value = com.zakchat.android.BuildConfig.VERSION_NAME,
-                    leading = { MochiLucideIcon("info") },
+                    leading = { SfIcon("info") },
                     chevron = true,
                     onClick = { nav.push(Routes.SETTINGS_ABOUT) },
                 )
@@ -361,19 +361,19 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                 MochiListRow(
                     title = "账号安全",
                     subtitle = "设备管理、修改密码与注销账号",
-                    leading = { MochiLucideIcon("shield") },
+                    leading = { SfIcon("shield") },
                     chevron = true,
                     onClick = { nav.push(SettingsRoutes.ACCOUNT_SECURITY) },
                 )
                 MochiListRow(
                     title = "邮箱",
                     value = profile.email.ifBlank { "旧版本地账号" },
-                    leading = { MochiLucideIcon("mail") },
+                    leading = { SfIcon("mail") },
                 )
                 MochiListRow(
                     title = "资料状态",
                     value = if (profile.profileCompleted) "已完成" else "待完善",
-                    leading = { MochiLucideIcon("badge-check") },
+                    leading = { SfIcon("badge-check") },
                 )
                 MochiListButton(
                     text = "退出登录",
@@ -388,7 +388,7 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
                 MochiListRow(
                     title = "组件展示 / 设计系统",
                     subtitle = "Button / Chip / CardStack / Sheet / LogView / Markdown / Lightbox…",
-                    leading = { MochiLucideIcon("layout-grid") },
+                    leading = { SfIcon("layout-grid") },
                     chevron = true,
                     onClick = { nav.push(Routes.SHOWCASE) },
                 )
@@ -419,7 +419,7 @@ fun MeTab(onReplayGuide: () -> Unit = {}) {
             title = "内置浏览器",
             navigationIcon = {
                 MochiBarIconButton(onClick = { browserSheet.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )

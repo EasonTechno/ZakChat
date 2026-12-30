@@ -657,14 +657,14 @@ class LocalChatRepository(
             replySender = replyTo?.let { if (it.outgoing) "我" else it.senderName.ifBlank { "对方" } },
             replyPreview = replyTo?.let { messagePreview(it) },
             createdAt = timestamp,
-            status = if (conversation.impersonatorId != null) MessageStatus.Sent else MessageStatus.Sending,
+            status = MessageStatus.Sending,
             autoReply = false,
             impersonation = conversation.impersonatorId != null,
             mentions = mentions,
             seq = 0L,
             clientMsgId = clientMsgId,
             errorMessage = null,
-            retryable = conversation.impersonatorId == null,
+            retryable = true,
             source = if (conversation.impersonatorId != null) "impersonation" else "user",
         )
         locked {
@@ -678,7 +678,7 @@ class LocalChatRepository(
             persist(updatedConversation)
             replaceConversation(updatedConversation)
         }
-        if (conversation.impersonatorId == null) scope.launch { deliverMessage(localId) }
+        scope.launch { deliverMessage(localId) }
         return message
     }
 
@@ -689,6 +689,7 @@ class LocalChatRepository(
             var updated = initial.copy(status = MessageStatus.Sending, errorMessage = null, retryable = true)
             locked { lockedPersistMessage(updated) }
             try {
+                val conversation = _conversations.value.firstOrNull { it.id == updated.conversationId }
                 if (updated.kind == MessageKind.Image || updated.kind == MessageKind.File || updated.kind == MessageKind.Voice) {
                     val isImage = updated.kind == MessageKind.Image || updated.attachments.any { it.isImage }
                     val purpose = if (isImage) "chat_image" else "chat_file"
@@ -704,35 +705,74 @@ class LocalChatRepository(
                     else -> "text"
                 }
                 val attachmentIds = updated.attachments.mapNotNull { it.remoteId }
+                val povPrefix = conversation?.takeIf { it.impersonatorId != null }?.let { "pov-${it.id}-" }
                 val replyServerId = updated.replyToId?.takeIf { id ->
                     !id.startsWith("local-") && _messages.value.any { it.id == id && !it.isLocalPending }
+                }?.let { id ->
+                    if (povPrefix != null && id.startsWith(povPrefix)) id.removePrefix(povPrefix) else id
                 }
                 val content = when {
                     updated.kind == MessageKind.Text -> updated.text
                     updated.text.isNotBlank() -> updated.text
                     else -> null
                 }
-                val remote = api.sendMessage(
-                    conversationId = updated.conversationId,
-                    clientMsgId = updated.clientMsgId ?: newId(),
-                    contentType = contentType,
-                    content = content,
-                    attachmentIds = attachmentIds,
-                    replyToMessageId = replyServerId,
-                    mentions = updated.mentions,
-                )
+                val remoteRaw = if (conversation?.impersonatorId != null) {
+                    val serverConvId = conversation.povServerId
+                        ?: throw ApiException("not_found", "会话尚未同步，请稍后重试")
+                    api.impersonate(
+                        contactId = conversation.impersonatorId,
+                        clientMsgId = updated.clientMsgId ?: newId(),
+                        conversationId = serverConvId,
+                        contentType = contentType,
+                        content = content,
+                        attachmentIds = attachmentIds,
+                        replyToMessageId = replyServerId,
+                    )
+                } else {
+                    api.sendMessage(
+                        conversationId = updated.conversationId,
+                        clientMsgId = updated.clientMsgId ?: newId(),
+                        contentType = contentType,
+                        content = content,
+                        attachmentIds = attachmentIds,
+                        replyToMessageId = replyServerId,
+                        mentions = updated.mentions,
+                    )
+                }
                 val localById = updated.attachments.mapNotNull { a -> a.remoteId?.let { it to a } }.toMap()
-                val mergedRemote = remote.copy(
-                    attachments = remote.attachments.map { ra ->
-                        val la = localById[ra.remoteId]
-                        if (la != null) ra.copy(id = la.id, path = la.path, name = la.name.ifBlank { ra.name }) else ra
-                    },
-                    replyToId = updated.replyToId,
-                    replySender = updated.replySender,
-                    replyPreview = updated.replyPreview,
-                    mentions = if (remote.mentions.isEmpty()) updated.mentions else remote.mentions,
-                    status = MessageStatus.Sent,
-                )
+                val mergedAttachments = remoteRaw.attachments.map { ra ->
+                    val la = localById[ra.remoteId]
+                    if (la != null) ra.copy(id = la.id, path = la.path, name = la.name.ifBlank { ra.name }) else ra
+                }
+                val mergedRemote = if (conversation?.impersonatorId != null) {
+                    val remoteId = if (povPrefix != null && !remoteRaw.id.startsWith(povPrefix)) povPrefix + remoteRaw.id else remoteRaw.id
+                    remoteRaw.copy(
+                        id = remoteId,
+                        conversationId = conversation.id,
+                        outgoing = true,
+                        senderId = conversation.impersonatorId,
+                        senderName = updated.senderName.ifBlank { remoteRaw.senderName },
+                        attachments = mergedAttachments,
+                        replyToId = updated.replyToId,
+                        replySender = updated.replySender,
+                        replyPreview = updated.replyPreview,
+                        mentions = emptyList(),
+                        status = MessageStatus.Sent,
+                        source = "impersonation",
+                        impersonation = true,
+                        autoReply = false,
+                        clientMsgId = updated.clientMsgId,
+                    )
+                } else {
+                    remoteRaw.copy(
+                        attachments = mergedAttachments,
+                        replyToId = updated.replyToId,
+                        replySender = updated.replySender,
+                        replyPreview = updated.replyPreview,
+                        mentions = if (remoteRaw.mentions.isEmpty()) updated.mentions else remoteRaw.mentions,
+                        status = MessageStatus.Sent,
+                    )
+                }
                 locked {
                     store.delete(ZakDatabase.MESSAGES, localId)
                     val duplicates = _messages.value.filter {
@@ -841,7 +881,18 @@ class LocalChatRepository(
             updateConversationPreviewLocked(message.conversationId, _messages.value.lastOrNull { it.conversationId == message.conversationId })
         }
         try {
-            val remote = api.recallMessage(message.conversationId, message.id)
+            val recallConvId = serverConversationId(message.conversationId)
+            val recallMsgId = serverMessageId(message)
+            val rawRemote = try {
+                api.recallMessage(recallConvId, recallMsgId)
+            } catch (e: ApiException) {
+                if (recallConvId != message.conversationId || recallMsgId != message.id) {
+                    api.recallMessage(message.conversationId, message.id)
+                } else {
+                    throw e
+                }
+            }
+            val remote = mapPovRemoteMessage(rawRemote, message)
             locked {
                 val merged = remote.copy(
                     text = if (remote.deleted && remote.deleteKind != "delete") optimistic.text else remote.text,
@@ -884,19 +935,21 @@ class LocalChatRepository(
             updateConversationPreviewLocked(message.conversationId, _messages.value.lastOrNull { it.conversationId == message.conversationId })
         }
         try {
+            val targetConvId = serverConversationId(message.conversationId)
+            val targetMsgId = serverMessageId(message)
             val remote = try {
-                api.deleteMessage(message.conversationId, message.id)
+                api.deleteMessage(targetConvId, targetMsgId)
             } catch (e: ApiException) {
                 // 旧服务端尚未提供独立删除接口时，自己的消息回退到服务端撤回，保证双方与多端同步
                 if (message.outgoing && (e.httpStatus == 404 || e.httpStatus == 405 || e.code == "not_found")) {
-                    api.recallMessage(message.conversationId, message.id)
+                    api.recallMessage(targetConvId, targetMsgId)
                 } else {
                     throw e
                 }
             }
             locked {
                 val merged = if (remote != null) {
-                    remote.copy(
+                    mapPovRemoteMessage(remote, message).copy(
                         text = "消息已删除",
                         kind = MessageKind.System,
                         deleted = true,
@@ -976,7 +1029,8 @@ class LocalChatRepository(
                 replaceConversation(updated)
             }
         }
-        if (maxSeq > 0) runCatching { api.markRead(conversationId, maxSeq) }
+        val serverId = conversation.povServerId ?: conversationId
+        if (maxSeq > 0) runCatching { api.markRead(serverId, maxSeq) }
     }
 
     override suspend fun setDraft(conversationId: String, draft: String) {
@@ -1017,14 +1071,40 @@ class LocalChatRepository(
         val conversation = _conversations.value.firstOrNull { it.id == conversationId }
         if (conversation?.impersonatorId != null) {
             val serverId = conversation.povServerId ?: return@runCatching
-            // 仅拉取会话成员可见的历史（当前用户与虚拟联系人自己的会话）；好友会话通过代发接口写入
-            if (conversation.peerId != myId()) return@runCatching
+            // 群聊视角：创建者本身是群成员，可直接拉取群消息；当前账号自己的私聊视角也可拉取。
+            // 虚拟联系人↔好友的直达会话创建者不是成员，通过代发接口写入，不能直接拉取。
+            val canPull = conversation.kind == ConversationKind.Group || conversation.peerId == myId()
+            if (!canPull) return@runCatching
             val page = api.fetchMessages(serverId, limit = limit)
             upsertRemoteMessages(conversationId, page.items)
             return@runCatching
         }
         val page = api.fetchMessages(conversationId, limit = limit)
         upsertRemoteMessages(conversationId, page.items)
+    }
+
+    private fun serverConversationId(conversationId: String): String =
+        _conversations.value.firstOrNull { it.id == conversationId }?.povServerId ?: conversationId
+
+    private fun serverMessageId(message: Message): String {
+        val conv = _conversations.value.firstOrNull { it.id == message.conversationId }
+        val prefix = conv?.takeIf { it.impersonatorId != null }?.let { "pov-${it.id}-" }
+        return if (prefix != null && message.id.startsWith(prefix)) message.id.removePrefix(prefix) else message.id
+    }
+
+    private fun mapPovRemoteMessage(remote: Message, original: Message): Message {
+        val conv = _conversations.value.firstOrNull { it.id == original.conversationId } ?: return remote
+        if (conv.impersonatorId == null) return remote
+        val prefix = "pov-${conv.id}-"
+        return remote.copy(
+            id = if (remote.id.startsWith(prefix)) remote.id else prefix + remote.id,
+            conversationId = conv.id,
+            outgoing = original.outgoing,
+            senderId = original.senderId,
+            senderName = remote.senderName.ifBlank { original.senderName },
+            source = original.source,
+            impersonation = original.impersonation,
+        )
     }
 
     private suspend fun upsertRemoteMessages(conversationId: String, remoteMessages: List<Message>) {
@@ -1081,13 +1161,22 @@ class LocalChatRepository(
                     outgoing = if (povSelfId != null) raw.senderId == povSelfId
                     else raw.outgoing || (raw.senderId == myId() && raw.source == "user"),
                 )
-                if (msg.replyToId != null) {
-                    val target = byId[msg.replyToId] ?: newMessages.firstOrNull { it.id == msg.replyToId }
+                val rawReplyId = msg.replyToId
+                val localReplyId = if (rawReplyId != null && povPrefix != null && !rawReplyId.startsWith(povPrefix)) {
+                    povPrefix + rawReplyId
+                } else {
+                    rawReplyId
+                }
+                if (localReplyId != null) {
+                    val target = byId[localReplyId] ?: newMessages.firstOrNull { it.id == localReplyId }
                     if (target != null) {
                         msg = msg.copy(
+                            replyToId = localReplyId,
                             replySender = if (target.outgoing) "我" else target.senderName.ifBlank { "对方" },
                             replyPreview = messagePreview(target),
                         )
+                    } else if (localReplyId != msg.replyToId) {
+                        msg = msg.copy(replyToId = localReplyId)
                     }
                 }
                 byId[msg.id] = msg

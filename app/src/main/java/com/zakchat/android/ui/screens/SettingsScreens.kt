@@ -82,7 +82,7 @@ import ui.feice.mochi.basic.MochiSelectFrame
 import ui.feice.mochi.basic.MochiSwitch
 import ui.feice.mochi.basic.MochiTextField
 import ui.feice.mochi.basic.Text
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListButton
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
@@ -177,7 +177,7 @@ fun AppearanceScreen() {
                 MochiListRow(
                     title = "iOS 配色",
                     subtitle = if (settings.iosTheme) "已开启" else "已关闭",
-                    leading = { MochiLucideIcon("palette") },
+                    leading = { SfIcon("palette") },
                     trailing = {
                         MochiSwitch(
                             checked = settings.iosTheme,
@@ -208,7 +208,7 @@ fun AppearanceScreen() {
                         title = "收到的消息",
                         subtitle = "你好，欢迎使用 ZakChat",
                         value = "12:30",
-                        leading = { MochiLucideIcon("message-circle") },
+                        leading = { SfIcon("message-circle") },
                     )
                 }
             }
@@ -264,7 +264,7 @@ fun AppearanceScreen() {
                 MochiListRow(
                     title = "液态玻璃（Liquid Glass）",
                     subtitle = if (settings.liquidGlass) "默认开启 / 模拟器自动回退实色" else "已手动关闭",
-                    leading = { MochiLucideIcon("sparkles") },
+                    leading = { SfIcon("sparkles") },
                     trailing = {
                         MochiSwitch(
                             checked = settings.liquidGlass,
@@ -279,7 +279,7 @@ fun AppearanceScreen() {
                 MochiListRow(
                     title = "种子色",
                     subtitle = "点击色块打开 Mochi 取色面板",
-                    leading = { MochiLucideIcon("palette") },
+                    leading = { SfIcon("palette") },
                     trailing = {
                         MochiColorWell(
                             color = Color(settings.seedColorArgb.toInt()),
@@ -315,7 +315,7 @@ private fun AppearancePreviewContent() {
         MochiListSection {
             MochiListRow(
                 title = "消息",
-                leading = { MochiLucideIcon("message-circle", size = 16.dp) },
+                leading = { SfIcon("message-circle", size = 16.dp) },
                 value = "3",
             )
         }
@@ -372,7 +372,7 @@ fun NotificationsScreen() {
                         else -> "已允许发送新消息通知"
                     },
                     value = if (canNotify) "已开启" else "未开启",
-                    leading = { MochiLucideIcon(if (canNotify) "bell" else "bell-off") },
+                    leading = { SfIcon(if (canNotify) "bell" else "bell-off") },
                 )
             }
         }
@@ -397,7 +397,7 @@ fun NotificationsScreen() {
                 MochiListRow(
                     title = "新消息通知",
                     subtitle = "收到新消息时提醒",
-                    leading = { MochiLucideIcon("bell") },
+                    leading = { SfIcon("bell") },
                     trailing = {
                         MochiSwitch(
                             checked = settings.notifyMessages,
@@ -408,7 +408,7 @@ fun NotificationsScreen() {
                 MochiListRow(
                     title = "提示音",
                     subtitle = "新消息到达时播放提示音",
-                    leading = { MochiLucideIcon("volume-2") },
+                    leading = { SfIcon("volume-2") },
                     enabled = settings.notifyMessages,
                     trailing = {
                         MochiSwitch(
@@ -421,7 +421,7 @@ fun NotificationsScreen() {
                 MochiListRow(
                     title = "震动",
                     subtitle = "新消息到达时震动提醒",
-                    leading = { MochiLucideIcon("smartphone") },
+                    leading = { SfIcon("smartphone") },
                     enabled = settings.notifyMessages,
                     trailing = {
                         MochiSwitch(
@@ -434,7 +434,7 @@ fun NotificationsScreen() {
                 MochiListRow(
                     title = "锁屏显示消息内容",
                     subtitle = "关闭后锁屏仅显示通用新消息提示",
-                    leading = { MochiLucideIcon("eye-off") },
+                    leading = { SfIcon("eye-off") },
                     enabled = settings.notifyMessages,
                     trailing = {
                         MochiSwitch(
@@ -451,7 +451,7 @@ fun NotificationsScreen() {
                 MochiListRow(
                     title = "群消息免打扰",
                     subtitle = "默认关闭所有群聊的消息提醒",
-                    leading = { MochiLucideIcon("users-round") },
+                    leading = { SfIcon("users-round") },
                     trailing = {
                         MochiSwitch(
                             checked = settings.groupDnd,
@@ -507,23 +507,23 @@ fun StorageScreen() {
                     title = "本地媒体",
                     subtitle = "聊天与朋友圈图片、文件",
                     value = formatBytes(mediaSize),
-                    leading = { MochiLucideIcon("hard-drive") },
+                    leading = { SfIcon("hard-drive") },
                 )
                 MochiListRow(
                     title = "临时缓存",
                     subtitle = "相机临时文件与图片内存缓存",
                     value = formatBytes(cacheSize),
-                    leading = { MochiLucideIcon("database") },
+                    leading = { SfIcon("database") },
                 )
                 MochiListRow(
                     title = "会话",
                     value = "${conversations.size} 个",
-                    leading = { MochiLucideIcon("message-circle") },
+                    leading = { SfIcon("message-circle") },
                 )
                 MochiListRow(
                     title = "消息",
                     value = "${messages.size} 条",
-                    leading = { MochiLucideIcon("message-square") },
+                    leading = { SfIcon("message-square") },
                 )
             }
         }
@@ -543,9 +543,9 @@ fun StorageScreen() {
         }
         item(key = "storage-location") {
             MochiListSection(header = "数据位置", footer = "数据库与媒体保存在应用私有目录；卸载应用即清除本机数据。") {
-                MochiListRow(title = "数据库", value = "SQLite", leading = { MochiLucideIcon("database") })
-                MochiListRow(title = "媒体目录", value = "files/media", leading = { MochiLucideIcon("folder") })
-                MochiListRow(title = "设置", value = "SharedPreferences", leading = { MochiLucideIcon("settings-2") })
+                MochiListRow(title = "数据库", value = "SQLite", leading = { SfIcon("database") })
+                MochiListRow(title = "媒体目录", value = "files/media", leading = { SfIcon("folder") })
+                MochiListRow(title = "设置", value = "SharedPreferences", leading = { SfIcon("settings-2") })
             }
         }
         item(key = "storage-back") {
@@ -630,20 +630,20 @@ fun AboutScreen() {
         }
         item(key = "about-rows") {
             MochiListSection(header = "应用") {
-                MochiListRow(title = "版本", value = "${com.zakchat.android.BuildConfig.VERSION_NAME}", leading = { MochiLucideIcon("info") })
-                MochiListRow(title = "UI 组件库", value = "mochi-compose 0.7.1", leading = { MochiLucideIcon("palette") })
-                MochiListRow(title = "图标", value = "mochi-icons / Lucide", leading = { MochiLucideIcon("sparkles") })
-                MochiListRow(title = "本地缓存", value = "SQLite + 媒体目录", leading = { MochiLucideIcon("database") })
+                MochiListRow(title = "版本", value = "${com.zakchat.android.BuildConfig.VERSION_NAME}", leading = { SfIcon("info") })
+                MochiListRow(title = "UI 组件库", value = "mochi-compose 0.7.1", leading = { SfIcon("palette") })
+                MochiListRow(title = "图标", value = "mochi-icons / Lucide", leading = { SfIcon("sparkles") })
+                MochiListRow(title = "本地缓存", value = "SQLite + 媒体目录", leading = { SfIcon("database") })
                 MochiListRow(
                     title = "服务端",
                     value = hostOf(settings.apiBaseUrl).ifBlank { "未连接" },
-                    leading = { MochiLucideIcon("server") },
+                    leading = { SfIcon("server") },
                 )
                 MochiListRow(
                     title = "检查更新",
                     subtitle = if (checkingUpdate) "正在检查…" else "软件内下载并安装最新 APK",
                     value = com.zakchat.android.BuildConfig.VERSION_NAME,
-                    leading = { MochiLucideIcon("refresh-cw") },
+                    leading = { SfIcon("refresh-cw") },
                     chevron = true,
                     enabled = !checkingUpdate,
                     onClick = {
@@ -667,7 +667,7 @@ fun AboutScreen() {
                 MochiListRow(
                     title = "组件展示 / 设计系统",
                     subtitle = "逐项验收 mochi 组件",
-                    leading = { MochiLucideIcon("layout-grid") },
+                    leading = { SfIcon("layout-grid") },
                     chevron = true,
                     onClick = { nav.push(Routes.SHOWCASE) },
                 )
@@ -705,7 +705,7 @@ fun ServerConfigScreen() {
                     value = url,
                     onValueChange = { url = it.trim() },
                     placeholder = BuildConfig.ZAKCHAT_DEFAULT_API_BASE_URL,
-                    leading = { MochiLucideIcon("server", size = 20.dp) },
+                    leading = { SfIcon("server", size = 20.dp) },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Text(
@@ -764,12 +764,12 @@ fun ServerConfigScreen() {
                 MochiListRow(
                     title = "当前状态",
                     value = status ?: "未测试",
-                    leading = { MochiLucideIcon("server") },
+                    leading = { SfIcon("server") },
                 )
                 MochiListRow(
                     title = "服务端地址",
                     value = hostOf(settings.apiBaseUrl).ifBlank { "未配置" },
-                    leading = { MochiLucideIcon("link") },
+                    leading = { SfIcon("link") },
                 )
                 MochiListRow(
                     title = "同步状态",
@@ -779,7 +779,7 @@ fun ServerConfigScreen() {
                         is SyncStatus.Syncing -> "同步中…"
                         SyncStatus.Idle -> "未启动"
                     },
-                    leading = { MochiLucideIcon("refresh-cw") },
+                    leading = { SfIcon("refresh-cw") },
                 )
                 MochiListRow(
                     title = "实时通道",
@@ -791,17 +791,17 @@ fun ServerConfigScreen() {
                         "im-credentials-failed" -> "IM 凭证获取失败"
                         else -> realtimeState
                     },
-                    leading = { MochiLucideIcon("radio") },
+                    leading = { SfIcon("radio") },
                 )
                 MochiListRow(
                     title = "当前账号",
                     value = profile.email.ifBlank { profile.zakId.ifBlank { profile.id.take(8) } },
-                    leading = { MochiLucideIcon("circle-user-round") },
+                    leading = { SfIcon("circle-user-round") },
                 )
                 MochiListRow(
                     title = "设备 ID",
                     value = graph.session.deviceId.take(8) + "…",
-                    leading = { MochiLucideIcon("smartphone") },
+                    leading = { SfIcon("smartphone") },
                 )
             }
         }
@@ -820,11 +820,11 @@ fun ServerConfigScreen() {
         }
         item(key = "server-contract") {
             MochiListSection(header = "接口契约（真实服务端）") {
-                MochiListRow(title = "健康检查", value = "GET /healthz · /readyz", leading = { MochiLucideIcon("circle-check") })
-                MochiListRow(title = "认证", value = "POST /api/v1/auth/register · login · refresh", leading = { MochiLucideIcon("key-round") })
-                MochiListRow(title = "同步", value = "GET /api/v1/sync/bootstrap · events?cursor=", leading = { MochiLucideIcon("refresh-cw") })
-                MochiListRow(title = "会话与消息", value = "/api/v1/conversations · messages", leading = { MochiLucideIcon("message-circle") })
-                MochiListRow(title = "实时", value = if (BuildConfig.DEBUG) "WS /api/v1/realtime/ws" else "WSS /api/v1/realtime/ws", leading = { MochiLucideIcon("radio") })
+                MochiListRow(title = "健康检查", value = "GET /healthz · /readyz", leading = { SfIcon("circle-check") })
+                MochiListRow(title = "认证", value = "POST /api/v1/auth/register · login · refresh", leading = { SfIcon("key-round") })
+                MochiListRow(title = "同步", value = "GET /api/v1/sync/bootstrap · events?cursor=", leading = { SfIcon("refresh-cw") })
+                MochiListRow(title = "会话与消息", value = "/api/v1/conversations · messages", leading = { SfIcon("message-circle") })
+                MochiListRow(title = "实时", value = if (BuildConfig.DEBUG) "WS /api/v1/realtime/ws" else "WSS /api/v1/realtime/ws", leading = { SfIcon("radio") })
             }
         }
         item(key = "server-space") {

@@ -137,9 +137,20 @@ pub struct UpdateGroupRequest {
     pub announcement: Option<String>,
 }
 
+fn double_option<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(de).map(Some)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateGroupMemberRequest {
     pub role: Option<GroupRole>,
     pub group_nickname: Option<String>,
-    pub muted_until: Option<DateTime<Utc>>,
+    /// `None` = field omitted; `Some(None)` = explicit `null` (lift mute);
+    /// `Some(Some(ts))` = set mute until `ts`.
+    #[serde(default, deserialize_with = "double_option")]
+    pub muted_until: Option<Option<DateTime<Utc>>>,
 }

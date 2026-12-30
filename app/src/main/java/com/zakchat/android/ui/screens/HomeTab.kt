@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -52,6 +53,7 @@ import ui.feice.mochi.basic.MochiButton
 import ui.feice.mochi.basic.MochiButtonGroup
 import ui.feice.mochi.basic.MochiButtonStyle
 import ui.feice.mochi.basic.MochiEmptyState
+import ui.feice.mochi.basic.MochiIconButton
 import ui.feice.mochi.basic.MochiSheet
 import ui.feice.mochi.basic.MochiSheetContent
 import ui.feice.mochi.basic.MochiSheetHeader
@@ -62,7 +64,7 @@ import ui.feice.mochi.basic.MochiSwitch
 import ui.feice.mochi.basic.Text
 import ui.feice.mochi.chart.MochiBarChart
 import ui.feice.mochi.chart.MochiChartPoint
-import ui.feice.mochi.icons.MochiLucideIcon
+import com.zakchat.android.ui.icons.SfIcon
 import ui.feice.mochi.list.MochiListCard
 import ui.feice.mochi.list.MochiListRow
 import ui.feice.mochi.list.MochiListSection
@@ -85,6 +87,13 @@ private enum class HomeCardType(val title: String, val icon: String) {
 }
 
 private data class HomeAction(val label: String, val enabled: Boolean = true, val onClick: () -> Unit)
+
+private enum class SuggestionRequestMode(val wire: String) {
+    Default("default"),
+    Refresh("refresh"),
+    Replace("replace"),
+}
+
 
 private fun startOfTodayMillis(): Long {
     val calendar = Calendar.getInstance()
@@ -116,6 +125,7 @@ fun HomeTab(
     onOpenChats: () -> Unit,
     onOpenContacts: () -> Unit,
     onOpenMoments: () -> Unit,
+    onOpenMe: () -> Unit,
 ) {
     val graph = LocalGraph.current
     val nav = LocalNav.current
@@ -135,26 +145,83 @@ fun HomeTab(
     val deck by graph.homeDeck.state.collectAsState()
     val aiConfig by graph.ai.config.collectAsState()
     var aiLoading by remember { mutableStateOf(false) }
+    var aiRefreshing by remember { mutableStateOf(false) }
+    var aiReplacingId by remember { mutableStateOf<String?>(null) }
     var aiResult by remember { mutableStateOf<AiSuggestionsResult?>(null) }
     var aiError by remember { mutableStateOf<String?>(null) }
     val orderSheet = rememberMochiSheetState()
-    fun loadSuggestions(refresh: Boolean = false) {
+    fun hasRenderableSuggestions(result: AiSuggestionsResult?): Boolean =
+        result != null && result.status == "ok" &&
+            (normalizeAiCards(result.cards).isNotEmpty() || result.items.isNotEmpty())
+    fun loadSuggestions(
+        mode: SuggestionRequestMode = SuggestionRequestMode.Default,
+        replaceCardId: String? = null,
+    ) {
         if (aiLoading) return
         aiLoading = true
+        if (mode == SuggestionRequestMode.Refresh) aiRefreshing = true
+        if (mode == SuggestionRequestMode.Replace) aiReplacingId = replaceCardId
+        if (!hasRenderableSuggestions(aiResult)) aiError = null
         scope.launch {
-            graph.ai.suggestions(refresh).onSuccess { result ->
-                aiResult = result
-                aiError = null
+            graph.ai.suggestions(
+                refresh = mode == SuggestionRequestMode.Refresh || mode == SuggestionRequestMode.Replace,
+                mode = mode.wire,
+                replaceCardId = replaceCardId,
+            ).onSuccess { result ->
+                val renderable = hasRenderableSuggestions(result)
+                when {
+                    renderable -> {
+                        aiResult = result
+                        aiError = null
+                    }
+                    result.status == "ai_not_configured" -> {
+                        aiResult = result
+                        aiError = null
+                    }
+                    hasRenderableSuggestions(aiResult) -> {
+                        // 刷新/单卡替换失败时保留当前卡片，仅提示错误
+                        toast.show(result.message?.takeIf { it.isNotBlank() } ?: "刷新失败，请稍后重试")
+                    }
+                    else -> {
+                        aiResult = result
+                        aiError = result.message?.takeIf { it.isNotBlank() } ?: "暂时无法生成建议"
+                    }
+                }
                 aiLoading = false
+                if (mode == SuggestionRequestMode.Refresh) aiRefreshing = false
+                if (mode == SuggestionRequestMode.Replace) aiReplacingId = null
             }.onFailure { error ->
-                aiError = (error as? com.zakchat.android.data.remote.ApiException)?.userMessage()
+                val message = (error as? com.zakchat.android.data.remote.ApiException)?.userMessage()
                     ?: error.message
                     ?: "暂时无法生成建议"
+                if (hasRenderableSuggestions(aiResult)) {
+                    toast.show(message)
+                } else {
+                    aiResult = null
+                    aiError = message
+                }
                 aiLoading = false
+                if (mode == SuggestionRequestMode.Refresh) aiRefreshing = false
+                if (mode == SuggestionRequestMode.Replace) aiReplacingId = null
             }
         }
     }
-    LaunchedEffect(aiConfig?.configured, aiConfig?.updatedAt) { loadSuggestions(false) }
+    LaunchedEffect(aiConfig?.configured, aiConfig?.updatedAt) { loadSuggestions(SuggestionRequestMode.Default) }
+    val onCardAction: (AiCardAction) -> Unit = { action ->
+        when (action) {
+            AiCardAction.OpenChats -> onOpenChats()
+            AiCardAction.OpenContacts -> onOpenContacts()
+            AiCardAction.OpenMoments -> onOpenMoments()
+            AiCardAction.OpenMe -> onOpenMe()
+            AiCardAction.ComposeMoment -> nav.push(Routes.MOMENT_COMPOSE)
+            AiCardAction.OpenAiSettings -> nav.push(Routes.SETTINGS_AI)
+            AiCardAction.OpenNotifications -> nav.push(Routes.SETTINGS_NOTIFICATIONS)
+            AiCardAction.OpenAppearance -> nav.push(Routes.SETTINGS_APPEARANCE)
+            AiCardAction.OpenAbout -> nav.push(Routes.SETTINGS_ABOUT)
+            AiCardAction.OpenStorage -> nav.push(Routes.SETTINGS_STORAGE)
+            AiCardAction.RefreshSuggestions -> loadSuggestions(SuggestionRequestMode.Refresh)
+        }
+    }
 
     val todayStart = remember { startOfTodayMillis() }
     val dateLabel = remember { SimpleDateFormat("M月d日 EEEE", Locale.CHINA).format(Date()) }
@@ -255,10 +322,7 @@ fun HomeTab(
             HomeAction("发动态", onClick = { nav.push(Routes.MOMENT_COMPOSE) }),
             HomeAction("看消息", onClick = onOpenChats),
         ),
-        HomeCardType.Advice to listOf(
-            HomeAction("刷新建议", enabled = !aiLoading, onClick = { loadSuggestions(true) }),
-            HomeAction("AI 设置", onClick = { nav.push(Routes.SETTINGS_AI) }),
-        ),
+        HomeCardType.Advice to emptyList(),
         HomeCardType.Control to listOf(
             HomeAction("通知设置", onClick = { nav.push(Routes.SETTINGS_NOTIFICATIONS) }),
             HomeAction("全部已读", enabled = totalUnread > 0, onClick = { markAllRead() }),
@@ -304,9 +368,12 @@ fun HomeTab(
 
             HomeCardType.Advice -> AdviceBody(
                 loading = aiLoading,
+                replacingCardId = aiReplacingId,
                 result = aiResult,
                 error = aiError,
-                onRetry = { loadSuggestions(true) },
+                onRetry = { loadSuggestions(SuggestionRequestMode.Refresh) },
+                onReplaceCard = { id -> loadSuggestions(SuggestionRequestMode.Replace, id) },
+                onAction = onCardAction,
                 onOpenSettings = { nav.push(Routes.SETTINGS_AI) },
             )
 
@@ -338,16 +405,16 @@ fun HomeTab(
         scrollState = scrollState,
         actions = {
             MochiBarIconButton(onClick = { orderSheet.show() }) {
-                MochiLucideIcon("arrow-up-down", contentDescription = "编辑卡片顺序")
+                SfIcon("arrow-up-down", contentDescription = "编辑卡片顺序")
             }
             MochiBarIconButton(onClick = { expanded = !expanded }) {
-                MochiLucideIcon(
+                SfIcon(
                     if (expanded) "chevron-up" else "chevrons-up-down",
                     contentDescription = if (expanded) "收起" else "展开",
                 )
             }
             MochiBarIconButton(onClick = { nav.push(Routes.SETTINGS_NOTIFICATIONS) }) {
-                MochiLucideIcon("bell", contentDescription = "通知设置")
+                SfIcon("bell", contentDescription = "通知设置")
             }
         },
         onRefresh = {
@@ -356,7 +423,7 @@ fun HomeTab(
             val r3 = graph.moments.refresh()
             val r4 = graph.virtualContacts.refresh()
             graph.bumpMediaReload()
-            loadSuggestions(true)
+            loadSuggestions(SuggestionRequestMode.Refresh)
             if (r1.isFailure && r2.isFailure && r3.isFailure && r4.isFailure) {
                 val error = r1.exceptionOrNull()
                 toast.show("同步失败：${(error as? com.zakchat.android.data.remote.ApiException)?.userMessage() ?: error?.message ?: "未连接服务端"}")
@@ -378,6 +445,36 @@ fun HomeTab(
                 HomeCardContent(
                     type = type,
                     actions = cardActions[type].orEmpty(),
+                    headerTrailing = if (type == HomeCardType.Advice) {
+                        {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (aiRefreshing) {
+                                    Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                                        MochiActivityIndicator(size = 18.dp)
+                                    }
+                                } else {
+                                    MochiIconButton(
+                                        onClick = { loadSuggestions(SuggestionRequestMode.Refresh) },
+                                        enabled = !aiLoading,
+                                        size = 32.dp,
+                                        style = MochiButtonStyle.Tonal,
+                                    ) {
+                                        SfIcon("refresh-cw", size = 15.dp, contentDescription = "换一批")
+                                    }
+                                }
+                                MochiIconButton(
+                                    onClick = { nav.push(Routes.SETTINGS_AI) },
+                                    size = 32.dp,
+                                    style = MochiButtonStyle.Tonal,
+                                ) {
+                                    SfIcon("sliders-horizontal", size = 15.dp, contentDescription = "AI 设置")
+                                }
+                            }
+                        }
+                    } else null,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 380.dp).padding(16.dp),
                 ) { cardBody(type) }
             }
@@ -390,7 +487,7 @@ fun HomeTab(
             title = "编辑卡片顺序",
             navigationIcon = {
                 MochiBarIconButton(onClick = { orderSheet.hide() }) {
-                    MochiLucideIcon("x", contentDescription = "关闭")
+                    SfIcon("x", contentDescription = "关闭")
                 }
             },
         )
@@ -401,7 +498,7 @@ fun HomeTab(
                         title = type.title,
                         leading = {
                             MochiListIconTile(containerColor = homeCardAccent(type).copy(alpha = 0.14f), contentColor = homeCardAccent(type), size = 32.dp, cornerRadius = 11.dp) {
-                                MochiLucideIcon(type.icon, size = 18.dp, tint = homeCardAccent(type))
+                                SfIcon(type.icon, size = 18.dp, tint = homeCardAccent(type))
                             }
                         },
                         trailing = {
@@ -414,7 +511,7 @@ fun HomeTab(
                                         }
                                     },
                                     enabled = index > 0,
-                                ) { MochiLucideIcon("chevron-up", contentDescription = "上移") }
+                                ) { SfIcon("chevron-up", contentDescription = "上移") }
                                 MochiBarIconButton(
                                     onClick = {
                                         if (index < baseOrder.lastIndex) {
@@ -423,7 +520,7 @@ fun HomeTab(
                                         }
                                     },
                                     enabled = index < baseOrder.lastIndex,
-                                ) { MochiLucideIcon("chevron-down", contentDescription = "下移") }
+                                ) { SfIcon("chevron-down", contentDescription = "下移") }
                             }
                         },
                     )
@@ -445,6 +542,7 @@ fun HomeTab(
 private fun HomeCardContent(
     type: HomeCardType,
     actions: List<HomeAction>,
+    headerTrailing: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
     body: @Composable () -> Unit,
 ) {
@@ -465,7 +563,7 @@ private fun HomeCardContent(
                 size = 32.dp,
                 cornerRadius = 11.dp,
             ) {
-                MochiLucideIcon(type.icon, size = 18.dp, tint = accent)
+                SfIcon(type.icon, size = 18.dp, tint = accent)
             }
             Text(
                 text = type.title,
@@ -473,7 +571,9 @@ private fun HomeCardContent(
                 color = cs.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
+            if (headerTrailing != null) headerTrailing()
         }
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.TopStart) {
             body()
@@ -520,7 +620,7 @@ private fun ScheduleBody(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                MochiLucideIcon(icon, size = 18.dp, tint = content)
+                SfIcon(icon, size = 18.dp, tint = content)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(title, style = MochiTheme.textStyles.subhead.emphasized(), color = content, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(subtitle, style = MochiTheme.textStyles.footnote, color = content.copy(alpha = 0.74f), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -562,7 +662,7 @@ private fun ReplyBody(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                MochiLucideIcon(icon, size = 18.dp, tint = content)
+                SfIcon(icon, size = 18.dp, tint = content)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(title, style = MochiTheme.textStyles.subhead.emphasized(), color = content, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(subtitle, style = MochiTheme.textStyles.footnote, color = content.copy(alpha = 0.74f), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -623,15 +723,20 @@ private fun SummaryBody(
 @Composable
 private fun AdviceBody(
     loading: Boolean,
+    replacingCardId: String?,
     result: AiSuggestionsResult?,
     error: String?,
     onRetry: () -> Unit,
+    onReplaceCard: (String) -> Unit,
+    onAction: (AiCardAction) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val status = result?.status
+    val cards = remember(result?.cards) { normalizeAiCards(result?.cards.orEmpty()) }
     val items = result?.items.orEmpty()
+    val hasContent = status == "ok" && (cards.isNotEmpty() || items.isNotEmpty())
     when {
-        loading && result == null -> {
+        loading && !hasContent -> {
             Column(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -641,11 +746,23 @@ private fun AdviceBody(
                 Text("生成中…", style = MochiTheme.textStyles.footnote, color = MochiTheme.colorScheme.onSurfaceVariant)
             }
         }
-        status == "ai_not_configured" || (status == null && error == null) -> {
+        error != null && !hasContent -> {
+            MochiEmptyState(
+                title = "建议生成失败",
+                message = error,
+                icon = { SfIcon("circle-alert", size = 40.dp) },
+                action = {
+                    MochiButton(onClick = onRetry, style = MochiButtonStyle.Tonal) {
+                        Text("重试")
+                    }
+                },
+            )
+        }
+        status == "ai_not_configured" && !hasContent -> {
             MochiEmptyState(
                 title = "尚未配置 AI",
                 message = "在设置中填写 API Key 后生成建议。",
-                icon = { MochiLucideIcon("sparkles", size = 40.dp) },
+                icon = { SfIcon("sparkles", size = 40.dp) },
                 action = {
                     MochiButton(onClick = onOpenSettings, style = MochiButtonStyle.Tonal) {
                         Text("去设置")
@@ -653,14 +770,15 @@ private fun AdviceBody(
                 },
             )
         }
-        status == "ok" && items.isEmpty() -> {
-            MochiEmptyState(
-                title = "暂时没有建议",
-                message = "有新消息或动态后会生成建议。",
-                icon = { MochiLucideIcon("lightbulb", size = 40.dp) },
+        hasContent && cards.isNotEmpty() -> {
+            AiCardsBody(
+                cards = cards,
+                replacingCardId = replacingCardId,
+                onReplaceCard = onReplaceCard,
+                onAction = onAction,
             )
         }
-        status == "ok" && items.isNotEmpty() -> {
+        hasContent -> {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 items.take(3).forEach { item ->
                     Row(
@@ -672,7 +790,7 @@ private fun AdviceBody(
                         verticalAlignment = Alignment.Top,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        MochiLucideIcon("lightbulb", size = 18.dp, tint = MochiTheme.colorScheme.primary)
+                        SfIcon("lightbulb", size = 18.dp, tint = MochiTheme.colorScheme.primary)
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 text = item.title,
@@ -693,6 +811,13 @@ private fun AdviceBody(
                 }
             }
         }
+        status == "ok" -> {
+            MochiEmptyState(
+                title = "暂时没有建议",
+                message = "有新消息或动态后会生成建议。",
+                icon = { SfIcon("lightbulb", size = 40.dp) },
+            )
+        }
         else -> {
             val message = result?.message?.takeIf { it.isNotBlank() }
                 ?: error?.takeIf { it.isNotBlank() }
@@ -700,7 +825,7 @@ private fun AdviceBody(
             MochiEmptyState(
                 title = "建议生成失败",
                 message = message,
-                icon = { MochiLucideIcon("circle-alert", size = 40.dp) },
+                icon = { SfIcon("circle-alert", size = 40.dp) },
                 action = {
                     MochiButton(onClick = onRetry, style = MochiButtonStyle.Tonal) {
                         Text("重试")
@@ -708,6 +833,113 @@ private fun AdviceBody(
                 },
             )
         }
+    }
+}
+
+@Composable
+private fun AiCardsBody(
+    cards: List<ResolvedAiCard>,
+    replacingCardId: String?,
+    onReplaceCard: (String) -> Unit,
+    onAction: (AiCardAction) -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        cards.forEach { card ->
+            key(card.id) {
+                AiSuggestionCardRow(
+                    card = card,
+                    replacing = replacingCardId == card.id,
+                    onAction = onAction,
+                    onReplace = { onReplaceCard(card.id) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AiSuggestionCardRow(
+    card: ResolvedAiCard,
+    replacing: Boolean,
+    onAction: (AiCardAction) -> Unit,
+    onReplace: () -> Unit,
+) {
+    val cs = MochiTheme.colorScheme
+    val accent = when (card.accent) {
+        AiCardAccent.Accent -> cs.primary
+        AiCardAccent.Accent2 -> cs.tertiary
+        AiCardAccent.Neutral -> cs.onSurfaceVariant
+    }
+    MochiListCard(
+        modifier = Modifier.fillMaxWidth(),
+        showDividers = false,
+        animateHeight = false,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().height(80.dp).padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            AiCardLeadingIcon(card.icon, accent)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = card.title,
+                    style = MochiTheme.textStyles.subhead.emphasized(),
+                    color = cs.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (card.body.isNotBlank()) {
+                    Text(
+                        text = card.body,
+                        style = MochiTheme.textStyles.footnote,
+                        color = cs.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (card.action != null && card.actionLabel != null) {
+                MochiButton(
+                    onClick = { onAction(card.action) },
+                    style = MochiButtonStyle.Tonal,
+                    minHeight = 34.dp,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                ) {
+                    Text(card.actionLabel, style = MochiTheme.textStyles.footnote.emphasized(), maxLines = 1)
+                }
+            }
+            if (replacing) {
+                Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+                    MochiActivityIndicator(size = 16.dp)
+                }
+            } else {
+                MochiIconButton(
+                    onClick = onReplace,
+                    size = 28.dp,
+                    style = MochiButtonStyle.Tonal,
+                ) {
+                    SfIcon("refresh-cw", size = 14.dp, contentDescription = "换一个")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AiCardLeadingIcon(icon: String?, accent: Color) {
+    MochiListIconTile(
+        containerColor = accent.copy(alpha = 0.14f),
+        contentColor = accent,
+        size = 34.dp,
+        cornerRadius = 12.dp,
+    ) {
+        // 仅渲染 SF Symbol（不渲染 emoji）；未知/非法图标回退默认 lightbulb
+        val resolved = com.zakchat.android.ui.icons.resolveSfSymbolName(icon) ?: "lightbulb"
+        SfIcon(resolved, size = 18.dp, tint = accent)
     }
 }
 
@@ -749,7 +981,7 @@ private fun ControlRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        MochiLucideIcon(icon, size = 18.dp, tint = content)
+        SfIcon(icon, size = 18.dp, tint = content)
         Text(
             text = title,
             style = MochiTheme.textStyles.subhead,

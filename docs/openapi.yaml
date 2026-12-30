@@ -1429,6 +1429,12 @@ paths:
       tags: [Media]
       operationId: createUpload
       summary: 申请预签名上传（PUT，10 分钟有效）
+      description: |
+        按用途校验并创建设置 `pending` 的附件，返回预签名 PUT 凭据。
+
+        - size 上限按 purpose 限制（均不超过 `MAX_UPLOAD_SIZE_BYTES`）：`chat_image`/`moment_image` 默认 20 MiB、`avatar` 默认 10 MiB、`chat_file` 默认 100 MiB；超过返回 413 `payload_too_large`。
+        - MIME 策略：全用途拒绝主动/可执行内容（HTML/XHTML/JavaScript/ECMAScript/SVG/XML/Shell/BAT/PE/ELF/Mach-O/JAR 等）；图片类用途仅允许常见光栅格式（jpeg/png/gif/webp/bmp/heic/heif/avif/tiff/ico）。违规返回 422 `validation_error`（`details.field="mime_type"`）。
+        - 限流：默认每用户 60 次/60s（`MEDIA_UPLOAD_RATE_LIMIT_PER_MIN`，0 关闭），超限返回 429 `rate_limited` + `Retry-After`。
       requestBody:
         required: true
         content:
@@ -1448,7 +1454,15 @@ paths:
     post:
       tags: [Media]
       operationId: completeUpload
-      summary: 完成上传（校验对象并置 ready）
+      summary: 完成上传（HEAD 校验对象后置 ready，可幂等重试）
+      description: |
+        仅上传者可调用。服务端对对象存储执行 HEAD 校验：
+        - 对象必须真实存在；不存在返回 422 `validation_error`（`details.field="object"`）；
+        - 实际 `Content-Length` 必须等于创建时声明的 `size_bytes`，且不超过该用途上限；不一致返回 422（`details.field="size_bytes"`）；
+        - 实际 `Content-Type` 必须与声明的 `mime_type` 一致，且通过 MIME 策略；不一致/不允许返回 422（`details.field="mime_type"`）；
+        - pending 超过 `MEDIA_ORPHAN_TTL_SECS`（默认 24h）返回 422 `validation_error`（`details.field="attachment_id"`）。
+
+        校验失败时附件会被标记为 `deleted` 并 best-effort 清理对象（重试返回 409 `conflict`）；校验成功置 `ready` 并返回稳定内容 url。对已 `ready` 附件重复调用 `complete` 幂等返回 200 同一附件视图。限流默认每用户 120 次/60s（`MEDIA_COMPLETE_RATE_LIMIT_PER_MIN`），超限 429 `rate_limited` + `Retry-After`。
       parameters:
         - {$ref: '#/components/parameters/AttachmentIdPath'}
       requestBody:
@@ -1458,7 +1472,7 @@ paths:
             schema: {$ref: '#/components/schemas/CompleteUploadRequest'}
       responses:
         '200':
-          description: 附件已就绪（含稳定的内容 url，`url_expires_at=null`）
+          description: 附件已就绪（含稳定的内容 url，`url_expires_at=null`）；重复 complete 幂等返回同一结果
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Attachment'}
@@ -1467,11 +1481,12 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
         '422': {$ref: '#/components/responses/ValidationError'}
+        '429': {$ref: '#/components/responses/RateLimited'}
   /api/v1/media/{attachment_id}/content:
     get:
       tags: [Media]
       operationId: getAttachmentContent
-      summary: 稳定媒体内容代理（token 或 Bearer）
+      summary: 稳定媒体内容代理（token 或 Bearer；撤回/删除后失效）
       description: |
         由服务端从内部对象存储（MinIO/S3）流式代理附件字节，替代会过期的预签名 GET URL。
         DTO 中 `url` 即该地址（含稳定 `token`），可长期缓存与写入本地数据库。
@@ -1481,8 +1496,11 @@ paths:
         - **头像公开访问**：`purpose=avatar` 且 `status=ready` 的附件无需 token/登录即可读取（用于不同设备/会话/朋友圈的头像加载）；
         - `Authorization: Bearer <access_token>`：按权限模型校验（上传者本人；消息附件要求当前为对应会话活跃成员；动态图片要求可按该动态 visibility 查看——作者本人 / 好友 / public 任意登录用户）。
 
-        未授权返回 401 `unauthorized`（无任何凭据且非公开头像）或 403 `forbidden`（凭据无效/无权限）；附件不存在、未完成上传或已删除返回 404 `not_found`。
-        响应头：`Content-Type`、`Content-Length`、`Content-Disposition`（图片/音频/视频 `inline`，其余 `attachment`）、`Cache-Control`（`avatar` 附件为 `public, max-age=604800, immutable`，其他为 `private, max-age=604800, immutable`）、`ETag`（sha256 或 attachment id）与 `X-Content-Type-Options: nosniff`；支持 `If-None-Match` 返回 304。支持 `HEAD`。
+        **撤回/删除后彻底失效**：引用该附件的任意消息（单聊/群聊、虚拟联系人 AI 回复、代发、POV）被撤回或删除后，附件即置 `deleted` 且对象被清理；此后无论稳定 token、Bearer、匿名、`HEAD` 还是携带旧 `If-None-Match`，统一返回 404 `not_found`（不泄露存在性，且不会返回 304）。历史已 tombstone 消息的关联附件按需判定同样失效。撤回后若需再次发送必须重新上传（旧 `attachment_ids` 不可复用）。朋友圈/头像等非消息用途不受影响。
+
+        未授权返回 401 `unauthorized`（无任何凭据且非公开头像）或 403 `forbidden`（凭据无效/无权限）；附件不存在、未完成上传、已删除或已失效返回 404 `not_found`。
+        响应头：`Content-Type`、`Content-Length`、`Content-Disposition`（图片/音频/视频 `inline`，其余 `attachment`）、`Cache-Control`（`avatar` 附件为 `public, max-age=604800, immutable`，其他为 `private, max-age=604800, immutable`）、`ETag`（sha256 或 attachment id）与 `X-Content-Type-Options: nosniff`；支持 `If-None-Match` 返回 304（304 不计入限流）。支持 `HEAD`。
+        限流：读取字节按用户（Bearer）或客户端 IP（匿名/token，取 `X-Forwarded-For` 首项或 `X-Real-IP`）滑动窗口，默认 600 次/60s（`MEDIA_CONTENT_RATE_LIMIT_PER_MIN`，0 关闭），超限返回 429 `rate_limited` + `Retry-After`。
       security:
         - {}
         - bearerAuth: []
@@ -1511,10 +1529,11 @@ paths:
             application/octet-stream:
               schema: {type: string, format: binary}
         '304':
-          description: ETag 命中（无响应体）
+          description: ETag 命中（无响应体，不计入限流）
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '429': {$ref: '#/components/responses/RateLimited'}
         '503':
           description: 对象存储暂不可用（`storage_unavailable`）
           content:
@@ -1525,6 +1544,7 @@ paths:
       tags: [Media]
       operationId: getAttachment
       summary: 获取附件元数据与稳定的内容 url（不过期）
+      description: 仅上传者可查看；已删除或已因消息撤回/删除而失效的附件返回 404 `not_found`。
       parameters:
         - {$ref: '#/components/parameters/AttachmentIdPath'}
       responses:
@@ -1540,6 +1560,7 @@ paths:
       tags: [Media]
       operationId: deleteAttachment
       summary: 删除未绑定的本人附件
+      description: 仅上传者可删除未被消息/动态引用的附件；已撤回/删除消息引用的附件保持占用（409 `conflict`）。
       parameters:
         - {$ref: '#/components/parameters/AttachmentIdPath'}
       responses:

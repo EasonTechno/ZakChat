@@ -18,14 +18,23 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
 - `migrations/20261227000001_ai_byok_and_persona.sql`（0.1.3）：`user_ai_settings`（用户级 BYOK，AES-256-GCM 密文 key）、`persona_distillations` 扩展（`trigger_source/provider/model/attempt_count`）、`vc_persona_distill_jobs`（自动重蒸馏 15s 去抖队列）
 - `migrations/20261228000001_message_delete_metadata.sql`（0.1.5）：`messages.delete_kind`（`recall`/`delete`）与 `messages.deleted_by`（操作者）及索引；历史已撤回行回填 `delete_kind='recall'`
 - `migrations/20261229000001_vc_memory_source_backfill.sql`（0.1.7）：将历史 `messages.source='impersonation'` 文本消息回填为全局 `memories(source='impersonation')`（去重/截断/每联系人保留 200 条）
+- `migrations/20261230000001_media_security.sql`（0.1.9）：历史已 tombstone 消息关联附件失效回填（幂等）；`attachments(status, created_at)` 索引供孤儿/过期 pending 清理 worker 使用
 - `models/`、`repos/`（`traits.rs` + `pg.rs` + `memory.rs`：生产 PostgreSQL，测试同构内存实现）
 - `services/`：auth/user/friend/conversation/message/group/moment/media/memory/virtual_contact/sync/reply/pi/pi_cli/sandbox/sandbox_docker/sandbox_proxy/sandbox_token/vc_queue/mail（Resend）/email_code（验证码/找回密码）/**ai（BYOK 加密配置 + 统一 LLM 客户端 + 智能建议 + BYOK 回复引擎）**/**ai_cards（0.1.8 建议卡片 HTML 清洗/校验/单卡替换，分支）**/**reply_media（0.1.8 AI 媒体回复/workspace_send_file → 附件，分支）**/**persona（immortal-skill 七维人格蒸馏与去抖调度）**/**workspace（持久工作区文件工具/双手）**
 - `gateway/`：宿主 `sandbox-gateway`（`mod.rs` HTTP 端点 + `proxy.rs` 白名单正向代理）
 - `realtime/`：`RealtimeTransport`（`HubTransport` WS 开发通道；`SidecarTransport` MobileIMSDK `/internal/push` + `/internal/kick`）
-- `workers/`：`ReplyWorker`（防抖合并/串行/幂等/策略复查/退避重试/工具记忆）、`DistillationWorker`（异步人格蒸馏）、空闲沙箱回收
+- `workers/`：`ReplyWorker`（防抖合并/串行/幂等/策略复查/退避重试/工具记忆）、`DistillationWorker`（异步人格蒸馏）、`MediaCleanupWorker`（过期 pending / 未关联消息附件清理）、空闲沙箱回收
 - `storage/`：S3 SigV4 预签名（MinIO / S3，PUT 直传 + GET 短时签名）
 - `routes/`：OpenAPI 全部 **110 个 operation / 82 paths** 路由（含 `/users/by-rain-id/{zak_id}` 与虚拟联系人 POV/审批兼容别名；0.1.8 分支 openapi 同为 82 paths / 110 operations，仅字段扩展）+ `/healthz` `/readyz` `/metrics`
 - 基线说明：本工作树 `server/` 代码为 0.1.7（`main` `d36972a`）；上方「0.1.8」小节记录服务端分支 `455815a` 已交付能力（尚未合并到 main，客户端接入见 `app/README.md` §7）。
+
+## 0.1.9（媒体安全：CONV-07 + MSG-09）
+
+- **撤回/删除后附件彻底失效**：撤回/删除消息（单聊/群聊、虚拟联系人 AI 回复、代发、POV；含群主/管理员删除他人消息与多选逐条删除）在 tombstone 事务内将关联附件置 `deleted`，保留 `message_attachments` 关联供审计/按需判定；服务侧 best-effort 删除 MinIO/S3 对象；虚拟联系人创建者可在 POV 直聊（非会话成员）撤回/删除其代发/AI 消息。`GET /media/{attachment_id}/content` 对已失效附件在 ETag 校验/流式读取前统一返回 404 `not_found`（稳定 token、Bearer、匿名、HEAD、带旧 `If-None-Match` 全部 404，不会 304 或泄露存在性）；`GET /media/{id}` 元数据同样 404；历史已 tombstone 消息的关联附件按需判定失效（无需依赖回填，`is_revoked_by_message`）；撤回后旧 `attachment_ids` 不可复用（须重新上传）。朋友圈/头像等非消息用途不受影响。
+- **complete 校验与幂等**：`POST /media/uploads/{id}/complete` 通过对象存储 HEAD 校验对象存在、实际 `Content-Length` 与声明 `size_bytes` 一致、实际 `Content-Type` 与声明 `mime_type` 一致且通过 MIME 策略；不一致返回中性 422 `validation_error`（`details.field=object|size_bytes|mime_type|attachment_id`）并标记 `deleted` + 清理对象；pending 超过 `MEDIA_ORPHAN_TTL_SECS`（默认 24h）拒绝；已 `ready` 重复 complete 幂等返回 200 同一附件视图。
+- **限额/MIME/限流**：用途上限 `chat_image`/`moment_image` 20 MiB、`avatar` 10 MiB、`chat_file` 100 MiB（均受 `MAX_UPLOAD_SIZE_BYTES` 封顶，可用 `MEDIA_MAX_*_BYTES` 调整）；全局 MIME 黑名单（HTML/JS/ECMAScript/SVG/XML/Shell/BAT/PE/ELF/Mach-O/JAR 等）与图片光栅白名单；`POST /media/uploads`（默认 60/min/用户）、`complete`（120/min/用户）、`content`（600/min，Bearer 按用户、匿名/token 按 `X-Forwarded-For`/`X-Real-IP`）进程内滑窗限流，超限 429 `rate_limited` + `Retry-After`；304 条件请求不占 content 限流额度，正常批量图片加载不受影响。
+- **孤儿清理**：`MediaCleanupWorker`（`workers/media_cleanup_worker.rs`，随 `APP_ROLE=all|worker` 启动；`MEDIA_CLEANUP_ENABLED`、周期 `MEDIA_CLEANUP_INTERVAL_SECS` 默认 3600s）定期将超过 `MEDIA_ORPHAN_TTL_SECS` 的 `pending` 上传及未关联存活消息的 `chat_image`/`chat_file` 附件置 `deleted` 并 best-effort 删除对象；`reply_media::cleanup_unlinked_attachments` 继续负责虚拟联系人未关联 AI 附件清理。
+- **测试**：`media_security_flow.rs` 覆盖 (a) 正常上传→发送→成员读取、token/匿名/HEAD/ETag；(b) 撤回/删除后全路径 404、对象清理、旧附件不可复用；(c) 群主/管理员删除他人媒体；(d) 虚拟联系人代发（POV/群）与 AI 媒体（POV）读取及撤回/删除后失效、中性文案、0.1.8 禁言规则；(e) complete 伪造对象/大小不符/MIME 不符/黑名单/用途限额/重复幂等；(f) 创建/complete/content 429 + Retry-After + 304 不占额度；(g) 朋友圈/头像不受影响、孤儿/pending 清理、9 图批量加载不回归；(h) 内存仓库单测模拟历史 tombstone 附件按需失效。
 
 ## 0.1.8（AI 自由创作卡片 + AI 媒体消息 + 群聊代发 + 文案中性化）
 
@@ -366,7 +375,10 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
 | 网关 `SANDBOX_TOOL_URL`（如 `http://worker:8091`） / `SANDBOX_TOOL_TIMEOUT_MS`（默认 30000） | `sandbox-gateway` 将沙箱 `workspace_*` 工具调用转发到 worker 内部工具端点（`X-Internal-Token`） |
 | `APP_ROLE`（`all` / `api` / `worker`） / `WORKER_INTERNAL_ADDR`（8091） / `SANDBOX_WORKER_URL` | 分进程拓扑（api→worker 内部 HTTP） |
 | `REGISTER_GRANTS_ELITE` | 历史兼容开关（注册时写 `users.is_elite` 字段）；0.1.2 起创建虚拟联系人不再需要 Elite |
-| `MAX_UPLOAD_SIZE_BYTES` / `MESSAGE_RECALL_WINDOW_SECS` / `GROUP_MAX_VIRTUAL_CONTACTS` | 限制 |
+| `MAX_UPLOAD_SIZE_BYTES` / `MESSAGE_RECALL_WINDOW_SECS` / `GROUP_MAX_VIRTUAL_CONTACTS` | 限制；媒体全局上限与撤回时限 |
+| `MEDIA_MAX_IMAGE_BYTES`（20971520） / `MEDIA_MAX_AVATAR_BYTES`（10485760） / `MEDIA_MAX_FILE_BYTES`（104857600） | 按 purpose 媒体上传上限（均受 `MAX_UPLOAD_SIZE_BYTES` 封顶；超出 413 `payload_too_large`） |
+| `MEDIA_UPLOAD_RATE_LIMIT_PER_MIN`（60） / `MEDIA_COMPLETE_RATE_LIMIT_PER_MIN`（120） / `MEDIA_CONTENT_RATE_LIMIT_PER_MIN`（600） | 媒体创建/complete/content 每用户（内容匿名按 IP）每分钟滑窗限流，0 关闭；超出 429 `rate_limited` + `Retry-After`；304 不计入 content 额度 |
+| `MEDIA_ORPHAN_TTL_SECS`（86400） / `MEDIA_CLEANUP_INTERVAL_SECS`（3600） / `MEDIA_CLEANUP_ENABLED`（true） | 待完成上传与未关联消息附件的失效/清理阈值、后台 `MediaCleanupWorker` 周期与开关 |
 | 网关 `GATEWAY_LISTEN_ADDR` / `GATEWAY_PROXY_LISTEN_ADDR` / `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` / `LLM_EMBEDDING_MODEL` / `LLM_MAX_OUTPUT_TOKENS` / `LLM_TIMEOUT_MS` / `SANDBOX_NET_ALLOW` / `LLM_RPM_PER_CONTACT` / `LLM_DAILY_TOKENS_PER_CONTACT` | `zakchat-gateway` 专用（密钥只在网关） |
 
 ## 数据模型（26 表，详见 `docs/data-model.md`）
@@ -444,5 +456,5 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
 6. **网关/沙箱**：白名单匹配为精确域名或显式 `*.example.com` 通配（不自动包含子域）；HTTP 正向代理仅允许 80/443；
    Docker 真实实测在单机通过（见交付报告），Compose 镜像构建/完整 app profile 启动受本机 Docker Hub 拉取限制未跑通；
    沙箱容器除 `VC_ID/GATEWAY_URL/WORKSPACE` 外还有镜像/运行时自有 `PATH/HOME/HOSTNAME`（无密钥）。
-7. **P1 遗留**：媒体 `complete` 仍不向 S3 HEAD 校验对象大小/MIME；撤回/删除后稳定媒体 token 仍可读（CONV-07/MSG-09）；`sync_events` 30 天清理任务未实现；未实现通用 API 限流；`GET /api/v1/realtime/ws` 为契约外开发调试端点；`/app/latest` 与 AI 卡片/媒体在 0.1.8 分支（见上）。
+7. **P1 遗留**：`sync_events` 30 天清理任务未实现；未实现通用 API 限流（媒体端点限流见 0.1.9 节）；`GET /api/v1/realtime/ws` 为契约外开发调试端点；`/app/latest` 与 AI 卡片/媒体在 0.1.8 分支（见上）。0.1.9 已修复媒体 complete 不校验 S3 对象与撤回/删除后稳定媒体 token 可读（CONV-07/MSG-09）。
 8. **0.1.8 分支差异**：本工作树代码为 0.1.7；`ai_suggestions_cards_flow.rs`/`vc_media_flow.rs`/`impersonation_group_media_flow.rs`/`services/ai_cards.rs`/`services/reply_media.rs`/`smoke_prod_018.py` 位于 `EasonZhao/zakchat-rust-server` `455815a`，合入 main 后请复核本节与 `docs/openapi.yaml` 的 `cards` schema。

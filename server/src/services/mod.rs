@@ -10,6 +10,7 @@ pub mod friend;
 pub mod group;
 pub mod mail;
 pub mod media;
+pub mod media_rate_limit;
 pub mod memory;
 pub mod message;
 pub mod moment;

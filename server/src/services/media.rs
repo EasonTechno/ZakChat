@@ -1,7 +1,7 @@
 //! Media uploads (presigned PUT), completion, metadata/stable content URL,
-//! server-side streaming proxy, delete.
+//! server-side streaming proxy, delete, revocation and orphan cleanup.
 
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
@@ -14,8 +14,65 @@ use crate::services::{sign_attachment, verify_media_content_token};
 use crate::state::AppState;
 use crate::storage::ObjectBody;
 use crate::validation::{
-    sanitize_file_name, validate_filename, validate_mime_type, validate_sha256,
+    normalize_mime_header, sanitize_file_name, validate_filename, validate_media_mime,
+    validate_sha256,
 };
+
+const RATE_WINDOW_SECS: i64 = 60;
+
+/// Maximum accepted upload size for a purpose, bounded by the global cap.
+pub fn purpose_max_bytes(state: &AppState, purpose: AttachmentPurpose) -> i64 {
+    let configured = match purpose {
+        AttachmentPurpose::ChatImage | AttachmentPurpose::MomentImage => {
+            state.config.media_max_image_bytes
+        }
+        AttachmentPurpose::Avatar => state.config.media_max_avatar_bytes,
+        AttachmentPurpose::ChatFile => state.config.media_max_file_bytes,
+    };
+    configured.min(state.config.max_upload_size_bytes).max(1)
+}
+
+fn check_rate(state: &AppState, scope: &str, subject: &str, limit: u32) -> AppResult<()> {
+    state.media_rate_limiter.check(
+        &format!("{scope}:{subject}"),
+        limit,
+        RATE_WINDOW_SECS,
+        Utc::now(),
+    )
+}
+
+async fn discard_failed_upload(
+    state: &AppState,
+    attachment: &Attachment,
+    now: DateTime<Utc>,
+    delete_object: bool,
+) {
+    if let Err(err) = state
+        .repos
+        .attachments
+        .mark_deleted(attachment.id, now)
+        .await
+    {
+        tracing::warn!(
+            error = %err,
+            attachment_id = %attachment.id,
+            "failed to mark rejected upload as deleted"
+        );
+    }
+    if delete_object {
+        if let Err(err) = state
+            .storage
+            .delete_object(&attachment.bucket, &attachment.object_key)
+            .await
+        {
+            tracing::warn!(
+                error = %err,
+                attachment_id = %attachment.id,
+                "failed to delete rejected upload object"
+            );
+        }
+    }
+}
 
 pub fn attachment_view(state: &AppState, attachment: &Attachment) -> AttachmentView {
     let (url, url_expires_at) = sign_attachment(state, attachment);
@@ -39,18 +96,21 @@ pub async fn create_upload(
     caller: &User,
     req: CreateUploadRequest,
 ) -> AppResult<CreateUploadResponse> {
+    check_rate(
+        state,
+        "upload:create",
+        &caller.id.to_string(),
+        state.config.media_upload_rate_limit_per_min,
+    )?;
     let filename = validate_filename(&req.filename)?;
-    let mime_type = validate_mime_type(&req.mime_type)?;
-    if req.purpose.requires_image_mime() && !mime_type.starts_with("image/") {
-        return Err(AppError::validation("mime_type", "该用途要求 image/* 类型"));
-    }
+    let mime_type = validate_media_mime(req.purpose, &req.mime_type)?;
     if req.size_bytes <= 0 {
         return Err(AppError::validation("size_bytes", "size_bytes 必须大于 0"));
     }
-    if req.size_bytes > state.config.max_upload_size_bytes {
+    let max_bytes = purpose_max_bytes(state, req.purpose);
+    if req.size_bytes > max_bytes {
         return Err(AppError::payload_too_large(format!(
-            "文件大小不能超过 {} 字节",
-            state.config.max_upload_size_bytes
+            "文件大小不能超过 {max_bytes} 字节"
         )));
     }
     let sha256 = match req.sha256.as_deref() {
@@ -101,7 +161,7 @@ pub async fn create_upload(
         upload_url: presigned.url,
         method: presigned.method,
         headers,
-        expires_at: now + chrono::Duration::seconds(expires_in as i64),
+        expires_at: now + Duration::seconds(expires_in as i64),
     })
 }
 
@@ -111,17 +171,25 @@ pub async fn complete_upload(
     attachment_id: Uuid,
     req: CompleteUploadRequest,
 ) -> AppResult<AttachmentView> {
+    check_rate(
+        state,
+        "upload:complete",
+        &caller.id.to_string(),
+        state.config.media_complete_rate_limit_per_min,
+    )?;
     let Some(att) = state.repos.attachments.find(attachment_id).await? else {
         return Err(AppError::not_found());
     };
     if att.uploader_id != caller.id {
         return Err(AppError::forbidden("forbidden", "只有上传者可以完成该附件"));
     }
-    if att.status == AttachmentStatus::Deleted {
-        return Err(AppError::conflict("conflict", "附件已删除"));
-    }
-    if att.status == AttachmentStatus::Ready {
-        return Err(AppError::conflict("conflict", "附件已完成上传"));
+    match att.status {
+        // Idempotent retry: a previously completed upload returns the same view.
+        AttachmentStatus::Ready => return Ok(attachment_view(state, &att)),
+        AttachmentStatus::Deleted => {
+            return Err(AppError::conflict("conflict", "附件已失效，请重新上传"))
+        }
+        AttachmentStatus::Pending => {}
     }
     for (field, v) in [("width", req.width), ("height", req.height)] {
         if let Some(v) = v {
@@ -135,13 +203,74 @@ pub async fn complete_upload(
         _ => None,
     };
     let now = Utc::now();
+    let ttl_secs = state.config.media_orphan_ttl_secs;
+    if ttl_secs > 0 && (now - att.created_at).num_seconds() > ttl_secs {
+        discard_failed_upload(state, &att, now, false).await;
+        return Err(AppError::validation(
+            "attachment_id",
+            "上传已过期，请重新上传",
+        ));
+    }
+    // Re-check the stored declaration against the current MIME policy.
+    if let Err(err) = validate_media_mime(att.purpose, &att.mime_type) {
+        discard_failed_upload(state, &att, now, false).await;
+        return Err(err);
+    }
+    let meta = state
+        .storage
+        .head_object(&att.bucket, &att.object_key)
+        .await?;
+    let Some(meta) = meta else {
+        discard_failed_upload(state, &att, now, false).await;
+        return Err(AppError::validation(
+            "object",
+            "上传的文件不存在或尚未完成上传",
+        ));
+    };
+    let Some(actual_size) = meta.content_length else {
+        discard_failed_upload(state, &att, now, true).await;
+        return Err(AppError::validation("size_bytes", "无法确认上传的文件大小"));
+    };
+    if actual_size != att.size_bytes.max(0) as u64 {
+        discard_failed_upload(state, &att, now, true).await;
+        return Err(AppError::validation(
+            "size_bytes",
+            "上传的文件大小与声明不一致",
+        ));
+    }
+    let actual_mime = normalize_mime_header(meta.content_type.as_deref().unwrap_or(""));
+    if actual_mime != att.mime_type {
+        discard_failed_upload(state, &att, now, true).await;
+        return Err(AppError::validation(
+            "mime_type",
+            "上传的文件类型与声明不一致",
+        ));
+    }
+    if validate_media_mime(att.purpose, &actual_mime).is_err() {
+        discard_failed_upload(state, &att, now, true).await;
+        return Err(AppError::validation("mime_type", "该文件类型不允许上传"));
+    }
+    if actual_size > purpose_max_bytes(state, att.purpose) as u64 {
+        discard_failed_upload(state, &att, now, true).await;
+        return Err(AppError::payload_too_large("上传的文件超过该用途大小上限"));
+    }
     let saved = state
         .repos
         .attachments
         .complete(attachment_id, caller.id, req.width, req.height, sha256, now)
-        .await?
-        .ok_or_else(AppError::not_found)?;
-    Ok(attachment_view(state, &saved))
+        .await?;
+    match saved {
+        Some(saved) => Ok(attachment_view(state, &saved)),
+        None => match state.repos.attachments.find(attachment_id).await? {
+            Some(current) if current.status == AttachmentStatus::Ready => {
+                Ok(attachment_view(state, &current))
+            }
+            Some(current) if current.status == AttachmentStatus::Deleted => {
+                Err(AppError::conflict("conflict", "附件已失效，请重新上传"))
+            }
+            _ => Err(AppError::not_found()),
+        },
+    }
 }
 
 pub async fn get_attachment(
@@ -152,7 +281,14 @@ pub async fn get_attachment(
     let Some(att) = state.repos.attachments.find(attachment_id).await? else {
         return Err(AppError::not_found());
     };
-    if att.status == AttachmentStatus::Deleted {
+    if att.status == AttachmentStatus::Deleted
+        || att.deleted_at.is_some()
+        || state
+            .repos
+            .attachments
+            .is_revoked_by_message(att.id)
+            .await?
+    {
         return Err(AppError::not_found());
     }
     if att.uploader_id != caller.id {
@@ -187,6 +323,17 @@ pub async fn delete_attachment(
         .mark_deleted(att.id, Utc::now())
         .await?
         .ok_or_else(AppError::not_found)?;
+    if let Err(err) = state
+        .storage
+        .delete_object(&att.bucket, &att.object_key)
+        .await
+    {
+        tracing::warn!(
+            error = %err,
+            attachment_id = %att.id,
+            "failed to delete attachment object"
+        );
+    }
     Ok(())
 }
 
@@ -218,12 +365,17 @@ fn if_none_match_matches(header: &str, etag: &str) -> bool {
 /// URLs, usable by image loaders that cannot send headers) or by an
 /// authenticated caller allowed to view the attachment (uploader, avatar,
 /// conversation member, or allowed moment viewer).
+///
+/// Revoked attachments (message recalled/deleted) are consistently reported as
+/// `404 not_found` before any ETag revalidation or body streaming, regardless
+/// of token/Bearer/anonymous/HEAD access.
 pub async fn get_content(
     state: &AppState,
     caller: Option<&User>,
     attachment_id: Uuid,
     token: Option<&str>,
     if_none_match: Option<&str>,
+    client_ip: &str,
 ) -> AppResult<MediaContent> {
     let token_ok = token
         .map(|t| verify_media_content_token(state, attachment_id, t))
@@ -238,6 +390,14 @@ pub async fn get_content(
         return Err(AppError::not_found());
     };
     if att.status != AttachmentStatus::Ready || att.deleted_at.is_some() {
+        return Err(AppError::not_found());
+    }
+    if state
+        .repos
+        .attachments
+        .is_revoked_by_message(attachment_id)
+        .await?
+    {
         return Err(AppError::not_found());
     }
     // Avatars are public profile images: any signed-in or anonymous viewer may
@@ -261,6 +421,8 @@ pub async fn get_content(
     let etag = etag_for(&att);
     if let Some(inm) = if_none_match {
         if if_none_match_matches(inm, &etag) {
+            // Cached revalidations are cheap and do not consume the content
+            // rate-limit budget, so normal image loaders are not throttled.
             return Ok(MediaContent {
                 attachment: att,
                 etag,
@@ -269,6 +431,16 @@ pub async fn get_content(
             });
         }
     }
+    let rate_key = match caller {
+        Some(user) => format!("content:u:{}", user.id),
+        None => format!("content:ip:{}", client_ip),
+    };
+    state.media_rate_limiter.check(
+        &rate_key,
+        state.config.media_content_rate_limit_per_min,
+        RATE_WINDOW_SECS,
+        Utc::now(),
+    )?;
     let body = state
         .storage
         .get_object(&att.bucket, &att.object_key)
@@ -281,5 +453,95 @@ pub async fn get_content(
     })
 }
 
-#[allow(dead_code)]
-fn _unused(_: AttachmentPurpose, _: Option<crate::models::user::UserSummary>) {}
+/// Invalidates expired pending uploads and unlinked/revoked message attachments
+/// older than `media_orphan_ttl_secs` (best-effort object deletion).
+pub async fn cleanup_orphan_attachments(
+    state: &AppState,
+    now: DateTime<Utc>,
+    batch_limit: i64,
+) -> usize {
+    let ttl = state.config.media_orphan_ttl_secs;
+    if ttl <= 0 {
+        return 0;
+    }
+    let cutoff = now - Duration::seconds(ttl);
+    let limit = batch_limit.max(1);
+    let mut cleaned = 0usize;
+
+    let pending = match state
+        .repos
+        .attachments
+        .list_expired_pending(cutoff, limit)
+        .await
+    {
+        Ok(items) => items,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to list expired pending attachments");
+            Vec::new()
+        }
+    };
+    for att in pending {
+        if state
+            .repos
+            .attachments
+            .mark_deleted(att.id, now)
+            .await
+            .is_ok()
+        {
+            if let Err(err) = state
+                .storage
+                .delete_object(&att.bucket, &att.object_key)
+                .await
+            {
+                tracing::warn!(
+                    error = %err,
+                    attachment_id = %att.id,
+                    "failed to delete expired pending upload object"
+                );
+            }
+            cleaned += 1;
+        }
+    }
+
+    let orphans = match state
+        .repos
+        .attachments
+        .list_unlinked_ready_message_attachments(cutoff, limit)
+        .await
+    {
+        Ok(items) => items,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to list orphaned message attachments");
+            Vec::new()
+        }
+    };
+    for att in orphans {
+        if state
+            .repos
+            .attachments
+            .mark_deleted(att.id, now)
+            .await
+            .is_ok()
+        {
+            if let Err(err) = state
+                .storage
+                .delete_object(&att.bucket, &att.object_key)
+                .await
+            {
+                tracing::warn!(
+                    error = %err,
+                    attachment_id = %att.id,
+                    "failed to delete orphaned attachment object"
+                );
+            }
+            cleaned += 1;
+        }
+    }
+    if cleaned > 0 {
+        tracing::info!(
+            cleaned,
+            "media orphan cleanup invalidated stale attachments"
+        );
+    }
+    cleaned
+}

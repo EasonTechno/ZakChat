@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::config::S3Config;
 use crate::error::{AppError, AppResult};
-use crate::storage::{ObjectBody, ObjectStorage, PresignedRequest};
+use crate::storage::{ObjectBody, ObjectMeta, ObjectStorage, PresignedRequest};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -230,6 +230,22 @@ impl S3Presigner {
         self.presign_with_endpoint(endpoint, "PUT", bucket, key, expires_in_secs, now)
     }
 
+    fn presign_internal_at(
+        &self,
+        method: &str,
+        bucket: &str,
+        key: &str,
+        expires_in_secs: u64,
+        now: DateTime<Utc>,
+    ) -> AppResult<PresignedRequest> {
+        let endpoint = self
+            .config
+            .internal_endpoint
+            .as_deref()
+            .unwrap_or(&self.config.endpoint);
+        self.presign_with_endpoint(endpoint, method, bucket, key, expires_in_secs, now)
+    }
+
     fn presign(
         &self,
         method: &str,
@@ -386,6 +402,64 @@ impl ObjectStorage for S3Presigner {
             )));
         }
         Ok(())
+    }
+
+    async fn head_object(&self, bucket: &str, key: &str) -> AppResult<Option<ObjectMeta>> {
+        let req =
+            self.presign_internal_at("HEAD", bucket, key, INTERNAL_GET_TTL_SECS, Utc::now())?;
+        let resp = self
+            .client
+            .head(&req.url)
+            .send()
+            .await
+            .map_err(|e| AppError::Unavailable {
+                code: "storage_unavailable",
+                message: format!("对象存储暂时不可用: {}", e.without_url()),
+            })?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(AppError::internal(anyhow::anyhow!(
+                "object storage HEAD returned HTTP {status} for {bucket}/{key}"
+            )));
+        }
+        let content_length = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.to_string());
+        Ok(Some(ObjectMeta {
+            content_length,
+            content_type,
+        }))
+    }
+
+    async fn delete_object(&self, bucket: &str, key: &str) -> AppResult<()> {
+        let req =
+            self.presign_internal_at("DELETE", bucket, key, INTERNAL_GET_TTL_SECS, Utc::now())?;
+        let resp =
+            self.client
+                .delete(&req.url)
+                .send()
+                .await
+                .map_err(|e| AppError::Unavailable {
+                    code: "storage_unavailable",
+                    message: format!("对象存储暂时不可用: {}", e.without_url()),
+                })?;
+        let status = resp.status();
+        if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        Err(AppError::internal(anyhow::anyhow!(
+            "object storage DELETE returned HTTP {status} for {bucket}/{key}"
+        )))
     }
 }
 

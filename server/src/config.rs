@@ -116,6 +116,21 @@ pub struct Config {
     pub distill_max_attempts: u32,
 
     pub max_upload_size_bytes: i64,
+    /// Purpose-specific upload size caps (each is additionally bounded by
+    /// `max_upload_size_bytes`). Images are compressed client-side, so these
+    /// stay well below the general cap.
+    pub media_max_image_bytes: i64,
+    pub media_max_avatar_bytes: i64,
+    pub media_max_file_bytes: i64,
+    /// Process-local sliding-window rate limits per minute (0 = disabled).
+    pub media_upload_rate_limit_per_min: u32,
+    pub media_complete_rate_limit_per_min: u32,
+    pub media_content_rate_limit_per_min: u32,
+    /// Pending uploads and unlinked message attachments older than this are
+    /// invalidated by the cleanup worker (seconds).
+    pub media_orphan_ttl_secs: i64,
+    pub media_cleanup_interval_secs: u64,
+    pub media_cleanup_enabled: bool,
     pub message_recall_window_secs: i64,
     pub sync_events_retention_days: i64,
     pub sandbox_enabled: bool,
@@ -318,6 +333,51 @@ impl Config {
         }
 
         let max_upload_size_bytes = parse_or(vars, "MAX_UPLOAD_SIZE_BYTES", 104_857_600i64)?;
+        let media_max_image_bytes = parse_or(vars, "MEDIA_MAX_IMAGE_BYTES", 20 * 1024 * 1024i64)?;
+        let media_max_avatar_bytes = parse_or(vars, "MEDIA_MAX_AVATAR_BYTES", 10 * 1024 * 1024i64)?;
+        let media_max_file_bytes = parse_or(vars, "MEDIA_MAX_FILE_BYTES", 100 * 1024 * 1024i64)?;
+        for (name, value) in [
+            ("MEDIA_MAX_IMAGE_BYTES", media_max_image_bytes),
+            ("MEDIA_MAX_AVATAR_BYTES", media_max_avatar_bytes),
+            ("MEDIA_MAX_FILE_BYTES", media_max_file_bytes),
+        ] {
+            if value <= 0 {
+                bail!("{name} must be positive");
+            }
+        }
+        let media_upload_rate_limit_per_min =
+            parse_or(vars, "MEDIA_UPLOAD_RATE_LIMIT_PER_MIN", 60u32)?;
+        let media_complete_rate_limit_per_min =
+            parse_or(vars, "MEDIA_COMPLETE_RATE_LIMIT_PER_MIN", 120u32)?;
+        let media_content_rate_limit_per_min =
+            parse_or(vars, "MEDIA_CONTENT_RATE_LIMIT_PER_MIN", 600u32)?;
+        for (name, value) in [
+            (
+                "MEDIA_UPLOAD_RATE_LIMIT_PER_MIN",
+                media_upload_rate_limit_per_min,
+            ),
+            (
+                "MEDIA_COMPLETE_RATE_LIMIT_PER_MIN",
+                media_complete_rate_limit_per_min,
+            ),
+            (
+                "MEDIA_CONTENT_RATE_LIMIT_PER_MIN",
+                media_content_rate_limit_per_min,
+            ),
+        ] {
+            if value > 100_000 {
+                bail!("{name} must be between 0 and 100000");
+            }
+        }
+        let media_orphan_ttl_secs = parse_or(vars, "MEDIA_ORPHAN_TTL_SECS", 86_400i64)?;
+        if media_orphan_ttl_secs < 1 {
+            bail!("MEDIA_ORPHAN_TTL_SECS must be >= 1");
+        }
+        let media_cleanup_interval_secs = parse_or(vars, "MEDIA_CLEANUP_INTERVAL_SECS", 3_600u64)?;
+        if media_cleanup_interval_secs < 1 {
+            bail!("MEDIA_CLEANUP_INTERVAL_SECS must be >= 1");
+        }
+        let media_cleanup_enabled = parse_bool_or(vars, "MEDIA_CLEANUP_ENABLED", true)?;
         let message_recall_window_secs = parse_or(vars, "MESSAGE_RECALL_WINDOW_SECS", 120i64)?;
         let sync_events_retention_days = parse_or(vars, "SYNC_EVENTS_RETENTION_DAYS", 30i64)?;
         let sandbox_enabled = parse_bool_or(vars, "SANDBOX_ENABLED", true)?;
@@ -456,6 +516,15 @@ impl Config {
             distill_debounce_ms,
             distill_max_attempts,
             max_upload_size_bytes,
+            media_max_image_bytes,
+            media_max_avatar_bytes,
+            media_max_file_bytes,
+            media_upload_rate_limit_per_min,
+            media_complete_rate_limit_per_min,
+            media_content_rate_limit_per_min,
+            media_orphan_ttl_secs,
+            media_cleanup_interval_secs,
+            media_cleanup_enabled,
             message_recall_window_secs,
             sync_events_retention_days,
             sandbox_enabled,

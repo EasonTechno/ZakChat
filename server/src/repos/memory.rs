@@ -1925,6 +1925,7 @@ impl VirtualContactRepo for MemoryVirtualContactRepo {
                 existing.auto_reply = policy.auto_reply;
                 existing.allow_tools = policy.allow_tools;
                 existing.auto_accept_friends = policy.auto_accept_friends;
+                existing.auto_distill = policy.auto_distill;
                 existing.updated_by = policy.updated_by;
                 existing.updated_at = policy.updated_at;
                 return Ok(existing.clone());

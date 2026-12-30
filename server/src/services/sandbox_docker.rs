@@ -1543,6 +1543,7 @@ mod tests {
                 auto_reply: Some(true),
                 allow_tools: Some(true),
                 auto_accept_friends: Some(false),
+                auto_distill: Some(false),
                 updated_by: Some(owner_id),
                 created_at: now,
                 updated_at: now,

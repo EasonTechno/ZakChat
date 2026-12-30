@@ -43,7 +43,7 @@ const MC_COLS: &str =
     "id, moment_id, author_id, reply_to_comment_id, content, created_at, deleted_at";
 #[allow(dead_code)]
 const VC_COLS: &str = "user_id, persona, distilled_persona, tagline, greeting, group_reply_mode, sandbox_image, network_allowlist, created_at, updated_at";
-const POL_COLS: &str = "id, contact_id, scope, friend_user_id, auto_reply, allow_tools, auto_accept_friends, updated_by, created_at, updated_at";
+const POL_COLS: &str = "id, contact_id, scope, friend_user_id, auto_reply, allow_tools, auto_accept_friends, auto_distill, updated_by, created_at, updated_at";
 const MEM_COLS: &str = "id, contact_id, content, content_hash, source, importance, source_message_id, source_conversation_id, source_group_id, created_by, created_at, updated_at";
 const DIS_COLS: &str = "id, contact_id, requested_by, mode, status, message_count, sample_hash, result_persona, error_code, applied_at, applied_by, created_at, started_at, finished_at, trigger_source, provider, model, attempt_count";
 const AI_SETTING_COLS: &str = "user_id, provider, base_url, model, api_key_encrypted, api_key_last4, key_version, created_at, updated_at";
@@ -1631,7 +1631,7 @@ impl VirtualContactRepo for PgVirtualContactRepo {
         sqlx::query("INSERT INTO virtual_contacts (user_id, persona, distilled_persona, tagline, greeting, group_reply_mode, sandbox_image, network_allowlist, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
             .bind(b.contact.user_id).bind(&b.contact.persona).bind(&b.contact.distilled_persona).bind(&b.contact.tagline).bind(&b.contact.greeting).bind(b.contact.group_reply_mode).bind(&b.contact.sandbox_image).bind(&b.contact.network_allowlist).bind(b.contact.created_at).bind(b.contact.updated_at).execute(&mut *tx).await?;
         let psql = format!(
-            "INSERT INTO virtual_contact_policies ({POL_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)"
+            "INSERT INTO virtual_contact_policies ({POL_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"
         );
         sqlx::query(&psql)
             .bind(b.default_policy.id)
@@ -1641,6 +1641,7 @@ impl VirtualContactRepo for PgVirtualContactRepo {
             .bind(b.default_policy.auto_reply)
             .bind(b.default_policy.allow_tools)
             .bind(b.default_policy.auto_accept_friends)
+            .bind(b.default_policy.auto_distill)
             .bind(b.default_policy.updated_by)
             .bind(b.default_policy.created_at)
             .bind(b.default_policy.updated_at)
@@ -1739,23 +1740,24 @@ impl VirtualContactRepo for PgVirtualContactRepo {
         Ok(sqlx::query_as::<_, VirtualContactPolicy>(&format!("SELECT {POL_COLS} FROM virtual_contact_policies WHERE contact_id=$1 ORDER BY scope, friend_user_id")).bind(contact_id).fetch_all(&self.pool).await?)
     }
     async fn upsert_policy(&self, p: VirtualContactPolicy) -> AppResult<VirtualContactPolicy> {
-        let sql = format!("INSERT INTO virtual_contact_policies ({POL_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (contact_id, scope, friend_user_id) WHERE false DO NOTHING");
+        let sql = format!("INSERT INTO virtual_contact_policies ({POL_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (contact_id, scope, friend_user_id) WHERE false DO NOTHING");
         let _ = sql;
         // Partial unique indexes require manual upsert.
         let existing = sqlx::query_scalar::<_, Uuid>("SELECT id FROM virtual_contact_policies WHERE contact_id=$1 AND scope=$2 AND friend_user_id IS NOT DISTINCT FROM $3").bind(p.contact_id).bind(p.scope).bind(p.friend_user_id).fetch_optional(&self.pool).await?;
         if let Some(id) = existing {
-            let sql = format!("UPDATE virtual_contact_policies SET auto_reply=$2, allow_tools=$3, auto_accept_friends=$4, updated_by=$5, updated_at=$6 WHERE id=$1 RETURNING {POL_COLS}");
+            let sql = format!("UPDATE virtual_contact_policies SET auto_reply=$2, allow_tools=$3, auto_accept_friends=$4, auto_distill=$5, updated_by=$6, updated_at=$7 WHERE id=$1 RETURNING {POL_COLS}");
             return Ok(sqlx::query_as::<_, VirtualContactPolicy>(&sql)
                 .bind(id)
                 .bind(p.auto_reply)
                 .bind(p.allow_tools)
                 .bind(p.auto_accept_friends)
+                .bind(p.auto_distill)
                 .bind(p.updated_by)
                 .bind(p.updated_at)
                 .fetch_one(&self.pool)
                 .await?);
         }
-        let sql = format!("INSERT INTO virtual_contact_policies ({POL_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING {POL_COLS}");
+        let sql = format!("INSERT INTO virtual_contact_policies ({POL_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING {POL_COLS}");
         Ok(sqlx::query_as::<_, VirtualContactPolicy>(&sql)
             .bind(p.id)
             .bind(p.contact_id)
@@ -1764,6 +1766,7 @@ impl VirtualContactRepo for PgVirtualContactRepo {
             .bind(p.auto_reply)
             .bind(p.allow_tools)
             .bind(p.auto_accept_friends)
+            .bind(p.auto_distill)
             .bind(p.updated_by)
             .bind(p.created_at)
             .bind(p.updated_at)

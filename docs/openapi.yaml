@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ZakChat API
-  version: 0.1.10
+  version: 0.1.11
   description: |
     ZakChat REST 契约（P0）。字段名、枚举值、错误码与 `docs/spec.md`、`docs/data-model.md`、`docs/architecture.md` 保持一致。
 
@@ -34,13 +34,14 @@ info:
       生产需注入私有环境变量 `AI_CONFIG_SECRET`（≥32 字符）；缺失时保存 key 返回 503 `ai_config_secret_not_configured`。
     - 0.1.5 消息撤回/删除：`DELETE /conversations/{cid}/messages/{mid}` 为**撤回**（发送者 `MESSAGE_RECALL_WINDOW_SECS` 默认 120 秒内，或虚拟联系人创建者撤回其消息）；`POST /conversations/{cid}/messages/{mid}/delete` 为**删除**（发送者随时删除自己的消息；虚拟联系人创建者；群主/管理员可删除群内非系统消息）。两者均落软墓碑（`deleted=true`, `content=null`, `attachments=[]`, `mentions=[]`, `meta={}`），新增 `delete_kind`（`recall`|`delete`）与 `deleted_by`，向会话活跃成员写入 `message.deleted` sync 事件（payload `{message, action, actor_id}`）并实时唤醒；重复操作幂等返回 200。
     - 0.1.5 客户端内更新：`GET /app/latest`（匿名，`Cache-Control: public, max-age=300` + `ETag`/304）返回 `{versionName, versionCode, apk_url, sha256, size, notes, published_at}`；`apk_url` 为 `{PUBLIC_BASE_URL}/downloads/zakchat/latest.apk`（同 IP HTTPS，仅保留最新 APK，支持 HEAD/Range）。
+    - 0.1.11 人格自动蒸馏开关：虚拟联系人默认策略新增 `auto_distill`（boolean，默认 `false`，旧数据迁移回填 `false`；随 `GET /virtual-contacts/{id}/policies` 的 `default` 与 `PUT /virtual-contacts/{id}/policies/default` 读写，省略按 false）。仅当 `auto_distill=true` 时新 `user`/`impersonation` 消息落库后才 upsert 15s 去抖自动蒸馏 job（`trigger_source="auto"`、`mode="apply"`）；`false` 时不创建 job、不消耗模型 token，且关闭开关会撤销待执行 job（worker 消费前二次校验）；手动 `POST /virtual-contacts/{id}/persona/distillations` 始终可用；impersonation/ai 记忆规则写入与自动回复引擎不受影响。旧客户端 PUT 未携带该字段按 false 处理（如需保留开启态请回传当前值）。
     - 0.1.10 AI 智能建议「画板式」卡片（mochi 风格）：`POST /ai/suggestions` 的 `cards` 升级为结构化块组合 `cards:[{id,layout?,blocks:[...],accent?,height?,title,body,icon?,action?,created_at}]`：`layout ∈ stack|row|grid|hero`（默认 stack），`height` 为可选卡片高度提示（dp，96–420），`blocks` 1–12 个块（`text`(role=title|subtitle|body|caption, text, align?, span?, size?)、`icon`(sf 必须为 SF_SYMBOL_ICONS 白名单, size?, tone?=accent|muted)、`timeline`(items≤6: time,label,note?,icon?)、`chips`(items≤6: label,tone?)、`stat`(value,label,icon?)、`progress`(value 0–100,label?)、`button`(label, route 白名单)、`quote`(text,source?)、`divider`、`sparkline`/`bars`(values 1–16 个 0–100,label?)）；每个块可带 `align`(start|center|end)/`span`(1–3)/`size`(sm|md|lg) 布局提示；非法/未知块与非法 icon/route 被丢弃，超限裁剪；**无 HTML/CSS/JS/emoji**（文本中的 HTML 标签与 emoji 被剥离），客户端用原生 Compose + Mochi 组件/SF Symbols 渲染；`title/body/icon/action` 为 blocks 派生的旧客户端兼容摘要（旧 `{title,body,icon,action}` 卡片输入自动转换为 blocks）；保留 `items`（≤3）、`mode=default|refresh|replace`、`replace_card_id`、`hint`/`context`、缓存、限流、无 key 降级。
     - 0.1.10 人格蒸馏网络错误修复与可观测性：蒸馏 worker 必须具备外网出口（生产 `worker` 容器须加入 egress 网络，否则 reqwest DNS/连接失败均记为 `network_error`）；`LlmError` 细分 DNS/连接/TLS/请求子类（`network_kind`）并给出中文提示，对外 `error_code` 仍为稳定分类 `network_error`/`network_timeout`/`invalid_api_key`/`provider_http_400`/`provider_http_error`/`rate_limited`/`invalid_response`；上游拒绝 `response_format`（HTTP 400/422）时自动去掉 JSON 模式重试一次；`Distillation` 新增 `error_message`（按 `error_code` 映射的友好中文说明，成功为 null），失败时保留已解析的 `provider`/`model`；worker 输出结构化告警日志（不含 Key）。
     - 0.1.8 AI 智能建议（结构化建议卡片，2026-12-29 owner 最终方向；0.1.10 已升级为 blocks 画板组合，见上条）：`POST /ai/suggestions` 返回 `cards:[{id,title,body,icon?,accent?,action?:{label,route?},created_at}]`（3–5 张，**一卡一建议**：每张只表达 1 个简洁可执行建议，1–2 句；**无 `html` 字段**，服务端不再让 AI 创作 HTML/CSS/JS/SVG/图片/动画，客户端用原生 Compose/Mochi 组件渲染；原自由 HTML 卡片路径与清洗器已移除，原 P0-1 HTML 清洗攻击面消除）；`icon` 可选本机 SF Symbols 名称（仅服务端常量 `SF_SYMBOL_ICONS` 白名单：lightbulb/clock/calendar/checkmark.circle/message.fill/person.2.fill/chart.bar.fill/sparkles/bell/location.fill/heart/star/flag/list.bullet/paperplane/envelope/bubble.left.and.bubble.right/book/cart/creditcard/gift/camera/photo/music.note/play.circle/shield/gearshape/house/magnifyingglass 等；禁止 emoji/Lucide 名称/任意 HTML；空或非法则省略）；`accent` 可选 `accent|accent2|neutral`；`action.route` 仅客户端白名单路由（open_chats/open_contacts/open_moments/open_me/compose_moment/open_ai_settings/open_notifications/open_appearance/open_about/open_storage/refresh_suggestions 或 zk:// 对应路由）；同时保留旧 `items` 兼容；`mode=refresh` 换一批、`mode=replace`+`replace_card_id`（小写 `[a-z0-9][a-z0-9_-]{0,63}`）单卡替换/换一个建议并保留其他卡（替换卡沿用所请求 id）；`hint`/`context` 参与缓存键且 >200 字返回 422；成功结果短时缓存，refresh/replace 强制绕过并刷新缓存，缓存命中 `replaced_card_id=null`；无 key/失败明确降级 `cards:[]`+`items:[]`，绝不造假；按用户+缓存键串行化；按用户限流 429 `rate_limited`。
     - 0.1.8 AI 媒体消息：虚拟联系人 AI 回复除文本外可发送图片/文件消息（`content_type=image|file`、`source=ai`、`sender_id=虚拟联系人`、`attachments` 与普通图片/文件消息相同结构，`url` 为稳定内容地址可直接下载）；消息 DTO 无新增字段。Pi 工具新增 `workspace_send_file`（`{path,caption?}`，将工作区文件发布为本条 AI 消息附件；仍受 allow_tools 且仅创建者触发时可发送工作区附件）；BYOK/结构化回复可输出 `{"text":"...","attachments":[{"path":"...","caption":"..."}]}`（纯文本回复仍支持；附件 caption 在 text 为空时作为消息说明）；Pi `reply` 工具仅传文本，附件统一走 `workspace_send_file`。
     - 0.1.8 群聊代发：`POST /virtual-contacts/{contact_id}/impersonate` 支持群会话（创建者与虚拟联系人均须为群活跃成员，`sender_id=contact_id`、`source=impersonation`、`actor_id=创建者`、`group_id=群 id`），支持 text/image/file 与 owner 的 `chat_image`/`chat_file` 附件；请求/响应字段无新增。
     - 0.1.3 immortal-skill 七维人格蒸馏：`closeness/initiative/stability/expressiveness/humor/boundaries/routine`（0..1）
-      + `quirks/catchphrases/topics/summary`，仅读创建者 `source='impersonation'` 文字消息（不读 `ai`）；每条新消息落库后
+      + `quirks/catchphrases/topics/summary`，仅读创建者 `source='impersonation'` 文字消息（不读 `ai`）；默认策略 `auto_distill=true` 时（0.1.11 起，默认 false）每条新消息落库后
       按联系人 15s 去抖自动重蒸馏（`trigger_source="auto"`，成功后自动 apply 到 `distilled_persona`）；无 key/失败保留旧人格并
       记录 `error_code`；手工 persona 永不被覆盖。
 servers:
@@ -1873,7 +1874,7 @@ paths:
       summary: 创建虚拟联系人（任意已登录用户）
       description: |
         0.1.2 起取消 Elite 门槛，任意已登录用户均可创建。
-        创建 `users(is_virtual=true, owner_id=当前用户)`、`virtual_contacts`、默认策略（`auto_reply=true, allow_tools=true, auto_accept_friends=false`，可由 `policy` 覆盖），并自动建立创建者↔虚拟联系人的 accepted 好友关系。
+        创建 `users(is_virtual=true, owner_id=当前用户)`、`virtual_contacts`、默认策略（`auto_reply=true, allow_tools=true, auto_accept_friends=false, auto_distill=false`，可由 `policy` 覆盖），并自动建立创建者↔虚拟联系人的 accepted 好友关系。
       requestBody:
         required: true
         content:
@@ -1986,8 +1987,8 @@ paths:
     put:
       tags: [VirtualContacts]
       operationId: putVirtualContactDefaultPolicy
-      summary: 设置默认策略（autoReply / allowTools / auto_accept_friends；仅创建者）
-      description: '`auto_accept_friends` 默认 false：虚拟联系人收到的好友申请保持 pending，由创建者在面板/审批接口通过或拒绝；设为 true 后新的好友申请自动通过（200，`auto_accepted=true`）。省略该字段按 false 处理。'
+      summary: 设置默认策略（autoReply / allowTools / auto_accept_friends / auto_distill；仅创建者）
+      description: '`auto_accept_friends` 默认 false：虚拟联系人收到的好友申请保持 pending，由创建者在面板/审批接口通过或拒绝；设为 true 后新的好友申请自动通过（200，`auto_accepted=true`）。`auto_distill` 默认 false（0.1.11）：仅当为 true 时新消息/代发才入队 15s 去抖自动蒸馏（关闭会撤销待执行自动 job；手动蒸馏接口始终可用）；省略该字段按 false 处理。'
       parameters:
         - {$ref: '#/components/parameters/ContactIdPath'}
       requestBody:
@@ -2463,8 +2464,8 @@ paths:
         无 key/失败时任务 `failed` 并记录 `error_code`（如 `ai_not_configured`/`invalid_output`/`network_timeout`/
         `rate_limited`/`invalid_api_key`/`provider_http_400`/`provider_http_error`/`network_error`/`invalid_response`）与
         友好中文 `error_message`，失败时保留已解析的 `provider`/`model`（不含 Key）；worker 必须能访问外网（生产 worker 容器需加入 egress 网络）；
-        旧 `distilled_persona` 保持不变，不产出假人格。每条新消息落库后还会按联系人 15s 去抖自动创建
-        `trigger_source="auto"`、`mode="apply"` 的蒸馏任务。
+        旧 `distilled_persona` 保持不变，不产出假人格。仅当默认策略 `auto_distill=true`（0.1.11 起，默认 false）时，每条新消息落库后才会按联系人 15s 去抖自动创建
+        `trigger_source="auto"`、`mode="apply"` 的蒸馏任务；`auto_distill=false` 时不创建自动 job（手动触发本接口始终可用）。
       parameters:
         - {$ref: '#/components/parameters/ContactIdPath'}
       requestBody:
@@ -3969,12 +3970,13 @@ components:
       description: 群聊回复模式：仅被 @ 时回复 / 群内任意真人消息都回复
     PolicyValues:
       type: object
-      description: 默认策略（default scope）。`auto_accept_friends` 仅 default 生效（按好友覆盖不支持，恒为 null/省略）。
-      required: [auto_reply, allow_tools, auto_accept_friends]
+      description: 默认策略（default scope）。`auto_accept_friends` / `auto_distill` 仅 default 生效（按好友覆盖不支持，恒为 null/省略）。
+      required: [auto_reply, allow_tools, auto_accept_friends, auto_distill]
       properties:
         auto_reply: {type: boolean}
         allow_tools: {type: boolean}
         auto_accept_friends: {type: boolean, default: false, description: 是否自动通过虚拟联系人收到的好友申请（默认 false，保持 pending 由创建者审批）}
+        auto_distill: {type: boolean, default: false, description: 是否在新用户/代发消息后自动入队 15s 去抖人格重蒸馏（默认 false，不消耗模型 token；手动蒸馏始终可用；省略按 false）}
     FriendPolicyValues:
       type: object
       description: 按好友覆盖；null 或省略表示继承默认策略

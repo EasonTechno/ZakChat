@@ -41,6 +41,9 @@ pub struct VirtualContactPolicy {
     /// Default scope only: auto-accept incoming friend requests on behalf of the
     /// virtual contact (false by default; requests stay pending for owner review).
     pub auto_accept_friends: Option<bool>,
+    /// Default scope only: automatic debounced persona re-distillation after new
+    /// messages/impersonations (false by default; manual triggers always work).
+    pub auto_distill: Option<bool>,
     pub updated_by: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -288,6 +291,10 @@ pub struct PolicyValues {
     pub allow_tools: bool,
     #[serde(default)]
     pub auto_accept_friends: bool,
+    /// Opt-in automatic persona re-distillation after new message/impersonation
+    /// samples (default false; manual distillation remains available).
+    #[serde(default)]
+    pub auto_distill: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

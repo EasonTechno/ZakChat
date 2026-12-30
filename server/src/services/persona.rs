@@ -221,7 +221,10 @@ pub async fn distill_persona_with_byok(
 
 /// Debounced auto re-distillation trigger: called after a new message is
 /// persisted (`user` or `impersonation` sources only — AI replies never feed
-/// self-reinforcement). Best-effort: never blocks/fails message sending.
+/// self-reinforcement). Only virtual contacts whose default policy has
+/// `auto_distill=true` are enqueued (default false: no job, no model tokens);
+/// manual distillation stays available independently. Best-effort: never
+/// blocks/fails message sending.
 pub async fn schedule_auto_distill_for_message(
     repos: &Repos,
     debounce_ms: u64,
@@ -252,6 +255,17 @@ pub async fn schedule_auto_distill_for_message(
             continue;
         };
         if vuser.deleted_at.is_some() {
+            continue;
+        }
+        let auto_distill = repos
+            .virtual_contacts
+            .list_policies(user.id)
+            .await?
+            .iter()
+            .find(|p| p.friend_user_id.is_none())
+            .and_then(|p| p.auto_distill)
+            .unwrap_or(crate::services::DEFAULT_AUTO_DISTILL);
+        if !auto_distill {
             continue;
         }
         let due_at = now + chrono::Duration::milliseconds(debounce_ms as i64);

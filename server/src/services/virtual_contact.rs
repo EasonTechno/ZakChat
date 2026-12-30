@@ -230,6 +230,7 @@ pub async fn create_virtual_contact(
         auto_reply: crate::services::DEFAULT_AUTO_REPLY,
         allow_tools: crate::services::DEFAULT_ALLOW_TOOLS,
         auto_accept_friends: crate::services::DEFAULT_AUTO_ACCEPT_FRIENDS,
+        auto_distill: crate::services::DEFAULT_AUTO_DISTILL,
     });
     let now = Utc::now();
     let contact_id = Uuid::new_v4();
@@ -273,6 +274,7 @@ pub async fn create_virtual_contact(
         auto_reply: Some(policy_values.auto_reply),
         allow_tools: Some(policy_values.allow_tools),
         auto_accept_friends: Some(policy_values.auto_accept_friends),
+        auto_distill: Some(policy_values.auto_distill),
         updated_by: Some(caller.id),
         created_at: now,
         updated_at: now,
@@ -619,12 +621,22 @@ pub async fn put_default_policy(
         auto_reply: Some(values.auto_reply),
         allow_tools: Some(values.allow_tools),
         auto_accept_friends: Some(values.auto_accept_friends),
+        auto_distill: Some(values.auto_distill),
         updated_by: Some(caller.id),
         created_at: now,
         updated_at: now,
     };
     let saved = state.repos.virtual_contacts.upsert_policy(policy).await?;
-    audit(state, contact_id, caller.id, "policy_updated", serde_json::json!({"scope":"default","auto_reply":values.auto_reply,"allow_tools":values.allow_tools,"auto_accept_friends":values.auto_accept_friends}), now).await;
+    // Turning the switch off must also cancel any pending debounced auto job
+    // (the worker double-checks the policy too).
+    if !values.auto_distill {
+        let _ = state
+            .repos
+            .virtual_contacts
+            .delete_distill_job(contact_id)
+            .await;
+    }
+    audit(state, contact_id, caller.id, "policy_updated", serde_json::json!({"scope":"default","auto_reply":values.auto_reply,"allow_tools":values.allow_tools,"auto_accept_friends":values.auto_accept_friends,"auto_distill":values.auto_distill}), now).await;
     let policies = state
         .repos
         .virtual_contacts
@@ -686,6 +698,7 @@ pub async fn put_friend_policy(
         auto_reply: values.auto_reply,
         allow_tools: values.allow_tools,
         auto_accept_friends: None,
+        auto_distill: None,
         updated_by: Some(caller.id),
         created_at: now,
         updated_at: now,

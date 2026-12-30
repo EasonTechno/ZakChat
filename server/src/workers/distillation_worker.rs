@@ -116,6 +116,21 @@ impl DistillationWorker {
             if owner.deleted_at.is_some() {
                 continue;
             }
+            // Re-check the opt-in switch at consumption time: turning
+            // `auto_distill` off must stop already-queued debounce jobs too.
+            let auto_distill = self
+                .state
+                .repos
+                .virtual_contacts
+                .list_policies(job.contact_id)
+                .await?
+                .iter()
+                .find(|p| p.friend_user_id.is_none())
+                .and_then(|p| p.auto_distill)
+                .unwrap_or(crate::services::DEFAULT_AUTO_DISTILL);
+            if !auto_distill {
+                continue;
+            }
             // Serialize per contact: skip when a distillation is already pending/running.
             if self
                 .state

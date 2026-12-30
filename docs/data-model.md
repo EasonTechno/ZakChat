@@ -528,6 +528,7 @@ CREATE TABLE virtual_contact_policies (
   auto_reply     boolean,                             -- NULL=继承（仅 friend 允许 NULL）
   allow_tools    boolean,                             -- NULL=继承（仅 friend 允许 NULL）
   auto_accept_friends boolean,                        -- 0.1.2：仅 default 必填，默认 false；true 时虚拟联系人好友申请自动通过
+  auto_distill   boolean,                             -- 0.1.11：仅 default 必填，默认 false；true 时新消息/代发才入队 15s 去抖自动重蒸馏
   updated_by     uuid REFERENCES users(id),
   created_at     timestamptz NOT NULL DEFAULT now(),
   updated_at     timestamptz NOT NULL DEFAULT now(),
@@ -536,10 +537,10 @@ CREATE TABLE virtual_contact_policies (
     OR (scope = 'friend' AND friend_user_id IS NOT NULL AND friend_user_id <> contact_id)
   ),
   CONSTRAINT vc_policies_default_values CHECK (
-    scope <> 'default' OR (auto_reply IS NOT NULL AND allow_tools IS NOT NULL AND auto_accept_friends IS NOT NULL)
+    scope <> 'default' OR (auto_reply IS NOT NULL AND allow_tools IS NOT NULL AND auto_accept_friends IS NOT NULL AND auto_distill IS NOT NULL)
   ),
   CONSTRAINT vc_policies_friend_shape CHECK (
-    scope <> 'friend' OR auto_accept_friends IS NULL
+    scope <> 'friend' OR (auto_accept_friends IS NULL AND auto_distill IS NULL)
   )
 );
 CREATE UNIQUE INDEX vc_policies_default_key ON virtual_contact_policies (contact_id) WHERE scope = 'default';
@@ -601,7 +602,7 @@ CREATE TABLE persona_distillations (
 CREATE INDEX persona_distillations_contact_idx ON persona_distillations (contact_id, created_at DESC);
 CREATE INDEX persona_distillations_contact_status_idx ON persona_distillations (contact_id, status, created_at DESC);
 
--- 3.5.4.1 vc_persona_distill_jobs：每条新消息落库后按联系人 15s 去抖的自动重蒸馏队列
+-- 3.5.4.1 vc_persona_distill_jobs：默认策略 auto_distill=true（0.1.11 起，默认 false）时，新消息落库后按联系人 15s 去抖的自动重蒸馏队列
 CREATE TABLE vc_persona_distill_jobs (
   contact_id uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   owner_id   uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -877,7 +878,7 @@ ALTER TABLE users
 ## 7. 迁移与容量
 
 - 迁移文件命名：`server/migrations/0001_init.sql`（本文件 §2–§3 全量 DDL，按 §3.7 末尾顺序建表）、后续按功能 `NNNN_<slug>.sql`；CI 在空库重放全部迁移并跑 `sqlx prepare` 校验。
-- 现有迁移：`20261226000001_init.sql`（26 表/20 ENUM）、`20261226000002_p2_runtime.sql`（`vc_triggers.available_at` 与索引）、`20261226000003_email_auth.sql`（email/avatar_url 兼容、约束与索引修复）、`20261226000004_email_codes.sql`（`email_code_purpose` ENUM 与 `email_codes` 表/索引）、`20261226000005_zak_id_and_vc_auto_accept.sql`（`users.zak_id` 重命名 + `virtual_contact_policies.auto_accept_friends`）、`20261227000001_ai_byok_and_persona.sql`（`user_ai_settings`、`persona_distillations` 扩展 `trigger_source/provider/model/attempt_count`、`vc_persona_distill_jobs` 去抖队列）、`20261228000001_message_delete_metadata.sql`（消息删除/撤回墓碑字段）、`20261229000001_vc_memory_source_backfill.sql`（0.1.7：历史 impersonation 文本消息回填为 `memories(source='impersonation')` 并裁剪至每联系人 200 条）、`20261230000001_media_security.sql`（0.1.9 媒体安全：`attachments(status, created_at)` 索引 + 已 tombstone 消息附件失效回填）、`20261230000002_group_ops_and_account_security.sql`（0.1.10 WP-1：`groups` 群号/加群模式/搜索/欢迎语/全员禁言/公告时间；`group_announcements`/`group_announcement_acks`/`group_join_requests`；`messages.mention_all`；`users.token_version`）；均已包含在本仓库，空库按版本顺序执行（当前共 32 张业务表 + `_sqlx_migrations` = 33 张表）。
+- 现有迁移：`20261226000001_init.sql`（26 表/20 ENUM）、`20261226000002_p2_runtime.sql`（`vc_triggers.available_at` 与索引）、`20261226000003_email_auth.sql`（email/avatar_url 兼容、约束与索引修复）、`20261226000004_email_codes.sql`（`email_code_purpose` ENUM 与 `email_codes` 表/索引）、`20261226000005_zak_id_and_vc_auto_accept.sql`（`users.zak_id` 重命名 + `virtual_contact_policies.auto_accept_friends`）、`20261227000001_ai_byok_and_persona.sql`（`user_ai_settings`、`persona_distillations` 扩展 `trigger_source/provider/model/attempt_count`、`vc_persona_distill_jobs` 去抖队列）、`20261228000001_message_delete_metadata.sql`（消息删除/撤回墓碑字段）、`20261229000001_vc_memory_source_backfill.sql`（0.1.7：历史 impersonation 文本消息回填为 `memories(source='impersonation')` 并裁剪至每联系人 200 条）、`20261230000001_media_security.sql`（0.1.9 媒体安全：`attachments(status, created_at)` 索引 + 已 tombstone 消息附件失效回填）、`20261230000002_group_ops_and_account_security.sql`（0.1.10 WP-1：`groups` 群号/加群模式/搜索/欢迎语/全员禁言/公告时间；`group_announcements`/`group_announcement_acks`/`group_join_requests`；`messages.mention_all`；`users.token_version`）、`20261230000003_vc_auto_distill.sql`（0.1.11：`virtual_contact_policies.auto_distill` 默认 false，旧 default 行回填 false，CHECK 约束更新）；均已包含在本仓库，空库按版本顺序执行（当前共 32 张业务表 + `_sqlx_migrations` = 33 张表）。
 - 账户注销（`DELETE /api/v1/me/account`）：软删 `users.deleted_at` + 递增 `token_version` + 吊销全部 `sessions`/`devices`；OD-10 约定墓碑保留 30 天后物理清理，物理清理任务在 0.1.10 仅作代码注释/后续任务占位（不硬删，避免破坏历史消息/审计外键）。
 - 分区评估：`sync_events`、`sandbox_logs`、`vc_run_events` 增长最快；P3 前单表 + 清理任务足够（预估 100 DAU、50 条消息/人/日 → `sync_events` 约 1.5 万行/日，30 天约 45 万行）；超过 5000 万行时按 `created_at` 月度分区。
 - `memories.embedding` 维度：当前 `VECTOR(1536)`；若供应商 embedding 维度不同（1024/3072 等），在 P2 开工前按选定模型调整迁移，并增加 `embedding_model text` 记录维度来源，检索时按当前模型过滤。**待 owner 确认模型后定稿**。

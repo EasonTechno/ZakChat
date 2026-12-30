@@ -31,6 +31,7 @@
 - **服务端**：Rust 1.85 · Axum · PostgreSQL 16 · Redis · MinIO/S3 · WebSocket
 - **0.1.7 更新**：头像加载与 403 自动恢复；AI 配置 / 错误提示优化；朋友圈全宽封面；记忆来源标签与筛选；在线 / 离线重启恢复
 - **0.1.10 服务端更新**：人格蒸馏 `network_error` 根因修复（生产 worker 容器补 egress 网络 + 错误细分/`error_message`/`response_format` 回退）；主页 AI 建议卡片升级为 mochi 画板式 `cards[].blocks` 块组合（text/icon/timeline/chips/stat/progress/button/quote/divider/sparkline/bars，原生 Compose + Mochi 渲染；Android 0.1.10 接入）
+- **0.1.11 服务端更新**：虚拟联系人默认策略新增 `auto_distill` 开关（默认 `false`，`GET/PUT /virtual-contacts/{id}/policies/default` 读写）；仅开启后新消息/代发才触发 15s 去抖自动人格蒸馏，默认不建自动 job、不花 token；手动蒸馏始终可用，记忆与回复不受影响
 - **文档**：[`app/README.md`](app/README.md) · [`server/README.md`](server/README.md) · [`infra/README.md`](infra/README.md) · [`docs/`](docs/)
 
 ```bash

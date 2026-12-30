@@ -488,3 +488,73 @@ async fn workspace_file_publish_enforces_purpose_mime_and_size_limits() {
     assert_eq!(att.size_bytes, 17);
     let _ = std::fs::remove_dir_all(&app.state.config.workspace_root);
 }
+
+#[tokio::test]
+async fn cleanup_unlinked_attachments_deletes_storage_objects() {
+    let (mock_s3, mock) = common::spawn_mock_s3().await;
+    let app = build_test_app_with(
+        media_config(&mock_s3),
+        Arc::new(StubReplyEngine),
+        None,
+        None,
+    )
+    .await;
+    let (_owner, _friend, contact_id, _conv_id) = setup_vc_conversation(&app, "gc").await;
+    let contact_uuid = Uuid::parse_str(&contact_id).unwrap();
+    let write = app.state.workspace.execute_tool(
+        contact_uuid,
+        "workspace_write",
+        &json!({"path": "pics/orphan.png", "content": "ORPHAN-PNG-BYTES"}),
+    );
+    assert_eq!(write["ok"], true, "{write}");
+    let att = zakchat_server::services::reply_media::publish_workspace_file(
+        &app.state,
+        contact_uuid,
+        "pics/orphan.png",
+        None,
+    )
+    .await
+    .unwrap();
+    let key = format!("/{}/{}", att.bucket, att.object_key);
+    assert!(
+        mock.contains(&key),
+        "published object must exist before cleanup: {:?}",
+        mock.keys()
+    );
+
+    let cleaned = zakchat_server::services::reply_media::cleanup_unlinked_attachments(
+        &app.state,
+        contact_uuid,
+        None,
+    )
+    .await;
+    assert_eq!(cleaned, 1);
+    assert!(
+        !mock.contains(&key),
+        "unlinked AI attachment object must be deleted: {:?}",
+        mock.keys()
+    );
+    assert!(
+        mock.is_empty(),
+        "no orphan objects may remain: {:?}",
+        mock.keys()
+    );
+    let row = app
+        .state
+        .repos
+        .attachments
+        .find(att.id)
+        .await
+        .unwrap()
+        .expect("attachment row");
+    assert_eq!(row.status, AttachmentStatus::Deleted);
+
+    let again = zakchat_server::services::reply_media::cleanup_unlinked_attachments(
+        &app.state,
+        contact_uuid,
+        None,
+    )
+    .await;
+    assert_eq!(again, 0);
+    let _ = std::fs::remove_dir_all(&app.state.config.workspace_root);
+}

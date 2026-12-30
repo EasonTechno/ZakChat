@@ -5,7 +5,9 @@ A leg: register/login, upload image/file -> send -> peer read -> recall/delete
        revokes token/Bearer/anonymous/HEAD/ETag access; group owner/admin delete;
        forged/mismatched complete; black MIME; size cap; 429 rate limit;
        9-image batch loading; F1 post-complete presigned overwrite does not
-       affect served content; F2 expired pending complete deletes the object.
+       affect served content; F2 expired pending complete deletes the object;
+       R2-1 two concurrent completes stay idempotent (ready row + final object
+       + stable URL intact, temp key removed).
 B leg: virtual contact + impersonation image/file in direct POV and group,
        POV readability, owner recall/delete revocation, 0.1.8 mute/unmute rules,
        neutral copy.
@@ -21,6 +23,7 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -106,6 +109,24 @@ def backdate_test_attachment(att_id):
         sql.encode(),
     )
     expect(r.returncode == 0, "backdate test attachment failed", r.stderr.decode()[-300:])
+
+
+def attachment_object_state(att_id):
+    expect(
+        re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", att_id) is not None,
+        "invalid test attachment id",
+        att_id,
+    )
+    sql = f"SELECT status || '|' || object_key FROM attachments WHERE id = '{att_id}';\n"
+    r = ssh(
+        f"sudo -n docker exec -i {DB} psql -U postgres -d zakchat -t -A -v ON_ERROR_STOP=1",
+        sql.encode(),
+    )
+    expect(r.returncode == 0, "query test attachment failed", r.stderr.decode()[-300:])
+    lines = [line for line in r.stdout.decode().strip().splitlines() if line.strip()]
+    expect(len(lines) >= 1 and "|" in lines[-1], "test attachment row missing", lines)
+    status, key = lines[-1].split("|", 1)
+    return status, key
 
 
 def call(method, path, token=None, body=None, raw=False, headers=None, timeout=45):
@@ -531,6 +552,71 @@ def _run(cleanup):
     neutral(f2_body)
     expect(not mc_object_exists(f2_key), "F2 expired upload object must be deleted", f2_key)
     print("PASS A8 F2 expired pending completion deletes uploaded object", flush=True)
+
+    # ---- A leg: R2-1 concurrent complete idempotency (no lost final object) ----
+    c1 = create_upload(ta, "chat_image", "race.png", "image/png", len(PNG), cleanup)
+    put_bytes(c1["upload_url"], c1["headers"], PNG)
+    c1_temp_key = object_key_from_url(c1["upload_url"])
+    barrier = threading.Barrier(2)
+    results = [None, None]
+
+    def _complete_once(idx):
+        barrier.wait(timeout=10)
+        try:
+            results[idx] = call(
+                "POST",
+                f"/api/v1/media/uploads/{c1['attachment_id']}/complete",
+                ta,
+                {},
+            )
+        except Exception as exc:  # pragma: no cover - surfaced by assertions below
+            results[idx] = (0, {"exception": str(exc)}, {})
+
+    threads = [threading.Thread(target=_complete_once, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    for s, b, _ in results:
+        expect(
+            s == 200 and isinstance(b, dict) and b.get("status") == "ready" and b.get("url"),
+            "R2-1 concurrent complete must return idempotent 200 ready view",
+            (s, b),
+        )
+    expect(
+        results[0][1]["url"] == results[1][1]["url"],
+        "R2-1 both responses must expose the same stable URL",
+        (results[0][1].get("url"), results[1][1].get("url")),
+    )
+    c1_url = results[0][1]["url"]
+    s, c1_body, _ = raw_get(c1_url)
+    expect(
+        s == 200 and c1_body == PNG,
+        "R2-1 stable URL must stay readable with original bytes",
+        (s, len(c1_body)),
+    )
+    s, c1_bearer, _ = raw_get(c1_url, token=tb)
+    expect(
+        s == 200 and c1_bearer == PNG,
+        "R2-1 Bearer stable URL must stay readable",
+        (s, len(c1_bearer)),
+    )
+    c1_status, c1_final_key = attachment_object_state(c1["attachment_id"])
+    expect(
+        c1_status == "ready" and "/final/" in c1_final_key,
+        "R2-1 attachment row must stay ready on its immutable final key",
+        (c1_status, c1_final_key),
+    )
+    expect(mc_object_exists(c1_final_key), "R2-1 final object must exist", c1_final_key)
+    expect(
+        not mc_object_exists(c1_temp_key),
+        "R2-1 temporary key must be deleted",
+        c1_temp_key,
+    )
+    print(
+        "PASS A9 R2-1 concurrent complete idempotent; ready row/final object/stable URL intact",
+        flush=True,
+    )
 
     # ---- B leg: virtual contact + impersonation (direct POV + group) ----
     vc = req_json(

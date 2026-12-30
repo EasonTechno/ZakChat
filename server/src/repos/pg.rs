@@ -1161,6 +1161,20 @@ impl AttachmentRepo for PgAttachmentRepo {
             .fetch_optional(&self.pool)
             .await?)
     }
+    async fn mark_deleted_if_pending(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+    ) -> AppResult<Option<Attachment>> {
+        let sql = format!(
+            "UPDATE attachments SET status='deleted', deleted_at=$2 WHERE id=$1 AND status='pending' RETURNING {A_COLS}"
+        );
+        Ok(sqlx::query_as::<_, Attachment>(&sql)
+            .bind(id)
+            .bind(now)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
     async fn is_linked(&self, id: Uuid) -> AppResult<bool> {
         Ok(sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM message_attachments WHERE attachment_id=$1) OR EXISTS(SELECT 1 FROM moments_media WHERE attachment_id=$1)").bind(id).fetch_one(&self.pool).await?)
     }
@@ -1253,6 +1267,20 @@ impl AttachmentRepo for PgAttachmentRepo {
     ) -> AppResult<Vec<Attachment>> {
         Ok(sqlx::query_as::<_, Attachment>(&format!(
             "SELECT {A_COLS} FROM attachments a WHERE a.status='ready' AND a.purpose IN ('avatar','moment_image') AND a.created_at < $1 AND NOT EXISTS (SELECT 1 FROM users u WHERE u.avatar_attachment_id=a.id OR u.avatar_url LIKE '%'||a.id::text||'%') AND NOT EXISTS (SELECT 1 FROM groups g WHERE g.avatar_attachment_id=a.id) AND NOT EXISTS (SELECT 1 FROM moments_media mm WHERE mm.attachment_id=a.id) AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id) ORDER BY a.created_at ASC LIMIT $2"
+        ))
+        .bind(created_before)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn list_non_pending_attachments_created_before(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: i64,
+    ) -> AppResult<Vec<Attachment>> {
+        Ok(sqlx::query_as::<_, Attachment>(&format!(
+            "SELECT {A_COLS} FROM attachments WHERE status IN ('ready','deleted') AND created_at < $1 ORDER BY created_at ASC LIMIT $2"
         ))
         .bind(created_before)
         .bind(limit)

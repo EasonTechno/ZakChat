@@ -41,37 +41,76 @@ fn check_rate(state: &AppState, scope: &str, subject: &str, limit: u32) -> AppRe
     )
 }
 
+async fn delete_object_best_effort(
+    state: &AppState,
+    bucket: &str,
+    key: &str,
+    attachment_id: Uuid,
+    context: &'static str,
+) {
+    if let Err(err) = state.storage.delete_object(bucket, key).await {
+        tracing::warn!(
+            error = %err,
+            attachment_id = %attachment_id,
+            context = %context,
+            "failed to delete media object"
+        );
+    }
+}
+
 async fn discard_failed_upload(
     state: &AppState,
     attachment: &Attachment,
     now: DateTime<Utc>,
     delete_object: bool,
 ) {
-    if let Err(err) = state
+    let object_key = match state
         .repos
         .attachments
         .mark_deleted(attachment.id, now)
         .await
     {
-        tracing::warn!(
-            error = %err,
-            attachment_id = %attachment.id,
-            "failed to mark rejected upload as deleted"
-        );
-    }
-    if delete_object {
-        if let Err(err) = state
-            .storage
-            .delete_object(&attachment.bucket, &attachment.object_key)
-            .await
-        {
+        Ok(Some(row)) => row.object_key,
+        Ok(None) => attachment.object_key.clone(),
+        Err(err) => {
             tracing::warn!(
                 error = %err,
                 attachment_id = %attachment.id,
-                "failed to delete rejected upload object"
+                "failed to mark rejected upload as deleted"
             );
+            attachment.object_key.clone()
         }
+    };
+    if delete_object {
+        delete_object_best_effort(
+            state,
+            &attachment.bucket,
+            &object_key,
+            attachment.id,
+            "failed to delete rejected upload object",
+        )
+        .await;
     }
+}
+
+/// Rejects a refused upload whose bytes were already copied to `copied_key`:
+/// deletes the copy, then marks the attachment deleted and removes the
+/// original temporary object.
+async fn discard_copied_upload(
+    state: &AppState,
+    attachment: &Attachment,
+    copied_key: &str,
+    now: DateTime<Utc>,
+) {
+    delete_object_best_effort(
+        state,
+        &attachment.bucket,
+        copied_key,
+        attachment.id,
+        "failed to delete rejected upload copy",
+    )
+    .await;
+    discard_failed_upload(state, attachment, now, true).await;
 }
 
 pub fn attachment_view(state: &AppState, attachment: &Attachment) -> AttachmentView {
@@ -205,7 +244,7 @@ pub async fn complete_upload(
     let now = Utc::now();
     let ttl_secs = state.config.media_orphan_ttl_secs;
     if ttl_secs > 0 && (now - att.created_at).num_seconds() > ttl_secs {
-        discard_failed_upload(state, &att, now, false).await;
+        discard_failed_upload(state, &att, now, true).await;
         return Err(AppError::validation(
             "attachment_id",
             "上传已过期，请重新上传",
@@ -213,26 +252,63 @@ pub async fn complete_upload(
     }
     // Re-check the stored declaration against the current MIME policy.
     if let Err(err) = validate_media_mime(att.purpose, &att.mime_type) {
-        discard_failed_upload(state, &att, now, false).await;
+        discard_failed_upload(state, &att, now, true).await;
         return Err(err);
     }
-    let meta = state
+    // Copy the uploaded object to a server-only immutable key BEFORE
+    // validating it. No presigned URL is ever issued for the final key, so the
+    // bytes that pass validation below cannot be replaced afterwards; the
+    // original presigned PUT URL only ever targets the temporary key.
+    let final_key = format!(
+        "u/{}/{}/{}/final/{}/{}",
+        att.uploader_id,
+        att.purpose.as_str(),
+        att.id,
+        Uuid::new_v4(),
+        sanitize_file_name(&att.original_filename)
+    );
+    match state
         .storage
-        .head_object(&att.bucket, &att.object_key)
-        .await?;
-    let Some(meta) = meta else {
-        discard_failed_upload(state, &att, now, false).await;
-        return Err(AppError::validation(
-            "object",
-            "上传的文件不存在或尚未完成上传",
-        ));
+        .copy_object(&att.bucket, &att.object_key, &final_key)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            discard_failed_upload(state, &att, now, true).await;
+            return Err(AppError::validation(
+                "object",
+                "上传的文件不存在或尚未完成上传",
+            ));
+        }
+        Err(err) => return Err(err),
+    }
+    let meta = match state.storage.head_object(&att.bucket, &final_key).await {
+        Ok(Some(meta)) => meta,
+        Ok(None) => {
+            discard_copied_upload(state, &att, &final_key, now).await;
+            return Err(AppError::validation(
+                "object",
+                "上传的文件不存在或尚未完成上传",
+            ));
+        }
+        Err(err) => {
+            delete_object_best_effort(
+                state,
+                &att.bucket,
+                &final_key,
+                att.id,
+                "failed to delete unverifiable upload copy",
+            )
+            .await;
+            return Err(err);
+        }
     };
     let Some(actual_size) = meta.content_length else {
-        discard_failed_upload(state, &att, now, true).await;
+        discard_copied_upload(state, &att, &final_key, now).await;
         return Err(AppError::validation("size_bytes", "无法确认上传的文件大小"));
     };
     if actual_size != att.size_bytes.max(0) as u64 {
-        discard_failed_upload(state, &att, now, true).await;
+        discard_copied_upload(state, &att, &final_key, now).await;
         return Err(AppError::validation(
             "size_bytes",
             "上传的文件大小与声明不一致",
@@ -240,36 +316,81 @@ pub async fn complete_upload(
     }
     let actual_mime = normalize_mime_header(meta.content_type.as_deref().unwrap_or(""));
     if actual_mime != att.mime_type {
-        discard_failed_upload(state, &att, now, true).await;
+        discard_copied_upload(state, &att, &final_key, now).await;
         return Err(AppError::validation(
             "mime_type",
             "上传的文件类型与声明不一致",
         ));
     }
     if validate_media_mime(att.purpose, &actual_mime).is_err() {
-        discard_failed_upload(state, &att, now, true).await;
+        discard_copied_upload(state, &att, &final_key, now).await;
         return Err(AppError::validation("mime_type", "该文件类型不允许上传"));
     }
     if actual_size > purpose_max_bytes(state, att.purpose) as u64 {
-        discard_failed_upload(state, &att, now, true).await;
+        discard_copied_upload(state, &att, &final_key, now).await;
         return Err(AppError::payload_too_large("上传的文件超过该用途大小上限"));
     }
-    let saved = state
+    let saved = match state
         .repos
         .attachments
-        .complete(attachment_id, caller.id, req.width, req.height, sha256, now)
-        .await?;
+        .complete(crate::models::attachment::CompleteAttachmentParams {
+            id: attachment_id,
+            uploader_id: caller.id,
+            object_key: final_key.clone(),
+            width: req.width,
+            height: req.height,
+            sha256,
+            now,
+        })
+        .await
+    {
+        Ok(saved) => saved,
+        Err(err) => {
+            delete_object_best_effort(
+                state,
+                &att.bucket,
+                &final_key,
+                att.id,
+                "failed to delete orphaned upload copy",
+            )
+            .await;
+            return Err(err);
+        }
+    };
     match saved {
-        Some(saved) => Ok(attachment_view(state, &saved)),
-        None => match state.repos.attachments.find(attachment_id).await? {
-            Some(current) if current.status == AttachmentStatus::Ready => {
-                Ok(attachment_view(state, &current))
+        Some(saved) => {
+            // Drop the temporary presigned key once the row points at the
+            // immutable final key so a later PUT through the still-valid
+            // presigned URL cannot resurrect readable content.
+            delete_object_best_effort(
+                state,
+                &saved.bucket,
+                &att.object_key,
+                saved.id,
+                "failed to delete replaced upload object",
+            )
+            .await;
+            Ok(attachment_view(state, &saved))
+        }
+        None => {
+            delete_object_best_effort(
+                state,
+                &att.bucket,
+                &final_key,
+                att.id,
+                "failed to delete superseded upload copy",
+            )
+            .await;
+            match state.repos.attachments.find(attachment_id).await? {
+                Some(current) if current.status == AttachmentStatus::Ready => {
+                    Ok(attachment_view(state, &current))
+                }
+                Some(current) if current.status == AttachmentStatus::Deleted => {
+                    Err(AppError::conflict("conflict", "附件已失效，请重新上传"))
+                }
+                _ => Err(AppError::not_found()),
             }
-            Some(current) if current.status == AttachmentStatus::Deleted => {
-                Err(AppError::conflict("conflict", "附件已失效，请重新上传"))
-            }
-            _ => Err(AppError::not_found()),
-        },
+        }
     }
 }
 
@@ -317,23 +438,20 @@ pub async fn delete_attachment(
             "附件已被消息或动态引用，不能删除",
         ));
     }
-    state
+    let deleted = state
         .repos
         .attachments
         .mark_deleted(att.id, Utc::now())
         .await?
         .ok_or_else(AppError::not_found)?;
-    if let Err(err) = state
-        .storage
-        .delete_object(&att.bucket, &att.object_key)
-        .await
-    {
-        tracing::warn!(
-            error = %err,
-            attachment_id = %att.id,
-            "failed to delete attachment object"
-        );
-    }
+    delete_object_best_effort(
+        state,
+        &deleted.bucket,
+        &deleted.object_key,
+        deleted.id,
+        "failed to delete attachment object",
+    )
+    .await;
     Ok(())
 }
 
@@ -454,7 +572,9 @@ pub async fn get_content(
 }
 
 /// Invalidates expired pending uploads and unlinked/revoked message attachments
-/// older than `media_orphan_ttl_secs` (best-effort object deletion).
+/// older than `media_orphan_ttl_secs` (best-effort object deletion), plus
+/// ready `avatar`/`moment_image` uploads that were never referenced by any
+/// user/group avatar or moment media row.
 pub async fn cleanup_orphan_attachments(
     state: &AppState,
     now: DateTime<Utc>,
@@ -481,24 +601,15 @@ pub async fn cleanup_orphan_attachments(
         }
     };
     for att in pending {
-        if state
-            .repos
-            .attachments
-            .mark_deleted(att.id, now)
-            .await
-            .is_ok()
-        {
-            if let Err(err) = state
-                .storage
-                .delete_object(&att.bucket, &att.object_key)
-                .await
-            {
-                tracing::warn!(
-                    error = %err,
-                    attachment_id = %att.id,
-                    "failed to delete expired pending upload object"
-                );
-            }
+        if let Ok(Some(row)) = state.repos.attachments.mark_deleted(att.id, now).await {
+            delete_object_best_effort(
+                state,
+                &row.bucket,
+                &row.object_key,
+                row.id,
+                "failed to delete expired pending upload object",
+            )
+            .await;
             cleaned += 1;
         }
     }
@@ -516,24 +627,41 @@ pub async fn cleanup_orphan_attachments(
         }
     };
     for att in orphans {
-        if state
-            .repos
-            .attachments
-            .mark_deleted(att.id, now)
-            .await
-            .is_ok()
-        {
-            if let Err(err) = state
-                .storage
-                .delete_object(&att.bucket, &att.object_key)
-                .await
-            {
-                tracing::warn!(
-                    error = %err,
-                    attachment_id = %att.id,
-                    "failed to delete orphaned attachment object"
-                );
-            }
+        if let Ok(Some(row)) = state.repos.attachments.mark_deleted(att.id, now).await {
+            delete_object_best_effort(
+                state,
+                &row.bucket,
+                &row.object_key,
+                row.id,
+                "failed to delete orphaned attachment object",
+            )
+            .await;
+            cleaned += 1;
+        }
+    }
+
+    let aux_orphans = match state
+        .repos
+        .attachments
+        .list_unlinked_ready_aux_attachments(cutoff, limit)
+        .await
+    {
+        Ok(items) => items,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to list orphaned aux attachments");
+            Vec::new()
+        }
+    };
+    for att in aux_orphans {
+        if let Ok(Some(row)) = state.repos.attachments.mark_deleted(att.id, now).await {
+            delete_object_best_effort(
+                state,
+                &row.bucket,
+                &row.object_key,
+                row.id,
+                "failed to delete orphaned aux attachment object",
+            )
+            .await;
             cleaned += 1;
         }
     }

@@ -4,7 +4,8 @@
 A leg: register/login, upload image/file -> send -> peer read -> recall/delete
        revokes token/Bearer/anonymous/HEAD/ETag access; group owner/admin delete;
        forged/mismatched complete; black MIME; size cap; 429 rate limit;
-       9-image batch loading.
+       9-image batch loading; F1 post-complete presigned overwrite does not
+       affect served content; F2 expired pending complete deletes the object.
 B leg: virtual contact + impersonation image/file in direct POV and group,
        POV readability, owner recall/delete revocation, 0.1.8 mute/unmute rules,
        neutral copy.
@@ -16,10 +17,12 @@ model. Always prints TEST_IDS json for cleanup_prod_media_security.py.
 import hashlib
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -31,6 +34,10 @@ CODE_HASH = hashlib.sha256(CODE.encode()).hexdigest()
 SSH_HOST = os.environ.get("ZAKCHAT_SSH_HOST", "ubuntu@82.156.99.214")
 SSH_KEY = os.environ.get("ZAKCHAT_SSH_KEY", os.path.expanduser("~/.ssh/usaco-cert"))
 DB = os.environ.get("ZAKCHAT_DB_CONTAINER", "zakchat-db-1")
+APP_DIR = os.environ.get("ZAKCHAT_APP_DIR", "/opt/zakchat")
+BUCKET = os.environ.get("ZAKCHAT_S3_BUCKET", "zakchat-media")
+MC_IMAGE = os.environ.get("ZAKCHAT_MC_IMAGE", "minio/mc:RELEASE.2025-08-13T08-35-41Z")
+NETWORK = os.environ.get("ZAKCHAT_DOCKER_NETWORK", "zakchat_private")
 
 PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
@@ -66,6 +73,39 @@ def seed_codes(emails):
         print(r.stderr.decode()[-1000:])
         raise SystemExit("seed email_codes failed")
     print(f"SEEDED email_codes={len(emails)}", flush=True)
+
+
+def object_key_from_url(upload_url):
+    path = urllib.parse.urlparse(upload_url).path
+    idx = path.find("/u/")
+    expect(idx >= 0, "upload url must contain /u/ key prefix", upload_url)
+    key = path[idx + 1:]
+    expect(re.fullmatch(r"[A-Za-z0-9._/-]+", key) is not None, "unsafe object key", key)
+    return key
+
+
+def mc_object_exists(object_key):
+    target = f"zc/{BUCKET}/{object_key}"
+    expect(re.fullmatch(r"[A-Za-z0-9._/-]+", target) is not None, "unsafe mc target", target)
+    r = ssh(
+        f"sudo -n docker run --rm --log-driver=none --network {NETWORK} "
+        f"--env-file {APP_DIR}/mc.env --entrypoint mc {MC_IMAGE} stat {target}"
+    )
+    return r.returncode == 0
+
+
+def backdate_test_attachment(att_id):
+    expect(
+        re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", att_id) is not None,
+        "invalid test attachment id",
+        att_id,
+    )
+    sql = f"UPDATE attachments SET created_at = now() - interval '2 days' WHERE id = '{att_id}';\n"
+    r = ssh(
+        f"sudo -n docker exec -i {DB} psql -U postgres -d zakchat -v ON_ERROR_STOP=1",
+        sql.encode(),
+    )
+    expect(r.returncode == 0, "backdate test attachment failed", r.stderr.decode()[-300:])
 
 
 def call(method, path, token=None, body=None, raw=False, headers=None, timeout=45):
@@ -439,6 +479,58 @@ def _run(cleanup):
             s, _, _ = raw_get(att["url"], if_none_match=h["etag"])
             expect(s == 304, "batch ETag 304", s)
     print("PASS A6 9-image batch loading + ETag 304", flush=True)
+
+    # ---- A leg: F1 post-complete overwrite cannot alter served content ----
+    f1 = create_upload(ta, "chat_image", "toctou.png", "image/png", len(PNG), cleanup)
+    put_bytes(f1["upload_url"], f1["headers"], PNG)
+    f1_done = req_json(
+        "POST", f"/api/v1/media/uploads/{f1['attachment_id']}/complete", ta, {}, 200
+    )
+    f1_url = f1_done["url"]
+    f1_etag, f1_body = etag_of(f1_url)
+    expect(f1_body == PNG, "F1 pre-overwrite bytes", len(f1_body))
+    inflated = PNG + b"X" * 4096
+    put_bytes(f1["upload_url"], f1["headers"], inflated)
+    s, f1_after, f1_headers = raw_get(f1_url)
+    expect(
+        s == 200 and f1_after == PNG,
+        "F1 stable URL must still serve original bytes after old presign overwrite",
+        (s, len(f1_after)),
+    )
+    expect(
+        int(f1_headers.get("content-length", "0")) == len(PNG),
+        "F1 content-length must stay declared size",
+        f1_headers,
+    )
+    s, f1_bearer, _ = raw_get(f1_url, token=tb)
+    expect(s == 200 and f1_bearer == PNG, "F1 Bearer serves original bytes", (s, len(f1_bearer)))
+    f1_msg = send_message(ta, conv, "image", [f1["attachment_id"]])
+    req_json("DELETE", f"/api/v1/conversations/{conv}/messages/{f1_msg['id']}", ta, None, 200)
+    assert_revoked(f1["attachment_id"], f1_url, [ta, tb], f1_etag)
+    put_bytes(f1["upload_url"], f1["headers"], inflated)
+    s, f1_revoked, _ = raw_get(f1_url)
+    expect(s == 404, "F1 re-PUT via old presign after recall must stay 404", s)
+    print("PASS A7 F1 post-complete presigned overwrite cannot change served content", flush=True)
+
+    # ---- A leg: F2 expired pending completion deletes uploaded object ----
+    f2 = create_upload(ta, "chat_image", "f2-expired.png", "image/png", len(PNG), cleanup)
+    put_bytes(f2["upload_url"], f2["headers"], PNG)
+    f2_key = object_key_from_url(f2["upload_url"])
+    expect(mc_object_exists(f2_key), "F2 uploaded object exists before expiry", f2_key)
+    backdate_test_attachment(f2["attachment_id"])
+    s, f2_body, _ = call(
+        "POST", f"/api/v1/media/uploads/{f2['attachment_id']}/complete", ta, {}
+    )
+    expect(
+        s == 422
+        and f2_body["error"]["code"] == "validation_error"
+        and f2_body["error"]["details"]["field"] == "attachment_id",
+        "F2 expired pending complete rejected",
+        (s, f2_body),
+    )
+    neutral(f2_body)
+    expect(not mc_object_exists(f2_key), "F2 expired upload object must be deleted", f2_key)
+    print("PASS A8 F2 expired pending completion deletes uploaded object", flush=True)
 
     # ---- B leg: virtual contact + impersonation (direct POV + group) ----
     vc = req_json(

@@ -19,9 +19,10 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::models::attachment::{Attachment, AttachmentPurpose, AttachmentStatus};
+use crate::services::media::purpose_max_bytes;
 use crate::services::reply::ReplyAttachmentSpec;
 use crate::state::AppState;
-use crate::validation::{sanitize_file_name, validate_filename, validate_mime_type};
+use crate::validation::{sanitize_file_name, validate_filename, validate_media_mime};
 
 pub const MAX_REPLY_ATTACHMENTS: usize = 9;
 /// Max unlinked ready attachments a contact may accumulate before new ones are
@@ -181,16 +182,16 @@ pub async fn publish_workspace_file(
     if size <= 0 {
         return Err(AppError::validation("path", "文件为空，无法发送"));
     }
-    if size > state.config.max_upload_size_bytes {
-        return Err(AppError::payload_too_large(format!(
-            "文件大小不能超过 {} 字节",
-            state.config.max_upload_size_bytes
-        )));
-    }
     let base_name = file.path.rsplit('/').next().unwrap_or("file");
     let filename: String = validate_filename(base_name)?.chars().take(200).collect();
     let (mime, purpose) = mime_and_purpose(&file.path);
-    let mime_type = validate_mime_type(mime)?;
+    let mime_type = validate_media_mime(purpose, mime)?;
+    let max_bytes = purpose_max_bytes(state, purpose);
+    if size > max_bytes {
+        return Err(AppError::payload_too_large(format!(
+            "文件大小不能超过 {max_bytes} 字节"
+        )));
+    }
     let now = Utc::now();
     let attachment_id = Uuid::new_v4();
     let bucket = state.config.s3.bucket.clone();

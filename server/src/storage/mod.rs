@@ -67,6 +67,10 @@ pub trait ObjectStorage: Send + Sync {
         content_type: &str,
         bytes: bytes::Bytes,
     ) -> AppResult<()>;
+    /// Server-side copy within the same bucket (S3 CopyObject), preserving
+    /// content metadata. Returns `Ok(false)` when the source object does not
+    /// exist.
+    async fn copy_object(&self, bucket: &str, source_key: &str, dest_key: &str) -> AppResult<bool>;
     /// Fetches object metadata (size/content-type) without downloading bytes.
     /// Returns `Ok(None)` when the object does not exist.
     async fn head_object(&self, bucket: &str, key: &str) -> AppResult<Option<ObjectMeta>>;

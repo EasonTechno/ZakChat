@@ -294,8 +294,10 @@ pub trait MessageRepo: Send + Sync {
         limit: i64,
     ) -> AppResult<Vec<Message>>;
     /// Soft tombstone for recall/delete: sets `deleted_at`, `delete_kind`
-    /// (`recall` | `delete`), `deleted_by`, clears content and removes
-    /// attachment links. Idempotent (first tombstone wins).
+    /// (`recall` | `delete`), `deleted_by`, clears content, keeps the
+    /// `message_attachments` links for audit/on-demand revocation, and marks
+    /// the linked attachments as `deleted` in the same transaction. Idempotent
+    /// (first tombstone wins).
     async fn recall_message(
         &self,
         id: Uuid,
@@ -342,8 +344,26 @@ pub trait AttachmentRepo: Send + Sync {
     /// Whether `user_id` may read this attachment's bytes through the media
     /// content proxy: uploader, avatar (any signed-in user), an active member
     /// of a conversation containing it, or a viewer allowed to see the moment
-    /// that references it.
+    /// that references it. Revoked attachments (linked to a tombstoned
+    /// message) are never visible.
     async fn is_visible_to_user(&self, attachment_id: Uuid, user_id: Uuid) -> AppResult<bool>;
+    /// On-demand revocation check for historical rows: true when the
+    /// attachment is linked (via `message_attachments`) to any tombstoned
+    /// (recalled/deleted) message.
+    async fn is_revoked_by_message(&self, attachment_id: Uuid) -> AppResult<bool>;
+    /// Expired pending uploads created before `created_before`, oldest first.
+    async fn list_expired_pending(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: i64,
+    ) -> AppResult<Vec<Attachment>>;
+    /// Ready `chat_image`/`chat_file` attachments created before
+    /// `created_before` that are not linked to any live (non-deleted) message.
+    async fn list_unlinked_ready_message_attachments(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: i64,
+    ) -> AppResult<Vec<Attachment>>;
 }
 
 #[async_trait]

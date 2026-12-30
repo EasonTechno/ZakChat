@@ -987,10 +987,16 @@ impl MessageRepo for PgMessageRepo {
             .fetch_optional(&mut *tx)
             .await?;
         if row.is_some() {
-            sqlx::query("DELETE FROM message_attachments WHERE message_id=$1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            // Keep message_attachments rows so the tombstone ↔ attachment
+            // relation remains auditable and on-demand revocation can detect
+            // legacy tombstoned messages; invalidate linked attachments now.
+            sqlx::query(
+                "UPDATE attachments SET status='deleted', deleted_at=COALESCE(deleted_at,$2) WHERE id IN (SELECT attachment_id FROM message_attachments WHERE message_id=$1)",
+            )
+            .bind(id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(row)
@@ -1169,12 +1175,19 @@ impl AttachmentRepo for PgAttachmentRepo {
         let visible: bool = sqlx::query_scalar(
             "SELECT EXISTS(
                 SELECT 1 FROM attachments a
-                WHERE a.id=$1 AND a.status='ready' AND (a.uploader_id=$2 OR a.purpose='avatar')
+                WHERE a.id=$1 AND a.status='ready' AND a.deleted_at IS NULL
+                  AND (a.uploader_id=$2 OR a.purpose='avatar')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM message_attachments ma2
+                    JOIN messages m2 ON m2.id=ma2.message_id
+                    WHERE ma2.attachment_id=a.id AND m2.deleted_at IS NOT NULL
+                  )
              ) OR EXISTS(
                 SELECT 1 FROM message_attachments ma
                 JOIN messages m ON m.id=ma.message_id
                 JOIN conversation_members cm ON cm.conversation_id=m.conversation_id
                 WHERE ma.attachment_id=$1 AND cm.user_id=$2 AND cm.left_at IS NULL
+                  AND m.deleted_at IS NULL
              ) OR EXISTS(
                 SELECT 1 FROM moments_media mm
                 JOIN moments mo ON mo.id=mm.moment_id
@@ -1196,6 +1209,48 @@ impl AttachmentRepo for PgAttachmentRepo {
         .fetch_one(&self.pool)
         .await?;
         Ok(visible)
+    }
+
+    async fn is_revoked_by_message(&self, attachment_id: Uuid) -> AppResult<bool> {
+        let revoked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM message_attachments ma
+                JOIN messages m ON m.id=ma.message_id
+                WHERE ma.attachment_id=$1 AND m.deleted_at IS NOT NULL
+             )",
+        )
+        .bind(attachment_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(revoked)
+    }
+
+    async fn list_expired_pending(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: i64,
+    ) -> AppResult<Vec<Attachment>> {
+        Ok(sqlx::query_as::<_, Attachment>(&format!(
+            "SELECT {A_COLS} FROM attachments WHERE status='pending' AND created_at < $1 ORDER BY created_at ASC LIMIT $2"
+        ))
+        .bind(created_before)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn list_unlinked_ready_message_attachments(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: i64,
+    ) -> AppResult<Vec<Attachment>> {
+        Ok(sqlx::query_as::<_, Attachment>(&format!(
+            "SELECT {A_COLS} FROM attachments a WHERE a.status='ready' AND a.purpose IN ('chat_image','chat_file') AND a.created_at < $1 AND NOT EXISTS (SELECT 1 FROM message_attachments ma JOIN messages m ON m.id=ma.message_id WHERE ma.attachment_id=a.id AND m.deleted_at IS NULL) ORDER BY a.created_at ASC LIMIT $2"
+        ))
+        .bind(created_before)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
     }
 }
 

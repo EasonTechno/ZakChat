@@ -75,6 +75,9 @@ pub async fn build_message_views(
     let attachment_rows = state.repos.messages.list_message_attachments(&ids).await?;
     let mut by_message: HashMap<Uuid, Vec<MessageAttachmentView>> = HashMap::new();
     for (mid, att) in attachment_rows {
+        if att.status != AttachmentStatus::Ready || att.deleted_at.is_some() {
+            continue;
+        }
         by_message
             .entry(mid)
             .or_default()
@@ -732,6 +735,31 @@ pub async fn get_message(
     build_message_view(state, &message).await
 }
 
+async fn is_vc_message_creator(
+    state: &AppState,
+    message: &Message,
+    caller_id: Uuid,
+) -> AppResult<bool> {
+    if !matches!(
+        message.source,
+        MessageSource::Impersonation | MessageSource::Ai
+    ) {
+        return Ok(false);
+    }
+    let Some(sender_id) = message.sender_id else {
+        return Ok(false);
+    };
+    let Some((vuser, _vc)) = state
+        .repos
+        .virtual_contacts
+        .find_virtual_contact(sender_id)
+        .await?
+    else {
+        return Ok(false);
+    };
+    Ok(vuser.owner_id == Some(caller_id))
+}
+
 pub async fn recall_message(
     state: &AppState,
     caller: &User,
@@ -746,24 +774,33 @@ pub async fn recall_message(
     else {
         return Err(AppError::not_found());
     };
-    let Some(member) = state
+    let member_active = match state
         .repos
         .conversations
         .find_member(conversation_id, caller.id)
         .await?
-    else {
-        return Err(AppError::forbidden("not_in_conversation", "不是该会话成员"));
+    {
+        Some(member) if member.left_at.is_none() => true,
+        Some(_) => false,
+        None => false,
     };
-    if member.left_at.is_some() {
-        return Err(AppError::forbidden("not_in_conversation", "不是该会话成员"));
-    }
-    let Some(message) = state
+    let message = state
         .repos
         .messages
         .find_message(message_id)
         .await?
-        .filter(|m| m.conversation_id == conversation_id)
-    else {
+        .filter(|m| m.conversation_id == conversation_id);
+    // The virtual contact's creator may recall messages sent by that contact
+    // (AI reply / impersonation) even from a POV direct conversation where the
+    // creator is intentionally not a member.
+    let vc_creator_allowed = match &message {
+        Some(m) => is_vc_message_creator(state, m, caller.id).await?,
+        None => false,
+    };
+    if !member_active && !vc_creator_allowed {
+        return Err(AppError::forbidden("not_in_conversation", "不是该会话成员"));
+    }
+    let Some(message) = message else {
         return Err(AppError::not_found());
     };
     if message.deleted_at.is_some() {
@@ -771,30 +808,14 @@ pub async fn recall_message(
     }
     let now = Utc::now();
     let mut allowed = false;
-    if message.sender_id == Some(caller.id) {
+    if member_active && message.sender_id == Some(caller.id) {
         let window = state.config.message_recall_window_secs;
         if (now - message.created_at).num_seconds() <= window {
             allowed = true;
         }
     }
-    if !allowed {
-        if let Some(sender_id) = message.sender_id {
-            if matches!(
-                message.source,
-                MessageSource::Impersonation | MessageSource::Ai
-            ) {
-                if let Some((vuser, _vc)) = state
-                    .repos
-                    .virtual_contacts
-                    .find_virtual_contact(sender_id)
-                    .await?
-                {
-                    if vuser.owner_id == Some(caller.id) {
-                        allowed = true;
-                    }
-                }
-            }
-        }
+    if !allowed && vc_creator_allowed {
+        allowed = true;
     }
     if !allowed {
         return Err(AppError::forbidden(
@@ -826,24 +847,30 @@ pub async fn delete_message(
     else {
         return Err(AppError::not_found());
     };
-    let Some(member) = state
+    let member_active = match state
         .repos
         .conversations
         .find_member(conversation_id, caller.id)
         .await?
-    else {
-        return Err(AppError::forbidden("not_in_conversation", "不是该会话成员"));
+    {
+        Some(member) if member.left_at.is_none() => true,
+        Some(_) => false,
+        None => false,
     };
-    if member.left_at.is_some() {
-        return Err(AppError::forbidden("not_in_conversation", "不是该会话成员"));
-    }
-    let Some(message) = state
+    let message = state
         .repos
         .messages
         .find_message(message_id)
         .await?
-        .filter(|m| m.conversation_id == conversation_id)
-    else {
+        .filter(|m| m.conversation_id == conversation_id);
+    let vc_creator_allowed = match &message {
+        Some(m) => is_vc_message_creator(state, m, caller.id).await?,
+        None => false,
+    };
+    if !member_active && !vc_creator_allowed {
+        return Err(AppError::forbidden("not_in_conversation", "不是该会话成员"));
+    }
+    let Some(message) = message else {
         return Err(AppError::not_found());
     };
     if message.deleted_at.is_some() {
@@ -852,27 +879,11 @@ pub async fn delete_message(
     if message.source == MessageSource::System {
         return Err(AppError::forbidden("forbidden", "系统消息不能删除"));
     }
-    let mut allowed = message.sender_id == Some(caller.id);
-    if !allowed {
-        if let Some(sender_id) = message.sender_id {
-            if matches!(
-                message.source,
-                MessageSource::Impersonation | MessageSource::Ai
-            ) {
-                if let Some((vuser, _vc)) = state
-                    .repos
-                    .virtual_contacts
-                    .find_virtual_contact(sender_id)
-                    .await?
-                {
-                    if vuser.owner_id == Some(caller.id) {
-                        allowed = true;
-                    }
-                }
-            }
-        }
+    let mut allowed = member_active && message.sender_id == Some(caller.id);
+    if !allowed && vc_creator_allowed {
+        allowed = true;
     }
-    if !allowed && conversation.conversation_type == ConversationType::Group {
+    if !allowed && member_active && conversation.conversation_type == ConversationType::Group {
         if let Some(group_id) = conversation.group_id {
             if let Some(gm) = state.repos.groups.find_member(group_id, caller.id).await? {
                 if gm.left_at.is_none()
@@ -913,6 +924,28 @@ async fn tombstone_and_publish(
     else {
         return Err(AppError::not_found());
     };
+    // The attachment rows are already invalidated in the tombstone
+    // transaction; remove the private objects too so even leaked object-store
+    // URLs/credentials cannot recover the bytes. Best-effort only.
+    let revoked_attachments = state
+        .repos
+        .messages
+        .list_message_attachments(std::slice::from_ref(&tombstoned.id))
+        .await
+        .unwrap_or_default();
+    for (_message_id, att) in revoked_attachments {
+        if let Err(err) = state
+            .storage
+            .delete_object(&att.bucket, &att.object_key)
+            .await
+        {
+            tracing::warn!(
+                error = %err,
+                attachment_id = %att.id,
+                "failed to delete revoked attachment object"
+            );
+        }
+    }
     let view = build_message_view(state, &tombstoned).await?;
     let active_members = state
         .repos

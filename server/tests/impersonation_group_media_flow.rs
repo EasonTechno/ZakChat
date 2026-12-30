@@ -19,24 +19,6 @@ use zakchat_server::services::reply::StubReplyEngine;
 
 const MEDIA_BYTES: &[u8] = b"group-media-bytes";
 
-async fn spawn_mock_s3() -> String {
-    let app = axum::Router::new().fallback(move || async move {
-        (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/octet-stream")],
-            MEDIA_BYTES.to_vec(),
-        )
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind mock s3");
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    format!("http://{addr}")
-}
-
 async fn raw_get(app: &TestApp, uri: &str, token: Option<&str>) -> (StatusCode, Vec<u8>) {
     let mut builder = Request::builder().method("GET").uri(uri);
     if let Some(token) = token {
@@ -68,7 +50,7 @@ fn media_path(url: &str) -> String {
 
 #[tokio::test]
 async fn group_impersonation_text_image_file_permissions_and_downloads() {
-    let mock_s3 = spawn_mock_s3().await;
+    let (mock_s3, _store) = spawn_mock_s3().await;
     let mut config = Config::for_tests();
     config.s3.endpoint = mock_s3.clone();
     config.s3.internal_endpoint = Some(mock_s3);
@@ -113,7 +95,15 @@ async fn group_impersonation_text_image_file_permissions_and_downloads() {
     assert_eq!(imp_text.body["meta"]["impersonated_by"], owner.id);
 
     // 2) Image in group using the creator's uploaded chat_image attachment.
-    let img = upload_ready(&app, &owner.token, "chat_image", "mochi.png", "image/png").await;
+    let img = upload_ready_with(
+        &app,
+        &owner.token,
+        "chat_image",
+        "mochi.png",
+        "image/png",
+        MEDIA_BYTES,
+    )
+    .await;
     let imp_img = app
         .post(
             &format!("{base}/impersonate"),
@@ -143,7 +133,15 @@ async fn group_impersonation_text_image_file_permissions_and_downloads() {
     assert!(img_url.contains("/content?token="));
 
     // 3) File in group.
-    let file = upload_ready(&app, &owner.token, "chat_file", "note.txt", "text/plain").await;
+    let file = upload_ready_with(
+        &app,
+        &owner.token,
+        "chat_file",
+        "note.txt",
+        "text/plain",
+        MEDIA_BYTES,
+    )
+    .await;
     let imp_file = app
         .post(
             &format!("{base}/impersonate"),

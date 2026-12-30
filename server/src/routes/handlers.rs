@@ -778,6 +778,24 @@ fn content_disposition(attachment: &crate::models::attachment::Attachment) -> St
     format!("{kind}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
 }
 
+fn client_ip_from_headers(headers: &HeaderMap) -> &str {
+    if let Some(ip) = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return ip;
+    }
+    headers
+        .get("x-real-ip")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("unknown")
+}
+
 /// Streams attachment bytes from the internal object store through a stable
 /// `/api/v1/media/{attachment_id}/content?token=...` URL (or Bearer auth).
 pub async fn get_attachment_content(
@@ -796,12 +814,14 @@ pub async fn get_attachment_content(
     let if_none_match = headers
         .get(IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok());
+    let client_ip = client_ip_from_headers(&headers);
     let content = media::get_content(
         &state,
         caller.as_ref(),
         attachment_id,
         q.token.as_deref(),
         if_none_match,
+        client_ip,
     )
     .await?;
     let cache_control =

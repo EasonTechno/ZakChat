@@ -329,6 +329,86 @@ pub fn validate_mime_type(mime: &str) -> AppResult<String> {
     Ok(lower)
 }
 
+/// `Content-Type` header normalization: drop parameters and lowercase.
+pub fn normalize_mime_header(raw: &str) -> String {
+    raw.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Active/content-executable MIME families rejected for every upload purpose.
+const BLOCKED_MIME_MARKERS: &[&str] = &[
+    "html",
+    "javascript",
+    "ecmascript",
+    "svg",
+    "x-shockwave",
+    "x-silverlight",
+    "x-httpd",
+    "x-msdownload",
+    "x-msdos",
+    "x-dosexec",
+    "x-executable",
+    "x-elf",
+    "x-mach-binary",
+    "x-shellscript",
+    "x-sh",
+    "x-bat",
+    "java-archive",
+];
+
+/// Raster image types accepted for `chat_image`, `moment_image` and `avatar`.
+/// SVG and other active/vector formats are intentionally excluded.
+const ALLOWED_IMAGE_MIMES: &[&str] = &[
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+    "image/x-ms-bmp",
+    "image/heic",
+    "image/heif",
+    "image/avif",
+    "image/tiff",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
+];
+
+pub fn is_blocked_mime(mime: &str) -> bool {
+    let normalized = normalize_mime_header(mime);
+    if normalized.is_empty() {
+        return true;
+    }
+    if normalized == "application/xml" || normalized == "text/xml" || normalized.ends_with("+xml") {
+        return true;
+    }
+    BLOCKED_MIME_MARKERS
+        .iter()
+        .any(|marker| normalized.contains(marker))
+}
+
+/// Validates the declared/observed MIME against the purpose policy: global
+/// active-content blacklist plus a raster-image allowlist for image purposes.
+pub fn validate_media_mime(
+    purpose: crate::models::attachment::AttachmentPurpose,
+    mime: &str,
+) -> AppResult<String> {
+    let normalized = validate_mime_type(mime)?;
+    if is_blocked_mime(&normalized) {
+        return Err(AppError::validation("mime_type", "该文件类型不允许上传"));
+    }
+    if purpose.requires_image_mime() && !ALLOWED_IMAGE_MIMES.contains(&normalized.as_str()) {
+        if normalized.starts_with("image/") {
+            return Err(AppError::validation("mime_type", "不支持的图片类型"));
+        }
+        return Err(AppError::validation("mime_type", "该用途要求 image/* 类型"));
+    }
+    Ok(normalized)
+}
+
 pub fn validate_sha256(sha256: &str) -> AppResult<String> {
     let lower = sha256.trim().to_ascii_lowercase();
     if lower.len() != 64 || !lower.chars().all(|c| c.is_ascii_hexdigit()) {

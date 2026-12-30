@@ -4,6 +4,20 @@ Rust 全新实现（独立品牌，不依赖任何旧服务），以 **PostgreSQ
 `docs/openapi.yaml`、`docs/data-model.md`、`docs/architecture.md`（方案 A：Rust REST/Postgres 负责业务与同步；
 MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象与 WebSocket 开发通道）。
 
+## 0.1.10 WP-1（群运营 / 账号安全 / 契约补齐）
+
+- **迁移**：`migrations/20261230000002_group_ops_and_account_security.sql`（`groups` 群号/加群模式/搜索/欢迎语/全员禁言/公告时间；`group_announcements` + `group_announcement_acks`；`group_join_requests`；`messages.mention_all`；`users.token_version`）；包含 0.1.9 媒体安全 `20261230000001_media_security.sql`（撤回/删除后附件 token/Bearer/HEAD 全 404 + 上传加固）。
+- **P0 群主转让 500**：`PgGroupRepo::transfer_group_owner` 单事务内 `SELECT ... FOR UPDATE` 锁定 `groups.owner_id` → **先**将原 owner 降为 admin（释放 `group_members_one_owner_idx`）→ **再**将目标升为 owner → 更新 `groups.owner_id` 与双方 `conversation_members.role` → 写 `group_owner_transferred` 系统消息与 `group.updated`/`group.member.updated` 同步；任一步失败整体回滚；并发转让只有一个成功（其余 409 `owner_changed` 或 403 `forbidden`）。
+- **`@全体成员` `mention_all`**：`SendMessageRequest` / `ImpersonateRequest` 新增 `mention_all: bool=false`；仅群聊 owner/admin 的 `user` 消息可用（普通成员 403 `mention_all_forbidden`；direct 422；impersonation/AI/虚拟身份一律 403 `mention_all_forbidden`；不受 `MENTIONS_MAX=20` 约束、不进入 `mention_user_ids`、不触发 `group_reply_mode=mention_only` 的虚拟联系人）；`MessageView.mention_all`（撤回/删除后 false）、`LastMessagePreview.mention_all`、sync/WS 同步携带；`MessageView.sender_group_nickname` 实时返回群昵称（系统消息为 null）；`GroupMember.is_muted`/`invited_by`。
+- **全员禁言 `mute_all`**：`groups.mute_all` + `mute_all_until`；`PATCH /groups/{id}` 支持 `mute_all` / `mute_all_until`（null 或过去时间关闭），`POST /groups/{id}/mute-all` 便捷入口；生效期间普通成员（含新入群成员与虚拟联系人）发送/代发返回 403 `muted`（`全员禁言中`），虚拟联系人 AI trigger 记 `skipped(muted)`；owner/admin 豁免；`GroupView.mute_all`/`mute_all_until`、`GroupMember.is_muted`、`ConversationView.can_send` 反映状态；开关切换写 `group_mute_all_enabled`/`group_mute_all_disabled` 系统消息。
+- **群系统消息全事件**：`source=system, content_type=system, meta.event` 中性文案（无「虚拟联系人」等专属词）：`group_created` / `group_member_joined` / `group_member_left` / `group_member_removed` / `group_name_changed` / `group_avatar_changed` / `group_announcement_changed` / `group_admin_set` / `group_admin_unset` / `group_member_muted` / `group_member_unmuted` / `group_owner_transferred` / `group_mute_all_enabled` / `group_mute_all_disabled` / `group_welcome` / `group_dissolved`；解散时批量置 `group_members.left_at` + `conversation_members.left_at`、写解散系统消息，历史对原成员可读，发送/群操作 403 `group_dissolved`。
+- **群公告已读/历史**：`GroupView.announcement_id/announcement_updated_at/announcement_acked`；`GET /groups/{id}/announcements`（版本历史 + 每版本 `acked/acked_count/member_count/unacked_count`）、`POST /groups/{id}/announcements/{aid}/ack`（幂等）、`GET .../{aid}/acks`（owner/admin 已读明细）；发布公告自动 ack 发布者并广播 `group.announcement.updated`；确认写 `group.announcement.acked`（仅本人）；清空公告不删历史。
+- **群号/搜索/加群/审批/欢迎语**：`groups.group_no`（唯一 9 位数字）、`join_mode`（`invite_only|approval|open`）、`searchable`（视图 `is_public` 同值）、`welcome`（≤500）；`GET /groups/search?q=`（仅 `searchable=true` 未解散；群号精确或群名模糊）；`POST /groups/{id}/join`（open 201 直接入群 / approval 201 pending、重复 200 幂等 / invite_only 403 `join_forbidden`）；`GET /groups/{id}/join-requests?status=pending|approved|rejected|all`、`POST .../{rid}/approve|reject`（owner/admin；冲突 409 `join_request_not_pending` / `group_full`）；入群（拉人/open/审批通过）写 `group_member_joined` 与 `group_welcome`（系统消息，不冒充成员）。
+- **账号安全**：`GET /me/devices`（当前设备、设备名、IP/UA、最近活跃、session id、is_active，`include_revoked` 可选）；`DELETE /me/devices/{id}` 支持 device_id 或 session_id，吊销设备全部 sessions/设备并踢下线；`DELETE /me/account` 软删墓碑 + 递增 `token_version` + 吊销全部会话/设备（旧 access 立即 401 `token_revoked`；后续登录 403 `account_disabled`）；OD-10 30 天物理清理为注释/后续任务占位；access JWT 携带 `ver=users.token_version`，改密/重置密码/注销递增后旧 access 在有效期内也立即 401 `token_revoked`（当前设备改密后可用 refresh 换取新 access）；登录/注册/刷新记录 `sessions.ip`（`X-Forwarded-For` 首跳 / `X-Real-IP`）与 `user_agent`。
+- **媒体安全 0.1.9（已合入）**：撤回/删除消息后其附件（token/Bearer/匿名/HEAD/旧 ETag）统一 404，对象存储 best-effort 删除；`complete` 校验对象 HEAD 大小/MIME、MIME 黑名单/图片白名单、用途大小上限、上传/完成/content 限流（429+Retry-After）与孤儿清理 worker（见 0.1.9 交付报告）。
+- **OpenAPI/文档**：`docs/openapi.yaml` 93 paths / 121 operations（`info.version 0.1.10`），`docs/data-model.md`、`server/README.md` 同步；`route_parity` 覆盖 121 operations。
+- **测试**：`tests/wp1_group_ops_security_flow.rs`（7 个集成测试：转让/权限/系统消息、并发转让单 owner、mention_all 权限/同步/代发/AI 触发、mute_all 成员/新成员/管理员豁免/定时/解除、全事件系统消息 + 公告历史/已读/幂等/统计、群搜索/三种加群方式/审批/欢迎语、设备会话 IP/UA/session 踢设备/改密 token_revoked 即时失效/注销）；`tests/group_pg_atomicity.rs`（`TEST_DATABASE_URL` 设置时对真实 PostgreSQL 验证转让原子性/回滚/并发与公告/加群/搜索 SQL，未设置则跳过）；`tests/groups_flow.rs`/`conversations_messages_flow.rs`/`auth_flow.rs` 更新期望。
+
 ## 模块
 
 - `src/main.rs` / `src/lib.rs` / `src/runtime.rs`：`zakchat-server` 主二进制（`APP_ROLE=all|api|worker`）+ 运行时装配
@@ -19,19 +33,19 @@ MobileIMSDK Java sidecar 仅作 S2C 唤醒；保留 `RealtimeTransport` 抽象�
 - `migrations/20261228000001_message_delete_metadata.sql`（0.1.5）：`messages.delete_kind`（`recall`/`delete`）与 `messages.deleted_by`（操作者）及索引；历史已撤回行回填 `delete_kind='recall'`
 - `migrations/20261229000001_vc_memory_source_backfill.sql`（0.1.7）：将历史 `messages.source='impersonation'` 文本消息回填为全局 `memories(source='impersonation')`（去重/截断/每联系人保留 200 条）
 - `migrations/20261230000001_media_security.sql`（0.1.9）：历史已 tombstone 消息关联附件失效回填（幂等）；`attachments(status, created_at)` 索引供孤儿/过期 pending 清理 worker 使用
-- `migrations/20261230000002_vc_auto_distill.sql`（0.1.11）：`virtual_contact_policies.auto_distill boolean`（仅 default 必填，旧数据回填 `false`）与 CHECK 约束更新
+- `migrations/20261230000003_vc_auto_distill.sql`（0.1.11）：`virtual_contact_policies.auto_distill boolean`（仅 default 必填，旧数据回填 `false`）与 CHECK 约束更新
 - `models/`、`repos/`（`traits.rs` + `pg.rs` + `memory.rs`：生产 PostgreSQL，测试同构内存实现）
 - `services/`：auth/user/friend/conversation/message/group/moment/media/memory/virtual_contact/sync/reply/pi/pi_cli/sandbox/sandbox_docker/sandbox_proxy/sandbox_token/vc_queue/mail（Resend）/email_code（验证码/找回密码）/**ai（BYOK 加密配置 + 统一 LLM 客户端 + 智能建议 + BYOK 回复引擎）**/**ai_cards（0.1.10 画板式建议卡片 blocks 解析/校验/单卡替换）**/**reply_media（0.1.8 AI 媒体回复/workspace_send_file → 附件，分支）**/**persona（immortal-skill 七维人格蒸馏与去抖调度）**/**workspace（持久工作区文件工具/双手）**
 - `gateway/`：宿主 `sandbox-gateway`（`mod.rs` HTTP 端点 + `proxy.rs` 白名单正向代理）
 - `realtime/`：`RealtimeTransport`（`HubTransport` WS 开发通道；`SidecarTransport` MobileIMSDK `/internal/push` + `/internal/kick`）
 - `workers/`：`ReplyWorker`（防抖合并/串行/幂等/策略复查/退避重试/工具记忆）、`DistillationWorker`（异步人格蒸馏）、`MediaCleanupWorker`（过期 pending / 未关联消息附件清理）、空闲沙箱回收
 - `storage/`：S3 SigV4 预签名（MinIO / S3，PUT 直传 + GET 短时签名）
-- `routes/`：OpenAPI 全部 **110 个 operation / 82 paths** 路由（含 `/users/by-rain-id/{zak_id}` 与虚拟联系人 POV/审批兼容别名；0.1.8 分支 openapi 同为 82 paths / 110 operations，仅字段扩展）+ `/healthz` `/readyz` `/metrics`
-- 基线说明：本工作树 `server/` 代码基于 `main` `60c9f86`（含 0.1.8 结构化建议卡片 / AI 媒体 / 群聊代发与 0.1.9 media）；0.1.10 新增画板式建议卡片 blocks 组合与人格蒸馏网络错误修复（见下节）。
+- `routes/`：OpenAPI 全部 **121 个 operation / 93 paths** 路由（含 `/users/by-rain-id/{zak_id}` 与虚拟联系人 POV/审批兼容别名；0.1.10 WP-1 新增设备/注销/群搜索/全员禁言/加群申请/群公告 11 个 operation）+ `/healthz` `/readyz` `/metrics`
+- 基线说明：本工作树 `server/` 代码为 main + 0.1.10 WP-1 + 0.1.11 `auto_distill` 开关（含 0.1.9 媒体安全、0.1.10 画板式建议卡片与人格蒸馏网络错误修复；历史小节保留各版本交付记录）。
 
 ## 0.1.11（人格自动蒸馏开关 `auto_distill`，默认关闭）
 
-- **开关与契约**：默认策略 `virtual_contact_policies.auto_distill`（boolean，默认 `false`；`migrations/20261230000002_vc_auto_distill.sql` 加列，旧 default 行回填 `false`，`vc_policies_default_values` / `vc_policies_friend_shape` 约束更新）。随 `GET /api/v1/virtual-contacts/{id}/policies` 的 `default.auto_distill` 与 `PUT /api/v1/virtual-contacts/{id}/policies/default`（`PolicyValues` 新字段，旧客户端省略按 `false`；创建虚拟联系人 `policy` 也可指定）读写；仅创建者（非创建者 403 `not_virtual_owner`）；`PUT .../policies/friends/{uid}` 仍只覆盖 `auto_reply`/`allow_tools`。
+- **开关与契约**：默认策略 `virtual_contact_policies.auto_distill`（boolean，默认 `false`；`migrations/20261230000003_vc_auto_distill.sql` 加列，旧 default 行回填 `false`，`vc_policies_default_values` / `vc_policies_friend_shape` 约束更新）。随 `GET /api/v1/virtual-contacts/{id}/policies` 的 `default.auto_distill` 与 `PUT /api/v1/virtual-contacts/{id}/policies/default`（`PolicyValues` 新字段，旧客户端省略按 `false`；创建虚拟联系人 `policy` 也可指定）读写；仅创建者（非创建者 403 `not_virtual_owner`）；`PUT .../policies/friends/{uid}` 仍只覆盖 `auto_reply`/`allow_tools`。
 - **触发逻辑**：仅当默认策略 `auto_distill=true` 时，新 `user`/`impersonation` 文本消息落库后 `schedule_auto_distill_for_message` 才 upsert `vc_persona_distill_jobs`（15s 去抖、自动 `mode=apply`）；`false` 时直接跳过（不创建 job、不消耗模型 token）。关闭开关时 `put_default_policy` 删除该联系人待执行去抖 job，`DistillationWorker::process_due_jobs` 消费前再次校验 `auto_distill`（残留/并发 job 也不会触发）。
 - **不受影响**：手动 `POST /virtual-contacts/{id}/persona/distillations` 始终可用（preview/apply/force，不检查开关）；impersonation/ai 记忆规则写入照常；自动回复/触发器（`auto_reply`/`allow_tools`）与 BYOK 回复引擎照常；样本不足/无 key/失败语义不变。
 - **测试**：`ai_byok_persona_flow.rs` 新增 `auto_distill_policy_default_off_manual_always_and_opt_in`（默认 false 不建 job 但 impersonation 记忆仍写 3 条；手动蒸馏成功；开启后去抖合并自动成功并 apply；关闭后撤销待执行 job + worker 二次检查跳过手工残留 job；非 owner GET/PUT 403）；原 `auto_distill_debounces_coalesces_...` 显式开启开关；`virtual_contacts_flow.rs` 默认策略 JSON 断言补 `auto_distill:false`。
@@ -318,8 +332,8 @@ curl -s http://localhost:8090/internal/sandbox/v1/healthz   # {"service":"sandbo
 ## 迁移
 
 - `cargo run -- --migrate` 仅执行迁移后退出；正常启动按 `DATABASE_AUTO_MIGRATE` 执行。
-- P2 空库重放已在 PostgreSQL 16 + pgvector 上验证（含后续 migration 后共 **28 张表** = 27 业务表 + `_sqlx_migrations`）：
-  `_sqlx_migrations` 含 `20261226000001 init`、`20261226000002 p2 runtime`、`20261226000003 email auth`、`20261226000004 email codes`、`20261226000005 zak_id + vc auto accept`；重复启动幂等。
+- 空库重放已在 PostgreSQL 16 + pgvector 上验证（含后续 migration 后共 **33 张表** = 32 业务表 + `_sqlx_migrations`）：
+  `_sqlx_migrations` 含 `20261226000001 init`、`20261226000002 p2 runtime`、`20261226000003 email auth`、`20261226000004 email codes`、`20261226000005 zak_id + vc auto accept`、`20261227000001 ai byok and persona`、`20261228000001 message delete metadata`、`20261229000001 vc memory source backfill`、`20261230000001 media security`、`20261230000002 group ops and account security`；重复启动幂等。
 
 ## 测试与校验
 
@@ -485,5 +499,5 @@ API_BASE=http://localhost:8080 python3 scripts/smoke.py
 6. **网关/沙箱**：白名单匹配为精确域名或显式 `*.example.com` 通配（不自动包含子域）；HTTP 正向代理仅允许 80/443；
    Docker 真实实测在单机通过（见交付报告），Compose 镜像构建/完整 app profile 启动受本机 Docker Hub 拉取限制未跑通；
    沙箱容器除 `VC_ID/GATEWAY_URL/WORKSPACE` 外还有镜像/运行时自有 `PATH/HOME/HOSTNAME`（无密钥）。
-7. **P1 遗留**：`sync_events` 30 天清理任务未实现；未实现通用 API 限流（媒体端点限流见 0.1.9 节）；`GET /api/v1/realtime/ws` 为契约外开发调试端点；`/app/latest` 与 AI 卡片/媒体在 0.1.8 分支（见上）。0.1.9 已修复媒体 complete 不校验 S3 对象与撤回/删除后稳定媒体 token 可读（CONV-07/MSG-09）。
+7. **P1 遗留（0.1.10 更新）**：`sync_events` 30 天清理任务与 `DELETE /me/account` 的 OD-10 30 天物理清理仍未实现（占位/注释）；未实现通用 API 限流（媒体端点限流见 0.1.9 节）；`GET /api/v1/realtime/ws` 为契约外开发调试端点；0.1.9 已修复媒体 complete 不校验 S3 对象与撤回/删除后稳定媒体 token 可读；0.1.10 已修复群主转让 500、补齐全员禁言/@全体/群系统消息/公告/群搜索加群审批/设备会话注销与 token_version 即时吊销。
 8. **0.1.8 分支差异**：本工作树代码为 0.1.7；`ai_suggestions_cards_flow.rs`/`vc_media_flow.rs`/`impersonation_group_media_flow.rs`/`services/ai_cards.rs`/`services/reply_media.rs`/`smoke_prod_018.py` 位于 `EasonZhao/zakchat-rust-server` `455815a`，合入 main 后请复核本节与 `docs/openapi.yaml` 的 `cards` schema。

@@ -83,6 +83,36 @@ pub fn sha256_hex(input: &str) -> String {
     hex::encode(Sha256::digest(input.as_bytes()))
 }
 
+/// Caller network metadata captured on register/login/refresh and stored on
+/// the created `sessions` row for `GET /api/v1/me/devices`.
+#[derive(Debug, Clone, Default)]
+pub struct ClientContext {
+    pub ip: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+impl ClientContext {
+    /// Builds the context from reverse-proxy headers (`X-Forwarded-For` first
+    /// hop, then `X-Real-IP`) and `User-Agent` (truncated to 512 chars).
+    pub fn from_headers(headers: &axum::http::HeaderMap) -> Self {
+        let raw_ip = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .or_else(|| headers.get("x-real-ip").and_then(|v| v.to_str().ok()));
+        let ip = raw_ip
+            .and_then(|raw| raw.trim().parse::<std::net::IpAddr>().ok())
+            .map(|ip| ip.to_string());
+        let user_agent = headers
+            .get(axum::http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(512).collect::<String>());
+        Self { ip, user_agent }
+    }
+}
+
 pub fn im_user_id(user_id: Uuid, device_id: &str) -> String {
     format!("u{}d{}", user_id.simple(), &sha256_hex(device_id)[..12])
 }
@@ -119,11 +149,14 @@ async fn issue_pair(
     user: &User,
     device: Device,
     family_id: Uuid,
+    client: &ClientContext,
     now: DateTime<Utc>,
 ) -> AppResult<TokenPairResponse> {
     let device = state.repos.users.upsert_device(device).await?;
     let (access_token, _jti, access_exp) =
-        state.jwt.issue_access(user.id, &device.device_id, now)?;
+        state
+            .jwt
+            .issue_access(user.id, &device.device_id, user.token_version, now)?;
     let im_id = device
         .im_user_id
         .clone()
@@ -144,8 +177,8 @@ async fn issue_pair(
         revoked_at: None,
         revoked_reason: None,
         replaced_by: None,
-        ip: None,
-        user_agent: None,
+        ip: client.ip.clone(),
+        user_agent: client.user_agent.clone(),
     };
     state.repos.users.create_session(session).await?;
     let user_view = build_self_user_view(state, user).await?;
@@ -207,7 +240,11 @@ async fn generate_zak_id(state: &AppState, preferred: Option<&str>) -> AppResult
     )))
 }
 
-pub async fn register(state: &AppState, req: RegisterRequest) -> AppResult<TokenPairResponse> {
+pub async fn register(
+    state: &AppState,
+    req: RegisterRequest,
+    client: &ClientContext,
+) -> AppResult<TokenPairResponse> {
     let email_input = req
         .email
         .as_deref()
@@ -325,6 +362,7 @@ pub async fn register(state: &AppState, req: RegisterRequest) -> AppResult<Token
         is_virtual: false,
         owner_id: None,
         is_elite: state.config.register_grants_elite,
+        token_version: 0,
         last_active_at: Some(now),
         created_at: now,
         updated_at: now,
@@ -332,10 +370,14 @@ pub async fn register(state: &AppState, req: RegisterRequest) -> AppResult<Token
     };
     let created = state.repos.users.create_user(user).await?;
     let device = build_device(created.id, &req.device, now)?;
-    issue_pair(state, &created, device, Uuid::new_v4(), now).await
+    issue_pair(state, &created, device, Uuid::new_v4(), client, now).await
 }
 
-pub async fn login(state: &AppState, req: LoginRequest) -> AppResult<TokenPairResponse> {
+pub async fn login(
+    state: &AppState,
+    req: LoginRequest,
+    client: &ClientContext,
+) -> AppResult<TokenPairResponse> {
     let now = Utc::now();
     let raw_identifier = req
         .identifier
@@ -394,10 +436,14 @@ pub async fn login(state: &AppState, req: LoginRequest) -> AppResult<TokenPairRe
     }
     state.repos.users.touch_last_active(user.id, now).await?;
     let device = build_device(user.id, &req.device, now)?;
-    issue_pair(state, &user, device, Uuid::new_v4(), now).await
+    issue_pair(state, &user, device, Uuid::new_v4(), client, now).await
 }
 
-pub async fn refresh(state: &AppState, req: RefreshRequest) -> AppResult<TokenPairResponse> {
+pub async fn refresh(
+    state: &AppState,
+    req: RefreshRequest,
+    client: &ClientContext,
+) -> AppResult<TokenPairResponse> {
     let now = Utc::now();
     let hash = sha256_hex(req.refresh_token.trim());
     let Some(session) = state.repos.users.find_session_by_hash(&hash).await? else {
@@ -467,7 +513,7 @@ pub async fn refresh(state: &AppState, req: RefreshRequest) -> AppResult<TokenPa
     device.last_seen_at = Some(now);
     device.updated_at = now;
     let new_session_id = Uuid::new_v4();
-    let response = issue_pair(state, &user, device, session.family_id, now).await?;
+    let response = issue_pair(state, &user, device, session.family_id, client, now).await?;
     // Record rotation: find the newly created session by hash.
     let new_hash = sha256_hex(&response.refresh_token);
     if let Some(new_session) = state.repos.users.find_session_by_hash(&new_hash).await? {

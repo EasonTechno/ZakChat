@@ -561,11 +561,20 @@ async fn recall_rules_and_group_dissolve() {
         .await;
     assert_eq!(history.status, StatusCode::OK);
     let items = history.arr("items");
-    assert_eq!(items.len(), 2, "system message + bob message");
-    assert_eq!(items[0]["content"], "hi team");
-    assert_eq!(items[0]["sender_id"], bob.id);
-    assert_eq!(items[1]["content_type"], "system");
-    assert!(items[1]["sender"].is_null());
+    assert_eq!(
+        items.len(),
+        3,
+        "dissolve system message + bob message + created"
+    );
+    assert_eq!(items[0]["content_type"], "system");
+    assert_eq!(items[0]["meta"]["event"], "group_dissolved");
+    assert!(items[0]["content"].as_str().unwrap().contains("解散了群聊"));
+    assert!(items[0]["sender"].is_null());
+    assert_eq!(items[1]["content"], "hi team");
+    assert_eq!(items[1]["sender_id"], bob.id);
+    assert_eq!(items[2]["content_type"], "system");
+    assert_eq!(items[2]["meta"]["event"], "group_created");
+    assert!(items[2]["sender"].is_null());
     let _ = carol;
 }
 

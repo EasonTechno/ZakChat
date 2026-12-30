@@ -17,6 +17,11 @@ pub struct AccessClaims {
     pub exp: usize,
     pub iat: usize,
     pub jti: Uuid,
+    /// `users.token_version` at issue time; mismatch ⇒ 401 `token_revoked`.
+    /// Defaults to 0 so tokens minted before the claim existed stay valid for
+    /// accounts that never bumped their version.
+    #[serde(default)]
+    pub ver: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +74,7 @@ impl JwtService {
         &self,
         user_id: Uuid,
         device_id: &str,
+        token_version: i64,
         now: DateTime<Utc>,
     ) -> AppResult<(String, Uuid, DateTime<Utc>)> {
         let exp = now + Duration::seconds(self.access_ttl_secs);
@@ -79,6 +85,7 @@ impl JwtService {
             exp: exp.timestamp() as usize,
             iat: now.timestamp() as usize,
             jti: Uuid::new_v4(),
+            ver: token_version,
         };
         let token = encode(
             &Header::new(Algorithm::HS256),
@@ -174,19 +181,22 @@ mod tests {
         let s = svc();
         let user_id = Uuid::new_v4();
         let now = Utc::now();
-        let (token, jti, _) = s.issue_access(user_id, "device-0001", now).unwrap();
+        let (token, jti, _) = s.issue_access(user_id, "device-0001", 3, now).unwrap();
         let claims = s.decode_access(&token).unwrap();
         assert_eq!(claims.sub, user_id);
         assert_eq!(claims.did, "device-0001");
         assert_eq!(claims.jti, jti);
         assert_eq!(claims.typ, "access");
+        assert_eq!(claims.ver, 3);
     }
 
     #[test]
     fn rejects_expired_and_garbage_access_tokens() {
         let s = svc();
         let past = Utc::now() - Duration::seconds(3_600);
-        let (token, _, _) = s.issue_access(Uuid::new_v4(), "device-0001", past).unwrap();
+        let (token, _, _) = s
+            .issue_access(Uuid::new_v4(), "device-0001", 0, past)
+            .unwrap();
         assert_eq!(s.decode_access(&token).unwrap_err().code(), "token_expired");
         assert_eq!(
             s.decode_access("not.a.jwt").unwrap_err().code(),

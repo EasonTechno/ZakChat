@@ -12,7 +12,9 @@ use crate::models::attachment::{Attachment, CompleteAttachmentParams};
 use crate::models::conversation::{Conversation, ConversationMember};
 use crate::models::email_code::{EmailCode, EmailCodePurpose};
 use crate::models::friend::{Friendship, FriendshipStatus};
-use crate::models::group::{Group, GroupMember, GroupRole};
+use crate::models::group::{
+    Group, GroupAnnouncement, GroupJoinRequest, GroupJoinRequestStatus, GroupMember, GroupRole,
+};
 use crate::models::message::Message;
 use crate::models::moment::{Moment, MomentComment, MomentMedia};
 use crate::models::sync::{NewSyncEvent, SyncEvent};
@@ -22,15 +24,18 @@ use crate::repos::traits::*;
 use crate::repos::{GroupRepo, Repos};
 use crate::validation::canonical_pair;
 
-const U_COLS: &str = "id, zak_id, username, email, password_hash, display_name, avatar_attachment_id, avatar_url, bio, is_virtual, owner_id, is_elite, last_active_at, created_at, updated_at, deleted_at";
+const U_COLS: &str = "id, zak_id, username, email, password_hash, display_name, avatar_attachment_id, avatar_url, bio, is_virtual, owner_id, is_elite, token_version, last_active_at, created_at, updated_at, deleted_at";
 const DEV_COLS: &str = "user_id, device_id, platform, name, app_version, im_user_id, push_provider, push_token, push_enabled, last_seen_at, created_at, updated_at, revoked_at";
-const SES_COLS: &str = "id, user_id, device_id, family_id, refresh_token_hash, issued_at, expires_at, rotated_at, revoked_at, revoked_reason, replaced_by, ip, user_agent";
+const SES_COLS: &str = "id, user_id, device_id, family_id, refresh_token_hash, issued_at, expires_at, rotated_at, revoked_at, revoked_reason, replaced_by, host(ip) AS ip, user_agent";
 const FR_COLS: &str = "id, requester_id, addressee_id, status, message, auto_accepted, created_at, updated_at, responded_at";
-const G_COLS: &str = "id, name, avatar_attachment_id, owner_id, announcement, max_members, member_count, created_at, updated_at, deleted_at";
+const G_COLS: &str = "id, name, avatar_attachment_id, owner_id, announcement, announcement_updated_at, max_members, member_count, group_no, join_mode, searchable, welcome, mute_all, mute_all_until, created_at, updated_at, deleted_at";
 const GM_COLS: &str = "group_id, user_id, role, group_nickname, invited_by, joined_at, left_at, muted_until, updated_at";
 const C_COLS: &str = "id, type AS conversation_type, group_id, direct_key, last_seq, last_message_id, last_message_at, created_at, updated_at";
 const CM_COLS: &str = "conversation_id, user_id, role, last_read_seq, cleared_before_seq, is_pinned, is_muted, joined_at, left_at, updated_at";
-const M_COLS: &str = "id, conversation_id, group_id, seq, client_msg_id, sender_id, source, actor_id, content_type, content, reply_to_message_id, mention_user_ids, meta, edited_at, deleted_at, delete_kind, deleted_by, created_at";
+const M_COLS: &str = "id, conversation_id, group_id, seq, client_msg_id, sender_id, source, actor_id, content_type, content, reply_to_message_id, mention_user_ids, mention_all, meta, edited_at, deleted_at, delete_kind, deleted_by, created_at";
+const GA_COLS: &str = "id, group_id, version, content, published_by, created_at";
+const GJ_COLS: &str =
+    "id, group_id, user_id, status, message, created_at, updated_at, reviewed_at, reviewed_by";
 const A_COLS: &str = "id, uploader_id, purpose, bucket, object_key, original_filename, mime_type, size_bytes, width, height, sha256, status, created_at, completed_at, deleted_at";
 const MO_COLS: &str = "id, author_id, content, visibility, media_count, like_count, comment_count, created_at, updated_at, deleted_at";
 const MM_COLS: &str = "id, moment_id, attachment_id, position, width, height, created_at";
@@ -207,7 +212,7 @@ impl UserAiSettingsRepo for PgAiSettingsRepo {
 #[async_trait]
 impl UserRepo for PgUserRepo {
     async fn create_user(&self, u: User) -> AppResult<User> {
-        let sql = format!("INSERT INTO users (id, zak_id, username, email, password_hash, display_name, avatar_attachment_id, avatar_url, bio, is_virtual, owner_id, is_elite, last_active_at, created_at, updated_at, deleted_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING {U_COLS}");
+        let sql = format!("INSERT INTO users (id, zak_id, username, email, password_hash, display_name, avatar_attachment_id, avatar_url, bio, is_virtual, owner_id, is_elite, token_version, last_active_at, created_at, updated_at, deleted_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING {U_COLS}");
         sqlx::query_as::<_, User>(&sql)
             .bind(u.id)
             .bind(&u.zak_id)
@@ -221,6 +226,7 @@ impl UserRepo for PgUserRepo {
             .bind(u.is_virtual)
             .bind(u.owner_id)
             .bind(u.is_elite)
+            .bind(u.token_version)
             .bind(u.last_active_at)
             .bind(u.created_at)
             .bind(u.updated_at)
@@ -298,12 +304,12 @@ impl UserRepo for PgUserRepo {
         password_hash: String,
         now: DateTime<Utc>,
     ) -> AppResult<Option<User>> {
-        Ok(sqlx::query_as::<_, User>(&format!("UPDATE users SET password_hash=$2, updated_at=$3 WHERE id=$1 AND deleted_at IS NULL RETURNING {U_COLS}"))
+        Ok(sqlx::query_as::<_, User>(&format!("UPDATE users SET password_hash=$2, token_version=token_version+1, updated_at=$3 WHERE id=$1 AND deleted_at IS NULL RETURNING {U_COLS}"))
             .bind(id).bind(password_hash).bind(now).fetch_optional(&self.pool).await?)
     }
     async fn soft_delete_user(&self, id: Uuid, now: DateTime<Utc>) -> AppResult<bool> {
         let mut tx = self.pool.begin().await?;
-        let updated = sqlx::query_scalar::<_, Uuid>("UPDATE users SET deleted_at=$2, updated_at=$2 WHERE id=$1 AND deleted_at IS NULL RETURNING id")
+        let updated = sqlx::query_scalar::<_, Uuid>("UPDATE users SET deleted_at=$2, token_version=token_version+1, updated_at=$2 WHERE id=$1 AND deleted_at IS NULL RETURNING id")
             .bind(id).bind(now).fetch_optional(&mut *tx).await?;
         if updated.is_none() {
             tx.rollback().await?;
@@ -413,7 +419,7 @@ impl UserRepo for PgUserRepo {
             .bind(user_ids).fetch_all(&self.pool).await?)
     }
     async fn create_session(&self, s: Session) -> AppResult<Session> {
-        let sql = format!("INSERT INTO sessions (id, user_id, device_id, family_id, refresh_token_hash, issued_at, expires_at, rotated_at, revoked_at, revoked_reason, replaced_by, ip, user_agent) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULL,$12) RETURNING {SES_COLS}");
+        let sql = format!("INSERT INTO sessions (id, user_id, device_id, family_id, refresh_token_hash, issued_at, expires_at, rotated_at, revoked_at, revoked_reason, replaced_by, ip, user_agent) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::inet,$13) RETURNING {SES_COLS}");
         sqlx::query_as::<_, Session>(&sql)
             .bind(s.id)
             .bind(s.user_id)
@@ -426,6 +432,7 @@ impl UserRepo for PgUserRepo {
             .bind(s.revoked_at)
             .bind(&s.revoked_reason)
             .bind(s.replaced_by)
+            .bind(s.ip.as_deref())
             .bind(&s.user_agent)
             .fetch_one(&self.pool)
             .await
@@ -446,6 +453,14 @@ impl UserRepo for PgUserRepo {
                 .fetch_optional(&self.pool)
                 .await?,
         )
+    }
+    async fn list_sessions(&self, user_id: Uuid) -> AppResult<Vec<Session>> {
+        Ok(sqlx::query_as::<_, Session>(&format!(
+            "SELECT {SES_COLS} FROM sessions WHERE user_id=$1 ORDER BY issued_at DESC, id DESC"
+        ))
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?)
     }
     async fn mark_session_rotated(
         &self,
@@ -501,6 +516,14 @@ impl UserRepo for PgUserRepo {
         now: DateTime<Utc>,
     ) -> AppResult<u64> {
         let r = sqlx::query("UPDATE sessions SET revoked_at=$2, revoked_reason=$3 WHERE user_id=$1 AND revoked_at IS NULL").bind(user_id).bind(now).bind(reason).execute(&self.pool).await?;
+        Ok(r.rows_affected())
+    }
+    async fn revoke_all_devices(&self, user_id: Uuid, now: DateTime<Utc>) -> AppResult<u64> {
+        let r = sqlx::query("UPDATE devices SET revoked_at=$2, im_user_id=NULL, push_token=NULL, push_enabled=false, updated_at=$2 WHERE user_id=$1 AND revoked_at IS NULL")
+            .bind(user_id)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
         Ok(r.rows_affected())
     }
 }
@@ -636,6 +659,7 @@ impl FriendshipRepo for PgFriendshipRepo {
                         is_virtual: r.u_is_virtual,
                         owner_id: r.u_owner_id,
                         is_elite: r.u_is_elite,
+                        token_version: 0,
                         last_active_at: r.u_last_active_at,
                         created_at: r.u_created_at,
                         updated_at: r.u_updated_at,
@@ -875,7 +899,7 @@ impl MessageRepo for PgMessageRepo {
         .await?
         .ok_or_else(AppError::not_found)?;
         bundle.message.seq = seq;
-        let sql = format!("INSERT INTO messages (id, conversation_id, group_id, seq, client_msg_id, sender_id, source, actor_id, content_type, content, reply_to_message_id, mention_user_ids, meta, edited_at, deleted_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING {M_COLS}");
+        let sql = format!("INSERT INTO messages (id, conversation_id, group_id, seq, client_msg_id, sender_id, source, actor_id, content_type, content, reply_to_message_id, mention_user_ids, mention_all, meta, edited_at, deleted_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING {M_COLS}");
         let meta = serde_json::to_value(&bundle.message.meta)?;
         let saved = sqlx::query_as::<_, Message>(&sql)
             .bind(bundle.message.id)
@@ -890,6 +914,7 @@ impl MessageRepo for PgMessageRepo {
             .bind(&bundle.message.content)
             .bind(bundle.message.reply_to_message_id)
             .bind(&bundle.message.mention_user_ids)
+            .bind(bundle.message.mention_all)
             .bind(&meta)
             .bind(bundle.message.edited_at)
             .bind(bundle.message.deleted_at)
@@ -978,7 +1003,7 @@ impl MessageRepo for PgMessageRepo {
         now: DateTime<Utc>,
     ) -> AppResult<Option<Message>> {
         let mut tx = self.pool.begin().await?;
-        let sql = format!("UPDATE messages SET deleted_at=COALESCE(deleted_at,$2), delete_kind=COALESCE(delete_kind,$3), deleted_by=COALESCE(deleted_by,$4), content=NULL WHERE id=$1 RETURNING {M_COLS}");
+        let sql = format!("UPDATE messages SET deleted_at=COALESCE(deleted_at,$2), delete_kind=COALESCE(delete_kind,$3), deleted_by=COALESCE(deleted_by,$4), content=NULL, mention_user_ids='{{}}', mention_all=false WHERE id=$1 RETURNING {M_COLS}");
         let row = sqlx::query_as::<_, Message>(&sql)
             .bind(id)
             .bind(now)
@@ -1527,6 +1552,7 @@ fn vc_pair(r: VcRow) -> (User, VirtualContact) {
             is_virtual: r.is_virtual,
             owner_id: r.owner_id,
             is_elite: r.is_elite,
+            token_version: 0,
             last_active_at: r.last_active_at,
             created_at: r.created_at,
             updated_at: r.updated_at,
@@ -1552,7 +1578,7 @@ const VC_SELECT: &str = "SELECT u.id, u.zak_id, u.username, u.email, u.password_
 impl VirtualContactRepo for PgVirtualContactRepo {
     async fn create_bundle(&self, b: NewVirtualContactBundle) -> AppResult<()> {
         let mut tx = self.pool.begin().await?;
-        let usql = "INSERT INTO users (id, zak_id, username, email, password_hash, display_name, avatar_attachment_id, avatar_url, bio, is_virtual, owner_id, is_elite, last_active_at, created_at, updated_at, deleted_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)".to_string();
+        let usql = "INSERT INTO users (id, zak_id, username, email, password_hash, display_name, avatar_attachment_id, avatar_url, bio, is_virtual, owner_id, is_elite, token_version, last_active_at, created_at, updated_at, deleted_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)".to_string();
         sqlx::query(&usql)
             .bind(b.user.id)
             .bind(&b.user.zak_id)
@@ -1566,6 +1592,7 @@ impl VirtualContactRepo for PgVirtualContactRepo {
             .bind(b.user.is_virtual)
             .bind(b.user.owner_id)
             .bind(b.user.is_elite)
+            .bind(b.user.token_version)
             .bind(b.user.last_active_at)
             .bind(b.user.created_at)
             .bind(b.user.updated_at)
@@ -2413,15 +2440,22 @@ impl SyncRepo for PgSyncRepo {
 impl GroupRepo for PgGroupRepo {
     async fn create_group_bundle(&self, b: GroupBundle) -> AppResult<Group> {
         let mut tx = self.pool.begin().await?;
-        let gsql = format!("INSERT INTO groups (id, name, avatar_attachment_id, owner_id, announcement, max_members, member_count, created_at, updated_at, deleted_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING {G_COLS}");
+        let gsql = format!("INSERT INTO groups (id, name, avatar_attachment_id, owner_id, announcement, announcement_updated_at, max_members, member_count, group_no, join_mode, searchable, welcome, mute_all, mute_all_until, created_at, updated_at, deleted_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING {G_COLS}");
         let saved = sqlx::query_as::<_, Group>(&gsql)
             .bind(b.group.id)
             .bind(&b.group.name)
             .bind(b.group.avatar_attachment_id)
             .bind(b.group.owner_id)
             .bind(&b.group.announcement)
+            .bind(b.group.announcement_updated_at)
             .bind(b.group.max_members)
             .bind(b.group.member_count)
+            .bind(&b.group.group_no)
+            .bind(b.group.join_mode)
+            .bind(b.group.searchable)
+            .bind(&b.group.welcome)
+            .bind(b.group.mute_all)
+            .bind(b.group.mute_all_until)
             .bind(b.group.created_at)
             .bind(b.group.updated_at)
             .bind(b.group.deleted_at)
@@ -2456,7 +2490,7 @@ impl GroupRepo for PgGroupRepo {
             sqlx::query("INSERT INTO conversation_members (conversation_id, user_id, role, last_read_seq, cleared_before_seq, is_pinned, is_muted, joined_at, left_at, updated_at) VALUES ($1,$2,$3,0,0,false,false,$4,NULL,$4) ON CONFLICT (conversation_id, user_id) DO NOTHING")
                 .bind(b.conversation.id).bind(m.user_id).bind(m.role).bind(m.joined_at).execute(&mut *tx).await?;
         }
-        let msql = "INSERT INTO messages (id, conversation_id, group_id, seq, client_msg_id, sender_id, source, actor_id, content_type, content, reply_to_message_id, mention_user_ids, meta, edited_at, deleted_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)".to_string();
+        let msql = "INSERT INTO messages (id, conversation_id, group_id, seq, client_msg_id, sender_id, source, actor_id, content_type, content, reply_to_message_id, mention_user_ids, mention_all, meta, edited_at, deleted_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)".to_string();
         let sm = &b.system_message;
         let meta = serde_json::to_value(&sm.meta)?;
         sqlx::query(&msql)
@@ -2472,6 +2506,7 @@ impl GroupRepo for PgGroupRepo {
             .bind(&sm.content)
             .bind(sm.reply_to_message_id)
             .bind(&sm.mention_user_ids)
+            .bind(sm.mention_all)
             .bind(&meta)
             .bind(sm.edited_at)
             .bind(sm.deleted_at)
@@ -2495,17 +2530,57 @@ impl GroupRepo for PgGroupRepo {
                 .await?,
         )
     }
+    async fn find_group_by_no(&self, group_no: &str) -> AppResult<Option<Group>> {
+        Ok(
+            sqlx::query_as::<_, Group>(&format!("SELECT {G_COLS} FROM groups WHERE group_no=$1"))
+                .bind(group_no.trim())
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
     async fn update_group(&self, g: Group) -> AppResult<Option<Group>> {
-        let sql = format!("UPDATE groups SET name=$2, avatar_attachment_id=$3, announcement=$4, updated_at=$5, deleted_at=$6 WHERE id=$1 RETURNING {G_COLS}");
+        let sql = format!("UPDATE groups SET name=$2, avatar_attachment_id=$3, announcement=$4, announcement_updated_at=$5, join_mode=$6, searchable=$7, welcome=$8, mute_all=$9, mute_all_until=$10, updated_at=$11, deleted_at=$12 WHERE id=$1 RETURNING {G_COLS}");
         Ok(sqlx::query_as::<_, Group>(&sql)
             .bind(g.id)
             .bind(&g.name)
             .bind(g.avatar_attachment_id)
             .bind(&g.announcement)
+            .bind(g.announcement_updated_at)
+            .bind(g.join_mode)
+            .bind(g.searchable)
+            .bind(&g.welcome)
+            .bind(g.mute_all)
+            .bind(g.mute_all_until)
             .bind(g.updated_at)
             .bind(g.deleted_at)
             .fetch_optional(&self.pool)
             .await?)
+    }
+    async fn search_groups(
+        &self,
+        query: &str,
+        limit: i64,
+        offset: i64,
+    ) -> AppResult<(Vec<Group>, bool)> {
+        let q = query.trim().to_ascii_lowercase();
+        let escaped = q
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let sql = format!("SELECT {G_COLS} FROM groups WHERE deleted_at IS NULL AND searchable = true AND (group_no = $1 OR lower(name) LIKE $2 ESCAPE '\\') ORDER BY member_count DESC, lower(name) ASC, id ASC LIMIT $3 OFFSET $4");
+        let mut rows = sqlx::query_as::<_, Group>(&sql)
+            .bind(&q)
+            .bind(&pattern)
+            .bind(limit + 1)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await?;
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            rows.pop();
+        }
+        Ok((rows, has_more))
     }
     async fn soft_delete_group(&self, id: Uuid, now: DateTime<Utc>) -> AppResult<Option<Group>> {
         Ok(sqlx::query_as::<_, Group>(&format!("UPDATE groups SET deleted_at=$2, updated_at=$2 WHERE id=$1 AND deleted_at IS NULL RETURNING {G_COLS}")).bind(id).bind(now).fetch_optional(&self.pool).await?)
@@ -2523,8 +2598,15 @@ impl GroupRepo for PgGroupRepo {
             avatar_attachment_id: Option<Uuid>,
             owner_id: Uuid,
             announcement: String,
+            announcement_updated_at: Option<DateTime<Utc>>,
             max_members: i32,
             member_count: i32,
+            group_no: String,
+            join_mode: crate::models::group::GroupJoinMode,
+            searchable: bool,
+            welcome: String,
+            mute_all: bool,
+            mute_all_until: Option<DateTime<Utc>>,
             created_at: DateTime<Utc>,
             updated_at: DateTime<Utc>,
             deleted_at: Option<DateTime<Utc>>,
@@ -2538,7 +2620,7 @@ impl GroupRepo for PgGroupRepo {
             gm_muted_until: Option<DateTime<Utc>>,
             gm_updated_at: DateTime<Utc>,
         }
-        let sql = "SELECT g.id, g.name, g.avatar_attachment_id, g.owner_id, g.announcement, g.max_members, g.member_count, g.created_at, g.updated_at, g.deleted_at, m.group_id AS gm_group_id, m.user_id AS gm_user_id, m.role AS gm_role, m.group_nickname AS gm_group_nickname, m.invited_by AS gm_invited_by, m.joined_at AS gm_joined_at, m.left_at AS gm_left_at, m.muted_until AS gm_muted_until, m.updated_at AS gm_updated_at FROM groups g JOIN group_members m ON m.group_id=g.id WHERE m.user_id=$1 AND m.left_at IS NULL AND g.deleted_at IS NULL ORDER BY g.updated_at DESC, g.id ASC LIMIT $2 OFFSET $3";
+        let sql = "SELECT g.id, g.name, g.avatar_attachment_id, g.owner_id, g.announcement, g.announcement_updated_at, g.max_members, g.member_count, g.group_no, g.join_mode, g.searchable, g.welcome, g.mute_all, g.mute_all_until, g.created_at, g.updated_at, g.deleted_at, m.group_id AS gm_group_id, m.user_id AS gm_user_id, m.role AS gm_role, m.group_nickname AS gm_group_nickname, m.invited_by AS gm_invited_by, m.joined_at AS gm_joined_at, m.left_at AS gm_left_at, m.muted_until AS gm_muted_until, m.updated_at AS gm_updated_at FROM groups g JOIN group_members m ON m.group_id=g.id WHERE m.user_id=$1 AND m.left_at IS NULL AND g.deleted_at IS NULL ORDER BY g.updated_at DESC, g.id ASC LIMIT $2 OFFSET $3";
         let mut rows = sqlx::query_as::<_, Row>(sql)
             .bind(user_id)
             .bind(limit + 1)
@@ -2559,8 +2641,15 @@ impl GroupRepo for PgGroupRepo {
                             avatar_attachment_id: r.avatar_attachment_id,
                             owner_id: r.owner_id,
                             announcement: r.announcement,
+                            announcement_updated_at: r.announcement_updated_at,
                             max_members: r.max_members,
                             member_count: r.member_count,
+                            group_no: r.group_no,
+                            join_mode: r.join_mode,
+                            searchable: r.searchable,
+                            welcome: r.welcome,
+                            mute_all: r.mute_all,
+                            mute_all_until: r.mute_all_until,
                             created_at: r.created_at,
                             updated_at: r.updated_at,
                             deleted_at: r.deleted_at,
@@ -2664,6 +2753,7 @@ impl GroupRepo for PgGroupRepo {
                             is_virtual: r.is_virtual,
                             owner_id: r.owner_id,
                             is_elite: r.is_elite,
+                            token_version: 0,
                             last_active_at: r.last_active_at,
                             created_at: r.created_at,
                             updated_at: r.updated_at_u,
@@ -2711,11 +2801,7 @@ impl GroupRepo for PgGroupRepo {
             .await
             .map_err(|e| map_unique(e, "already_member", "用户已在群内"))
     }
-    async fn update_group_member(
-        &self,
-        m: GroupMember,
-        new_owner_previous: Option<(Uuid, GroupRole)>,
-    ) -> AppResult<Option<GroupMember>> {
+    async fn update_group_member(&self, m: GroupMember) -> AppResult<Option<GroupMember>> {
         let mut tx = self.pool.begin().await?;
         let sql = format!("UPDATE group_members SET role=$3, group_nickname=$4, muted_until=$5, updated_at=$6 WHERE group_id=$1 AND user_id=$2 AND left_at IS NULL RETURNING {GM_COLS}");
         let row = sqlx::query_as::<_, GroupMember>(&sql)
@@ -2727,19 +2813,86 @@ impl GroupRepo for PgGroupRepo {
             .bind(m.updated_at)
             .fetch_optional(&mut *tx)
             .await?;
-        if let (Some(_), Some((prev_id, role))) = (&row, new_owner_previous) {
-            sqlx::query(
-                "UPDATE group_members SET role=$3, updated_at=$4 WHERE group_id=$1 AND user_id=$2",
-            )
-            .bind(m.group_id)
-            .bind(prev_id)
-            .bind(role)
-            .bind(m.updated_at)
-            .execute(&mut *tx)
-            .await?;
+        if let Some(saved) = &row {
+            sqlx::query("UPDATE conversation_members cm SET role=$3, updated_at=$4 FROM conversations c WHERE cm.conversation_id=c.id AND c.group_id=$1 AND cm.user_id=$2 AND cm.left_at IS NULL")
+                .bind(saved.group_id)
+                .bind(saved.user_id)
+                .bind(saved.role)
+                .bind(saved.updated_at)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(row)
+    }
+    async fn transfer_group_owner(
+        &self,
+        group_id: Uuid,
+        new_owner_id: Uuid,
+        previous_owner_id: Uuid,
+        previous_owner_role: GroupRole,
+        now: DateTime<Utc>,
+    ) -> AppResult<Option<GroupMember>> {
+        let mut tx = self.pool.begin().await?;
+        let current_owner: Option<Uuid> = sqlx::query_scalar(
+            "SELECT owner_id FROM groups WHERE id=$1 AND deleted_at IS NULL FOR UPDATE",
+        )
+        .bind(group_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current_owner != Some(previous_owner_id) {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        // 1) Downgrade the previous owner first to release the partial unique
+        //    index `group_members_one_owner_idx (group_id) WHERE role='owner'
+        //    AND left_at IS NULL`.
+        let downgraded = sqlx::query("UPDATE group_members SET role=$3, updated_at=$4 WHERE group_id=$1 AND user_id=$2 AND left_at IS NULL AND role='owner'")
+            .bind(group_id)
+            .bind(previous_owner_id)
+            .bind(previous_owner_role)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        if downgraded.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        // 2) Promote the target member.
+        let sql = format!("UPDATE group_members SET role='owner', updated_at=$3 WHERE group_id=$1 AND user_id=$2 AND left_at IS NULL RETURNING {GM_COLS}");
+        let row = sqlx::query_as::<_, GroupMember>(&sql)
+            .bind(group_id)
+            .bind(new_owner_id)
+            .bind(now)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(saved) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        sqlx::query("UPDATE groups SET owner_id=$2, updated_at=$3 WHERE id=$1")
+            .bind(group_id)
+            .bind(new_owner_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        // 3) Mirror roles to conversation_members.
+        sqlx::query("UPDATE conversation_members cm SET role=$3, updated_at=$4 FROM conversations c WHERE cm.conversation_id=c.id AND c.group_id=$1 AND cm.user_id=$2 AND cm.left_at IS NULL")
+            .bind(group_id)
+            .bind(previous_owner_id)
+            .bind(previous_owner_role)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE conversation_members cm SET role=$3, updated_at=$4 FROM conversations c WHERE cm.conversation_id=c.id AND c.group_id=$1 AND cm.user_id=$2 AND cm.left_at IS NULL")
+            .bind(group_id)
+            .bind(new_owner_id)
+            .bind(GroupRole::Owner)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(saved))
     }
     async fn leave_group_member(
         &self,
@@ -2754,6 +2907,26 @@ impl GroupRepo for PgGroupRepo {
             .bind(now)
             .fetch_optional(&self.pool)
             .await?)
+    }
+    async fn leave_all_group_members(
+        &self,
+        group_id: Uuid,
+        conversation_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> AppResult<u64> {
+        let mut tx = self.pool.begin().await?;
+        let r = sqlx::query("UPDATE group_members SET left_at=$2, updated_at=$2 WHERE group_id=$1 AND left_at IS NULL")
+            .bind(group_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE conversation_members SET left_at=$2, updated_at=$2 WHERE conversation_id=$1 AND left_at IS NULL")
+            .bind(conversation_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(r.rows_affected())
     }
     async fn sync_member_count(&self, group_id: Uuid) -> AppResult<i32> {
         let count = self.count_active_members(group_id).await? as i32;
@@ -2770,7 +2943,7 @@ impl GroupRepo for PgGroupRepo {
         user_id: Uuid,
         now: DateTime<Utc>,
     ) -> AppResult<()> {
-        sqlx::query("INSERT INTO conversation_members (conversation_id, user_id, role, last_read_seq, cleared_before_seq, is_pinned, is_muted, joined_at, left_at, updated_at) VALUES ($1,$2,'member',0,0,false,false,$3,NULL,$3) ON CONFLICT (conversation_id, user_id) DO UPDATE SET left_at=NULL, joined_at=EXCLUDED.joined_at, updated_at=EXCLUDED.updated_at")
+        sqlx::query("INSERT INTO conversation_members (conversation_id, user_id, role, last_read_seq, cleared_before_seq, is_pinned, is_muted, joined_at, left_at, updated_at) VALUES ($1,$2,'member',0,0,false,false,$3,NULL,$3) ON CONFLICT (conversation_id, user_id) DO UPDATE SET role='member', left_at=NULL, joined_at=EXCLUDED.joined_at, updated_at=EXCLUDED.updated_at")
             .bind(conversation_id).bind(user_id).bind(now).execute(&self.pool).await?;
         Ok(())
     }
@@ -2782,6 +2955,294 @@ impl GroupRepo for PgGroupRepo {
     ) -> AppResult<()> {
         sqlx::query("UPDATE conversation_members SET left_at=$3, updated_at=$3 WHERE conversation_id=$1 AND user_id=$2 AND left_at IS NULL").bind(conversation_id).bind(user_id).bind(now).execute(&self.pool).await?;
         Ok(())
+    }
+
+    async fn publish_announcement(
+        &self,
+        group_id: Uuid,
+        published_by: Option<Uuid>,
+        content: String,
+        now: DateTime<Utc>,
+    ) -> AppResult<GroupAnnouncement> {
+        let mut tx = self.pool.begin().await?;
+        // Serialize per group so concurrent publishes allocate distinct versions.
+        let _: Option<Uuid> = sqlx::query_scalar("SELECT id FROM groups WHERE id=$1 FOR UPDATE")
+            .bind(group_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let version: i32 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(version),0)+1 FROM group_announcements WHERE group_id=$1",
+        )
+        .bind(group_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let sql = format!(
+            "INSERT INTO group_announcements ({GA_COLS}) VALUES ($1,$2,$3,$4,$5,$6) RETURNING {GA_COLS}"
+        );
+        let saved = sqlx::query_as::<_, GroupAnnouncement>(&sql)
+            .bind(Uuid::new_v4())
+            .bind(group_id)
+            .bind(version)
+            .bind(&content)
+            .bind(published_by)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+        if let Some(uid) = published_by {
+            sqlx::query("INSERT INTO group_announcement_acks (announcement_id, user_id, acked_at) VALUES ($1,$2,$3) ON CONFLICT (announcement_id, user_id) DO NOTHING")
+                .bind(saved.id)
+                .bind(uid)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(saved)
+    }
+    async fn find_announcement(
+        &self,
+        group_id: Uuid,
+        announcement_id: Uuid,
+    ) -> AppResult<Option<GroupAnnouncement>> {
+        Ok(sqlx::query_as::<_, GroupAnnouncement>(&format!(
+            "SELECT {GA_COLS} FROM group_announcements WHERE group_id=$1 AND id=$2"
+        ))
+        .bind(group_id)
+        .bind(announcement_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+    async fn latest_announcement(&self, group_id: Uuid) -> AppResult<Option<GroupAnnouncement>> {
+        Ok(sqlx::query_as::<_, GroupAnnouncement>(&format!(
+            "SELECT {GA_COLS} FROM group_announcements WHERE group_id=$1 ORDER BY version DESC LIMIT 1"
+        ))
+        .bind(group_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+    async fn list_announcements(
+        &self,
+        group_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> AppResult<(Vec<GroupAnnouncement>, bool)> {
+        let sql = format!(
+            "SELECT {GA_COLS} FROM group_announcements WHERE group_id=$1 ORDER BY version DESC, id DESC LIMIT $2 OFFSET $3"
+        );
+        let mut rows = sqlx::query_as::<_, GroupAnnouncement>(&sql)
+            .bind(group_id)
+            .bind(limit + 1)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await?;
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            rows.pop();
+        }
+        Ok((rows, has_more))
+    }
+    async fn ack_announcement(
+        &self,
+        announcement_id: Uuid,
+        user_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> AppResult<DateTime<Utc>> {
+        sqlx::query("INSERT INTO group_announcement_acks (announcement_id, user_id, acked_at) VALUES ($1,$2,$3) ON CONFLICT (announcement_id, user_id) DO NOTHING")
+            .bind(announcement_id)
+            .bind(user_id)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        Ok(sqlx::query_scalar::<_, DateTime<Utc>>(
+            "SELECT acked_at FROM group_announcement_acks WHERE announcement_id=$1 AND user_id=$2",
+        )
+        .bind(announcement_id)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+    async fn find_announcement_ack(
+        &self,
+        announcement_id: Uuid,
+        user_id: Uuid,
+    ) -> AppResult<Option<DateTime<Utc>>> {
+        Ok(sqlx::query_scalar::<_, DateTime<Utc>>(
+            "SELECT acked_at FROM group_announcement_acks WHERE announcement_id=$1 AND user_id=$2",
+        )
+        .bind(announcement_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+    async fn count_announcement_acks(&self, announcement_id: Uuid) -> AppResult<i64> {
+        Ok(sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM group_announcement_acks WHERE announcement_id=$1",
+        )
+        .bind(announcement_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+    async fn list_announcement_ack_status(
+        &self,
+        group_id: Uuid,
+        announcement_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> AppResult<(Vec<(User, Option<DateTime<Utc>>)>, bool)> {
+        #[derive(FromRow)]
+        struct Row {
+            id: Uuid,
+            zak_id: String,
+            username: Option<String>,
+            email: Option<String>,
+            password_hash: Option<String>,
+            display_name: String,
+            avatar_attachment_id: Option<Uuid>,
+            avatar_url: Option<String>,
+            bio: String,
+            is_virtual: bool,
+            owner_id: Option<Uuid>,
+            is_elite: bool,
+            token_version: i64,
+            last_active_at: Option<DateTime<Utc>>,
+            created_at: DateTime<Utc>,
+            updated_at: DateTime<Utc>,
+            deleted_at: Option<DateTime<Utc>>,
+            acked_at: Option<DateTime<Utc>>,
+        }
+        let sql = "SELECT u.id, u.zak_id, u.username, u.email, u.password_hash, u.display_name, u.avatar_attachment_id, u.avatar_url, u.bio, u.is_virtual, u.owner_id, u.is_elite, u.token_version, u.last_active_at, u.created_at, u.updated_at, u.deleted_at, a.acked_at FROM group_members m JOIN users u ON u.id=m.user_id LEFT JOIN group_announcement_acks a ON a.announcement_id=$2 AND a.user_id=u.id WHERE m.group_id=$1 AND m.left_at IS NULL ORDER BY (a.acked_at IS NULL) DESC, m.joined_at ASC, u.id ASC LIMIT $3 OFFSET $4";
+        let mut rows = sqlx::query_as::<_, Row>(sql)
+            .bind(group_id)
+            .bind(announcement_id)
+            .bind(limit + 1)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await?;
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            rows.pop();
+        }
+        Ok((
+            rows.into_iter()
+                .map(|r| {
+                    (
+                        User {
+                            id: r.id,
+                            zak_id: r.zak_id,
+                            username: r.username,
+                            email: r.email,
+                            password_hash: r.password_hash,
+                            display_name: r.display_name,
+                            avatar_attachment_id: r.avatar_attachment_id,
+                            avatar_url: r.avatar_url,
+                            bio: r.bio,
+                            is_virtual: r.is_virtual,
+                            owner_id: r.owner_id,
+                            is_elite: r.is_elite,
+                            token_version: r.token_version,
+                            last_active_at: r.last_active_at,
+                            created_at: r.created_at,
+                            updated_at: r.updated_at,
+                            deleted_at: r.deleted_at,
+                        },
+                        r.acked_at,
+                    )
+                })
+                .collect(),
+            has_more,
+        ))
+    }
+
+    async fn create_join_request(&self, req: GroupJoinRequest) -> AppResult<GroupJoinRequest> {
+        let sql = format!(
+            "INSERT INTO group_join_requests ({GJ_COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING {GJ_COLS}"
+        );
+        sqlx::query_as::<_, GroupJoinRequest>(&sql)
+            .bind(req.id)
+            .bind(req.group_id)
+            .bind(req.user_id)
+            .bind(req.status)
+            .bind(&req.message)
+            .bind(req.created_at)
+            .bind(req.updated_at)
+            .bind(req.reviewed_at)
+            .bind(req.reviewed_by)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| map_unique(e, "join_request_pending", "已有待审批的加群申请"))
+    }
+    async fn find_join_request(&self, id: Uuid) -> AppResult<Option<GroupJoinRequest>> {
+        Ok(sqlx::query_as::<_, GroupJoinRequest>(&format!(
+            "SELECT {GJ_COLS} FROM group_join_requests WHERE id=$1"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+    async fn find_pending_join_request(
+        &self,
+        group_id: Uuid,
+        user_id: Uuid,
+    ) -> AppResult<Option<GroupJoinRequest>> {
+        Ok(sqlx::query_as::<_, GroupJoinRequest>(&format!(
+            "SELECT {GJ_COLS} FROM group_join_requests WHERE group_id=$1 AND user_id=$2 AND status='pending' LIMIT 1"
+        ))
+        .bind(group_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+    async fn list_join_requests(
+        &self,
+        group_id: Uuid,
+        status: Option<GroupJoinRequestStatus>,
+        limit: i64,
+        offset: i64,
+    ) -> AppResult<(Vec<GroupJoinRequest>, bool)> {
+        let rows = if let Some(status) = status {
+            let sql = format!(
+                "SELECT {GJ_COLS} FROM group_join_requests WHERE group_id=$1 AND status=$2 ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4"
+            );
+            sqlx::query_as::<_, GroupJoinRequest>(&sql)
+                .bind(group_id)
+                .bind(status)
+                .bind(limit + 1)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await?
+        } else {
+            let sql = format!(
+                "SELECT {GJ_COLS} FROM group_join_requests WHERE group_id=$1 ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3"
+            );
+            sqlx::query_as::<_, GroupJoinRequest>(&sql)
+                .bind(group_id)
+                .bind(limit + 1)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await?
+        };
+        let mut rows = rows;
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            rows.pop();
+        }
+        Ok((rows, has_more))
+    }
+    async fn update_join_request(
+        &self,
+        req: GroupJoinRequest,
+    ) -> AppResult<Option<GroupJoinRequest>> {
+        let sql = format!(
+            "UPDATE group_join_requests SET status=$2, updated_at=$3, reviewed_at=$4, reviewed_by=$5 WHERE id=$1 RETURNING {GJ_COLS}"
+        );
+        Ok(sqlx::query_as::<_, GroupJoinRequest>(&sql)
+            .bind(req.id)
+            .bind(req.status)
+            .bind(req.updated_at)
+            .bind(req.reviewed_at)
+            .bind(req.reviewed_by)
+            .fetch_optional(&self.pool)
+            .await?)
     }
 }
 

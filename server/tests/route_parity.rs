@@ -22,8 +22,10 @@ async fn every_openapi_operation_is_registered_and_auth_gated() {
     ("GET", "/api/v1/me", false),
     ("PATCH", "/api/v1/me", false),
     ("PUT", "/api/v1/me/password", false),
+    ("GET", "/api/v1/me/devices", false),
     ("PUT", "/api/v1/me/devices/alice_01", false),
     ("DELETE", "/api/v1/me/devices/alice_01", false),
+    ("DELETE", "/api/v1/me/account", false),
     ("GET", "/api/v1/me/ai-config", false),
     ("PUT", "/api/v1/me/ai-config", false),
     ("DELETE", "/api/v1/me/ai-config", false),
@@ -56,14 +58,23 @@ async fn every_openapi_operation_is_registered_and_auth_gated() {
     ("GET", "/api/v1/sync/events?cursor=1", false),
     ("POST", "/api/v1/groups", false),
     ("GET", "/api/v1/groups", false),
+    ("GET", "/api/v1/groups/search?q=x", false),
     ("GET", "/api/v1/groups/00000000-0000-0000-0000-000000000001", false),
     ("PATCH", "/api/v1/groups/00000000-0000-0000-0000-000000000001", false),
     ("DELETE", "/api/v1/groups/00000000-0000-0000-0000-000000000001", false),
+    ("POST", "/api/v1/groups/00000000-0000-0000-0000-000000000001/mute-all", false),
     ("GET", "/api/v1/groups/00000000-0000-0000-0000-000000000001/members", false),
     ("POST", "/api/v1/groups/00000000-0000-0000-0000-000000000001/members", false),
     ("PATCH", "/api/v1/groups/00000000-0000-0000-0000-000000000001/members/00000000-0000-0000-0000-000000000001", false),
     ("DELETE", "/api/v1/groups/00000000-0000-0000-0000-000000000001/members/00000000-0000-0000-0000-000000000001", false),
     ("POST", "/api/v1/groups/00000000-0000-0000-0000-000000000001/leave", false),
+    ("POST", "/api/v1/groups/00000000-0000-0000-0000-000000000001/join", false),
+    ("GET", "/api/v1/groups/00000000-0000-0000-0000-000000000001/join-requests", false),
+    ("POST", "/api/v1/groups/00000000-0000-0000-0000-000000000001/join-requests/00000000-0000-0000-0000-000000000001/approve", false),
+    ("POST", "/api/v1/groups/00000000-0000-0000-0000-000000000001/join-requests/00000000-0000-0000-0000-000000000001/reject", false),
+    ("GET", "/api/v1/groups/00000000-0000-0000-0000-000000000001/announcements", false),
+    ("POST", "/api/v1/groups/00000000-0000-0000-0000-000000000001/announcements/00000000-0000-0000-0000-000000000001/ack", false),
+    ("GET", "/api/v1/groups/00000000-0000-0000-0000-000000000001/announcements/00000000-0000-0000-0000-000000000001/acks", false),
     ("POST", "/api/v1/moments", false),
     ("GET", "/api/v1/moments/feed", false),
     ("GET", "/api/v1/users/00000000-0000-0000-0000-000000000001/moments", false),
@@ -128,8 +139,8 @@ async fn every_openapi_operation_is_registered_and_auth_gated() {
         vec![("GET", "/api/v1/app/latest", StatusCode::NOT_FOUND)];
     assert_eq!(
         routes.len() + anonymous_routes.len(),
-        110,
-        "openapi.yaml declares 110 operations"
+        121,
+        "openapi.yaml declares 121 operations"
     );
     for (method, path, public) in routes {
         let method = Method::from_bytes(method.as_bytes()).unwrap();

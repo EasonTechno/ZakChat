@@ -9,7 +9,8 @@ use crate::error::{AppError, AppResult};
 use crate::models::attachment::{AttachmentPurpose, AttachmentStatus};
 use crate::models::sync::NewSyncEvent;
 use crate::models::user::{
-    Device, DeviceView, MeView, Relationship, SelfUserView, User, UserListResponse, UserView,
+    Device, DeviceSessionListResponse, DeviceSessionView, DeviceView, MeView, Relationship,
+    SelfUserView, User, UserListResponse, UserView,
 };
 use crate::models::user::{DevicePlatform, PushProvider};
 use crate::services::{make_sync_event, publish_realtime, relationship_with, user_summary};
@@ -262,24 +263,139 @@ pub async fn update_device(
     Ok(DeviceView::from(&saved))
 }
 
-pub async fn delete_device(state: &AppState, caller: &User, device_id: &str) -> AppResult<()> {
-    let Some(device) = state.repos.users.find_device(caller.id, device_id).await? else {
-        return Err(AppError::not_found());
-    };
+/// Lists the caller's login devices/sessions (`GET /api/v1/me/devices`).
+///
+/// One item per device row, joined with its newest active refresh session
+/// (falls back to the newest session of any state) so the current device,
+/// session id, IP/User-Agent and last activity are all visible.
+pub async fn list_device_sessions(
+    state: &AppState,
+    caller: &User,
+    current_device_id: &str,
+    include_revoked: bool,
+) -> AppResult<DeviceSessionListResponse> {
     let now = Utc::now();
+    let devices = state
+        .repos
+        .users
+        .list_devices(caller.id, !include_revoked)
+        .await?;
+    let sessions = state.repos.users.list_sessions(caller.id).await?;
+    let mut items = Vec::with_capacity(devices.len());
+    for d in devices {
+        let device_sessions: Vec<&crate::models::user::Session> = sessions
+            .iter()
+            .filter(|s| s.device_id == d.device_id)
+            .collect();
+        let active_session = device_sessions
+            .iter()
+            .find(|s| s.revoked_at.is_none() && s.rotated_at.is_none() && s.expires_at > now);
+        let chosen = active_session
+            .copied()
+            .or_else(|| device_sessions.first().copied());
+        items.push(DeviceSessionView {
+            session_id: chosen.map(|s| s.id),
+            device_id: d.device_id.clone(),
+            current: d.device_id == current_device_id,
+            platform: d.platform,
+            name: d.name.clone(),
+            app_version: d.app_version.clone(),
+            ip: chosen.and_then(|s| s.ip.clone()),
+            user_agent: chosen.and_then(|s| s.user_agent.clone()),
+            last_seen_at: d.last_seen_at,
+            issued_at: chosen.map(|s| s.issued_at),
+            expires_at: chosen.map(|s| s.expires_at),
+            revoked_at: d.revoked_at,
+            is_active: d.revoked_at.is_none(),
+        });
+    }
+    items.sort_by(|a, b| {
+        b.current
+            .cmp(&a.current)
+            .then(b.is_active.cmp(&a.is_active))
+            .then(b.last_seen_at.cmp(&a.last_seen_at))
+            .then(a.device_id.cmp(&b.device_id))
+    });
+    Ok(DeviceSessionListResponse {
+        items,
+        next_cursor: None,
+        has_more: false,
+    })
+}
+
+/// Removes a device or a single session by id.
+///
+/// `id` accepts either a `device_id` (existing behavior) or a session UUID from
+/// `GET /api/v1/me/devices`. In both cases every refresh session and the
+/// device row are revoked (so outstanding access tokens stop working
+/// immediately) and the live sidecar connection is kicked.
+pub async fn delete_device(state: &AppState, caller: &User, id: &str) -> AppResult<()> {
+    let now = Utc::now();
+    let (device_id, device) =
+        if let Some(device) = state.repos.users.find_device(caller.id, id).await? {
+            (device.device_id.clone(), Some(device))
+        } else if let Ok(session_id) = Uuid::parse_str(id) {
+            match state.repos.users.find_session_by_id(session_id).await? {
+                Some(session) if session.user_id == caller.id => {
+                    let plan = state
+                        .repos
+                        .users
+                        .find_device(caller.id, &session.device_id)
+                        .await?;
+                    (session.device_id.clone(), plan)
+                }
+                _ => return Err(AppError::not_found()),
+            }
+        } else {
+            return Err(AppError::not_found());
+        };
     state
         .repos
         .users
-        .revoke_device_sessions(caller.id, device_id, "device_removed", now)
+        .revoke_device_sessions(caller.id, &device_id, "device_removed", now)
         .await?;
     state
         .repos
         .users
-        .revoke_device(caller.id, device_id, now)
+        .revoke_device(caller.id, &device_id, now)
         .await?;
-    if let Some(im_user_id) = device.im_user_id.as_deref() {
+    if let Some(im_user_id) = device.as_ref().and_then(|d| d.im_user_id.as_deref()) {
         if let Err(err) = state.realtime.kick(im_user_id, 2).await {
             tracing::warn!(error = %err, im_user_id = %im_user_id, "failed to kick removed device at sidecar");
+        }
+    }
+    Ok(())
+}
+
+/// Deletes (soft tombstones) the caller's account (`DELETE /api/v1/me/account`).
+///
+/// - `users.deleted_at` is set (tombstone); the account can no longer log in,
+///   refresh or use access tokens (login/refresh return 403 `account_disabled`).
+/// - `users.token_version` is bumped and every refresh session is revoked, so
+///   existing access tokens fail immediately with 401 `token_revoked`.
+/// - Every device row is revoked and live sidecar sessions are kicked.
+///
+/// OD-10 retention: tombstoned accounts are retained for 30 days before a
+/// physical purge; the scheduled purge task is intentionally left as a
+/// follow-up placeholder (no hard delete in this release).
+pub async fn delete_account(state: &AppState, caller: &User) -> AppResult<()> {
+    let now = Utc::now();
+    let devices = state.repos.users.list_devices(caller.id, true).await?;
+    let deleted = state.repos.users.soft_delete_user(caller.id, now).await?;
+    if !deleted {
+        return Err(AppError::not_found());
+    }
+    state
+        .repos
+        .users
+        .revoke_all_sessions(caller.id, "account_deleted", now)
+        .await?;
+    state.repos.users.revoke_all_devices(caller.id, now).await?;
+    for device in devices {
+        if let Some(im_user_id) = device.im_user_id.as_deref() {
+            if let Err(err) = state.realtime.kick(im_user_id, 2).await {
+                tracing::warn!(error = %err, im_user_id = %im_user_id, "failed to kick device after account deletion");
+            }
         }
     }
     Ok(())

@@ -53,6 +53,12 @@ pub struct User {
     pub is_virtual: bool,
     pub owner_id: Option<Uuid>,
     pub is_elite: bool,
+    /// Bumped on password change/reset and account deletion; access tokens
+    /// carry `ver` and are rejected as soon as it no longer matches.
+    /// `default` keeps raw partial `SELECT`s (friends/likes/group members/VC)
+    /// decodable when they do not project this column.
+    #[sqlx(default)]
+    pub token_version: i64,
     pub last_active_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -198,6 +204,33 @@ pub struct ImCredentials {
     pub tcp_port: u16,
     pub use_tls: bool,
     pub expires_at: DateTime<Utc>,
+}
+
+/// One login session row shown by `GET /api/v1/me/devices`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceSessionView {
+    pub session_id: Option<Uuid>,
+    pub device_id: String,
+    /// True when `device_id` matches the device of the calling access token.
+    pub current: bool,
+    pub platform: DevicePlatform,
+    pub name: String,
+    pub app_version: String,
+    pub ip: Option<String>,
+    pub user_agent: Option<String>,
+    pub last_seen_at: Option<DateTime<Utc>>,
+    pub issued_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// Whether this device + session is currently usable for authentication.
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceSessionListResponse {
+    pub items: Vec<DeviceSessionView>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

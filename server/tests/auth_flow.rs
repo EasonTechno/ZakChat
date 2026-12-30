@@ -293,6 +293,28 @@ async fn profile_password_and_device_management() {
         )
         .await;
     assert_eq!(changed.status, StatusCode::NO_CONTENT, "{}", changed.body);
+    // Password change bumps token_version: old access tokens (current and
+    // other devices) are rejected immediately instead of staying valid 15min.
+    assert_error(
+        &app.get("/api/v1/me", Some(&alice.token)).await,
+        StatusCode::UNAUTHORIZED,
+        "token_revoked",
+    );
+    assert_error(
+        &app.get("/api/v1/me", Some(&second_token)).await,
+        StatusCode::UNAUTHORIZED,
+        "token_revoked",
+    );
+    // The current device's refresh session remains valid.
+    let refreshed = app
+        .post(
+            "/api/v1/auth/refresh",
+            None,
+            Some(json!({"refresh_token": alice.refresh_token, "device_id": alice.device_id})),
+        )
+        .await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.body);
+    let alice_token = refreshed.str("access_token").to_string();
     let second_refresh_after = app
         .post(
             "/api/v1/auth/refresh",
@@ -323,7 +345,7 @@ async fn profile_password_and_device_management() {
     );
     let token2 = login_device2.str("access_token").to_string();
     let deleted = app
-        .delete("/api/v1/me/devices/device-alice_01-04", Some(&alice.token))
+        .delete("/api/v1/me/devices/device-alice_01-04", Some(&alice_token))
         .await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT);
     assert_error(

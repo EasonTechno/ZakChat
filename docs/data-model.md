@@ -103,6 +103,7 @@ CREATE TABLE users (
   is_virtual           boolean NOT NULL DEFAULT false,
   owner_id             uuid REFERENCES users(id),  -- 仅虚拟联系人：创建者
   is_elite             boolean NOT NULL DEFAULT false,
+  token_version        bigint NOT NULL DEFAULT 0, -- 0.1.10：改密/重置密码/注销递增；access JWT 携带 ver，不匹配立即 401 token_revoked
   last_active_at       timestamptz,
   created_at           timestamptz NOT NULL DEFAULT now(),
   updated_at           timestamptz NOT NULL DEFAULT now(),
@@ -182,8 +183,8 @@ CREATE TABLE sessions (
   revoked_at         timestamptz,
   revoked_reason     text,                         -- logout / rotated / reuse_detected / password_changed / device_removed
   replaced_by        uuid REFERENCES sessions(id),
-  ip                 inet,
-  user_agent         text,
+  ip                 inet,                         -- 0.1.10：登录/注册/刷新时取 X-Forwarded-For 首跳或 X-Real-IP（GET /me/devices 展示）
+  user_agent         text,                         -- 0.1.10：登录/注册/刷新时的 User-Agent（≤512 字符；GET /me/devices 展示）
   FOREIGN KEY (user_id, device_id) REFERENCES devices(user_id, device_id) ON DELETE CASCADE
 );
 CREATE UNIQUE INDEX sessions_refresh_hash_key ON sessions (refresh_token_hash);
@@ -253,18 +254,28 @@ CREATE INDEX friendships_addressee_idx ON friendships (addressee_id, status, upd
 
 -- 3.2.2 groups：群资料；群会话在 conversations(group_id) 1:1
 CREATE TABLE groups (
-  id                   uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  name                 text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 64),
-  avatar_attachment_id uuid REFERENCES attachments(id) ON DELETE SET NULL,
-  owner_id             uuid NOT NULL REFERENCES users(id),
-  announcement         text NOT NULL DEFAULT '' CHECK (char_length(announcement) <= 500),
-  max_members          integer NOT NULL DEFAULT 500 CHECK (max_members BETWEEN 2 AND 1000),
-  member_count         integer NOT NULL DEFAULT 0 CHECK (member_count >= 0),
-  created_at           timestamptz NOT NULL DEFAULT now(),
-  updated_at           timestamptz NOT NULL DEFAULT now(),
-  deleted_at           timestamptz                 -- 解散软删
+  id                      uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  name                    text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 64),
+  avatar_attachment_id    uuid REFERENCES attachments(id) ON DELETE SET NULL,
+  owner_id                uuid NOT NULL REFERENCES users(id),
+  announcement            text NOT NULL DEFAULT '' CHECK (char_length(announcement) <= 500),
+  announcement_updated_at timestamptz,             -- 0.1.10：最近一次公告发布时间（清空公告置 NULL）
+  max_members             integer NOT NULL DEFAULT 500 CHECK (max_members BETWEEN 2 AND 1000),
+  member_count            integer NOT NULL DEFAULT 0 CHECK (member_count >= 0),
+  group_no                text NOT NULL DEFAULT nextval('groups_group_no_seq')::text, -- 0.1.10：唯一 9 位数字群号
+  join_mode               group_join_mode NOT NULL DEFAULT 'invite_only', -- 0.1.10：invite_only|approval|open
+  searchable              boolean NOT NULL DEFAULT false, -- 0.1.10：可被 /groups/search 命中（视图 is_public 同值）
+  welcome                 text NOT NULL DEFAULT '' CHECK (char_length(welcome) <= 500), -- 0.1.10：入群欢迎语
+  mute_all                boolean NOT NULL DEFAULT false, -- 0.1.10：全员禁言开关（生效= mute_all AND (until IS NULL OR until > now)）
+  mute_all_until          timestamptz,             -- 0.1.10：全员禁言到期时间（NULL=永久开启/未开启）
+  created_at              timestamptz NOT NULL DEFAULT now(),
+  updated_at              timestamptz NOT NULL DEFAULT now(),
+  deleted_at              timestamptz                 -- 解散软删
 );
+CREATE SEQUENCE groups_group_no_seq START WITH 100000001; -- 迁移 20261230000002
+CREATE UNIQUE INDEX groups_group_no_key ON groups (group_no);
 CREATE INDEX groups_owner_idx ON groups (owner_id);
+CREATE INDEX groups_searchable_idx ON groups (lower(name)) WHERE searchable = true AND deleted_at IS NULL;
 
 -- 3.2.3 group_members：群成员与角色
 CREATE TABLE group_members (
@@ -282,6 +293,49 @@ CREATE TABLE group_members (
 CREATE INDEX group_members_user_active_idx  ON group_members (user_id) WHERE left_at IS NULL;
 CREATE INDEX group_members_group_active_idx ON group_members (group_id) WHERE left_at IS NULL;
 CREATE UNIQUE INDEX group_members_one_owner_idx ON group_members (group_id) WHERE role = 'owner' AND left_at IS NULL;
+-- 0.1.10：群主转让必须在同一事务内「先把原 owner 降为 admin（释放 one_owner_idx），再把目标升为 owner」；
+-- 并同步 groups.owner_id 与 conversation_members.role。并发转让以 SELECT ... FOR UPDATE 串行化，失败方 409 owner_changed。
+-- 全员禁言判定：role='member' 且 groups.mute_all AND (mute_all_until IS NULL OR mute_all_until > now)；owner/admin 豁免。
+
+-- 3.2.3.1 group_announcements / group_announcement_acks（0.1.10 群公告历史与已读确认）
+CREATE TYPE group_join_mode AS ENUM ('invite_only', 'approval', 'open');
+CREATE TYPE group_join_request_status AS ENUM ('pending', 'approved', 'rejected');
+CREATE TABLE group_announcements (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  group_id     uuid NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  version      integer NOT NULL CHECK (version > 0),
+  content      text NOT NULL CHECK (char_length(content) BETWEEN 1 AND 500),
+  published_by uuid REFERENCES users(id),
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT group_announcements_group_version_key UNIQUE (group_id, version)
+);
+CREATE INDEX group_announcements_group_created_idx ON group_announcements (group_id, created_at DESC, id DESC);
+CREATE TABLE group_announcement_acks (
+  announcement_id uuid NOT NULL REFERENCES group_announcements(id) ON DELETE CASCADE,
+  user_id         uuid NOT NULL REFERENCES users(id),
+  acked_at        timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (announcement_id, user_id)
+);
+CREATE INDEX group_announcement_acks_announcement_idx ON group_announcement_acks (announcement_id, acked_at);
+-- 迁移回填：已有非空 groups.announcement 作为各群 version=1 的 group_announcements 行（published_by=owner_id）。
+-- 发布者发布新版本时自动写入一条 ack（announcement_acked=true）；确认已读幂等（保留首次 acked_at）。
+-- 未读计数 = 活跃成员数 - 该版本 ack 数（下限 0）。
+
+-- 3.2.3.2 group_join_requests（0.1.10 加群申请与审批）
+CREATE TABLE group_join_requests (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  group_id    uuid NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  user_id     uuid NOT NULL REFERENCES users(id),
+  status      group_join_request_status NOT NULL DEFAULT 'pending',
+  message     text CHECK (message IS NULL OR char_length(message) <= 100),
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  reviewed_at timestamptz,
+  reviewed_by uuid REFERENCES users(id)
+);
+CREATE UNIQUE INDEX group_join_requests_pending_key ON group_join_requests (group_id, user_id) WHERE status = 'pending';
+CREATE INDEX group_join_requests_group_status_idx ON group_join_requests (group_id, status, created_at DESC, id DESC);
+CREATE INDEX group_join_requests_user_idx ON group_join_requests (user_id, created_at DESC);
 
 -- 3.2.4 conversations：直接会话与群会话统一
 CREATE TABLE conversations (
@@ -337,6 +391,7 @@ CREATE TABLE messages (
   content             text,
   reply_to_message_id uuid REFERENCES messages(id),
   mention_user_ids    uuid[] NOT NULL DEFAULT '{}',
+  mention_all         boolean NOT NULL DEFAULT false, -- 0.1.10：@全体成员（仅群 owner/admin 的 user 消息可置 true；撤回/删除置 false）
   meta                jsonb NOT NULL DEFAULT '{}'::jsonb,
   edited_at           timestamptz,
   deleted_at          timestamptz,                 -- 撤回/删除（软墓碑）
@@ -682,6 +737,8 @@ CREATE TABLE sync_events (
     'conversation.updated', 'conversation.removed', 'conversation.read',
     'friend.requested', 'friend.accepted', 'friend.rejected', 'friend.removed',
     'group.updated', 'group.dissolved', 'group.member.joined', 'group.member.left', 'group.member.updated',
+    'group.announcement.updated', 'group.announcement.acked',
+    'group.join_request.created', 'group.join_request.approved', 'group.join_request.rejected',
     'moment.new', 'moment.deleted', 'moment.liked', 'moment.unliked', 'moment.comment.created', 'moment.comment.deleted',
     'virtual_contact.updated', 'virtual_contact.deleted',
     'virtual_contact.policy_updated', 'virtual_contact.memory.updated',
@@ -701,7 +758,11 @@ CREATE INDEX sync_events_created_idx ON sync_events (created_at);
 | `conversation.updated` / `conversation.removed` | `conversation` | `{ "conversation": Conversation }`；`removed` 带 `{ "conversation_id" }` |
 | `conversation.read` | `conversation` | `{ "conversation_id", "user_id", "last_read_seq" }` |
 | `friend.requested` / `accepted` / `rejected` / `removed` | `user` | `{ "friendship": Friendship }`（`removed` 带 `{ "user_id" }`） |
-| `group.updated` / `group.dissolved` / `group.member.*` | `group` | `{ "group": Group, "member"?: GroupMember }` |
+| `group.updated` / `group.dissolved` / `group.member.*` | `group` | `{ "group": Group, "member"?: GroupMember, "owner_id"?: uuid }`；系统消息通过 `message.new`（`message.source=system`, `content_type=system`, `meta.event=group_*`）广播 |
+| `group.announcement.updated` | `group` | `{ "group_id", "group": Group, "announcement": GroupAnnouncement }`（发布新公告版本） |
+| `group.announcement.acked` | `group` | `{ "group_id", "announcement_id", "user_id", "acked": true, "acked_at", "acked_count", "member_count", "unacked_count" }`（仅发给确认者） |
+| `group.join_request.created` | `group` | `{ "group_id", "join_request": GroupJoinRequest }`（仅发群主/管理员） |
+| `group.join_request.approved` / `rejected` | `group` | `{ "group_id", "join_request": GroupJoinRequest }`（仅发申请人） |
 | `moment.new` / `moment.deleted` | `moment` | `{ "moment": Moment }`（`deleted` 带 `{ "moment_id" }`） |
 | `moment.liked` / `moment.unliked` | `moment` | `{ "moment_id", "user_id", "like_count", "liked_by_me"? }`（`liked_by_me` 按接收者计算） |
 | `moment.comment.created` / `deleted` | `comment` | `{ "moment_id", "comment": MomentComment, "comment_count" }` |
@@ -792,7 +853,13 @@ ALTER TABLE users
 | 操作 | 单事务包含 | 事务外（补偿） |
 |---|---|---|
 | 发消息（`POST /conversations/{id}/messages`） | 幂等检查（`sender_id, client_msg_id`）→ 成员/状态校验 → `UPDATE conversations SET last_seq=last_seq+1` → `INSERT messages` → `INSERT message_attachments` → `UPDATE conversations.last_message_*` → 每活跃成员 `INSERT sync_events(message.new)` → 触发判定并 `INSERT vc_triggers(queued/skipped)`（仅 `source='user'`） | 提交后：`XADD zakchat:realtime:outbox`、`XADD zakchat:vc:trigger`（失败由 worker 兜底扫表/重试补齐） |
-| 撤回消息 | 权限/时间校验 → `UPDATE messages SET deleted_at=now(), content=NULL` → `DELETE message_attachments` → 活跃成员 `sync_events(message.deleted)` | 实时 outbox |
+| 撤回消息 | 权限/时间校验 → `UPDATE messages SET deleted_at=now(), content=NULL, mention_user_ids='{}', mention_all=false` → 关联 `attachments.status='deleted'`（保留 `message_attachments` 供按需判定）→ 活跃成员 `sync_events(message.deleted)` | 实时 outbox；best-effort 删除对象存储对象（0.1.9） |
+| 群主转让 | 单事务：`SELECT owner_id FROM groups ... FOR UPDATE` → `UPDATE group_members SET role='admin' WHERE user_id=原 owner`（先释放 `group_members_one_owner_idx`）→ `UPDATE group_members SET role='owner' WHERE user_id=目标` → `UPDATE groups SET owner_id=目标` → 同步双方 `conversation_members.role` → 写系统消息 `group_owner_transferred` → `group.member.updated`/`group.updated` 同步 | 失败自动回滚；并发失败方 409 `owner_changed` |
+| 全员禁言 / 群资料 | `PATCH /groups/{id}`（或 `POST .../mute-all`）→ 单条 `UPDATE groups`（name/avatar/announcement/公告时间/join_mode/searchable/welcome/mute_all/mute_all_until）→ 公告非空时新版本 `INSERT group_announcements`（发布者自动 ack）→ `group.updated` (+ `group.announcement.updated`) → 各变更系统消息 | 实时 outbox |
+| 公告已读 | `INSERT group_announcement_acks ... ON CONFLICT DO NOTHING` → 读取原始 `acked_at` → `sync_events(group.announcement.acked → 确认者)` | 幂等 |
+| 解散群 | `UPDATE groups SET deleted_at=now()` → 写系统消息 `group_dissolved` → 批量 `group_members.left_at=now()` + `conversation_members.left_at=now()` → `sync_events(group.dissolved)` 给原活跃成员 | 历史只读（成员仍可拉取消息/群详情）；发消息/群操作 403 `group_dissolved` |
+| 注销账号 | `UPDATE users SET deleted_at=now(), token_version=token_version+1` + 吊销全部 `sessions`/`devices` → sidecar kick | OD-10 30 天墓碑清理为后续任务占位 |
+| 改密 / 重置密码 | `UPDATE users SET password_hash=$new, token_version=token_version+1` → 改密吊销其他设备 sessions；重置密码吊销全部 sessions | 旧 access 立即 401 `token_revoked`；当前设备改密后可 refresh |
 | 已读推进 | `UPDATE conversation_members SET last_read_seq=GREATEST(last_read_seq,$seq) WHERE conversation_id=$1 AND user_id=$2 AND $seq <= (SELECT last_seq ...)` → 若实际变化则写 `sync_events(conversation.read)` 给该用户全部设备 + 消息发送方设备 | 实时 outbox |
 | 建群 | `INSERT groups` → `INSERT conversations(type=group, group_id)` → `INSERT group_members`（owner + members）→ `INSERT conversation_members` → 系统消息（`seq=1`）→ `sync_events(group.updated / conversation.updated / message.new)` 给全部成员 | 实时 outbox |
 | 好友申请（虚拟联系人默认 pending） | 默认 `INSERT friendships(status='pending', auto_accepted=false)` → `sync_events(friend.requested)` 通知目标（虚拟联系人时同时通知创建者）；创建者通过 `POST /virtual-contacts/{id}/friend-requests/{request_id}/accept|reject` 审批（通过时创建直达会话）。仅当默认策略 `auto_accept_friends=true` 时 `INSERT(status='accepted', auto_accepted=true)` 并通知双方 `friend.accepted` | 实时 outbox |
@@ -811,7 +878,8 @@ ALTER TABLE users
 ## 7. 迁移与容量
 
 - 迁移文件命名：`server/migrations/0001_init.sql`（本文件 §2–§3 全量 DDL，按 §3.7 末尾顺序建表）、后续按功能 `NNNN_<slug>.sql`；CI 在空库重放全部迁移并跑 `sqlx prepare` 校验。
-- 现有迁移：`20261226000001_init.sql`（26 表/20 ENUM）、`20261226000002_p2_runtime.sql`（`vc_triggers.available_at` 与索引）、`20261226000003_email_auth.sql`（email/avatar_url 兼容、约束与索引修复）、`20261226000004_email_codes.sql`（`email_code_purpose` ENUM 与 `email_codes` 表/索引）、`20261226000005_zak_id_and_vc_auto_accept.sql`（`users.zak_id` 重命名 + `virtual_contact_policies.auto_accept_friends`）、`20261227000001_ai_byok_and_persona.sql`（`user_ai_settings`、`persona_distillations` 扩展 `trigger_source/provider/model/attempt_count`、`vc_persona_distill_jobs` 去抖队列）、`20261228000001_message_delete_metadata.sql`（消息删除/撤回墓碑字段）、`20261229000001_vc_memory_source_backfill.sql`（0.1.7：历史 impersonation 文本消息回填为 `memories(source='impersonation')` 并裁剪至每联系人 200 条）、`20261230000002_vc_auto_distill.sql`（0.1.11：`virtual_contact_policies.auto_distill` 默认 false，旧 default 行回填 false，CHECK 约束更新）；均已包含在本仓库，空库按版本顺序执行（当前共 29 张业务表 + `_sqlx_migrations` = 30 张表）。
+- 现有迁移：`20261226000001_init.sql`（26 表/20 ENUM）、`20261226000002_p2_runtime.sql`（`vc_triggers.available_at` 与索引）、`20261226000003_email_auth.sql`（email/avatar_url 兼容、约束与索引修复）、`20261226000004_email_codes.sql`（`email_code_purpose` ENUM 与 `email_codes` 表/索引）、`20261226000005_zak_id_and_vc_auto_accept.sql`（`users.zak_id` 重命名 + `virtual_contact_policies.auto_accept_friends`）、`20261227000001_ai_byok_and_persona.sql`（`user_ai_settings`、`persona_distillations` 扩展 `trigger_source/provider/model/attempt_count`、`vc_persona_distill_jobs` 去抖队列）、`20261228000001_message_delete_metadata.sql`（消息删除/撤回墓碑字段）、`20261229000001_vc_memory_source_backfill.sql`（0.1.7：历史 impersonation 文本消息回填为 `memories(source='impersonation')` 并裁剪至每联系人 200 条）、`20261230000001_media_security.sql`（0.1.9 媒体安全：`attachments(status, created_at)` 索引 + 已 tombstone 消息附件失效回填）、`20261230000002_group_ops_and_account_security.sql`（0.1.10 WP-1：`groups` 群号/加群模式/搜索/欢迎语/全员禁言/公告时间；`group_announcements`/`group_announcement_acks`/`group_join_requests`；`messages.mention_all`；`users.token_version`）、`20261230000003_vc_auto_distill.sql`（0.1.11：`virtual_contact_policies.auto_distill` 默认 false，旧 default 行回填 false，CHECK 约束更新）；均已包含在本仓库，空库按版本顺序执行（当前共 32 张业务表 + `_sqlx_migrations` = 33 张表）。
+- 账户注销（`DELETE /api/v1/me/account`）：软删 `users.deleted_at` + 递增 `token_version` + 吊销全部 `sessions`/`devices`；OD-10 约定墓碑保留 30 天后物理清理，物理清理任务在 0.1.10 仅作代码注释/后续任务占位（不硬删，避免破坏历史消息/审计外键）。
 - 分区评估：`sync_events`、`sandbox_logs`、`vc_run_events` 增长最快；P3 前单表 + 清理任务足够（预估 100 DAU、50 条消息/人/日 → `sync_events` 约 1.5 万行/日，30 天约 45 万行）；超过 5000 万行时按 `created_at` 月度分区。
 - `memories.embedding` 维度：当前 `VECTOR(1536)`；若供应商 embedding 维度不同（1024/3072 等），在 P2 开工前按选定模型调整迁移，并增加 `embedding_model text` 记录维度来源，检索时按当前模型过滤。**待 owner 确认模型后定稿**。
 - `pg_trgm` 仅用于 `users.display_name` 模糊搜索；消息/朋友圈全文检索不在 P0–P3 范围。

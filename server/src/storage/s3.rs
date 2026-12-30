@@ -37,6 +37,9 @@ pub struct PresignParams<'a> {
     pub access_key_id: &'a str,
     pub secret_access_key: &'a str,
     pub expires_in_secs: u64,
+    /// Extra headers (besides `host`) to include in the signature. Header
+    /// names are lowercased and signed in lexicographic order.
+    pub extra_headers: &'a [(&'a str, &'a str)],
     pub now: DateTime<Utc>,
 }
 
@@ -47,6 +50,17 @@ pub struct PresignOutput {
     pub signature: String,
     pub amz_date: String,
     pub scope: String,
+}
+
+/// Inputs for signing a presigned request against a specific endpoint.
+struct EndpointPresign<'a> {
+    endpoint_url: &'a str,
+    method: &'a str,
+    bucket: &'a str,
+    key: &'a str,
+    expires_in_secs: u64,
+    now: DateTime<Utc>,
+    extra_headers: &'a [(&'a str, &'a str)],
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -88,12 +102,28 @@ pub fn presign_v4(params: &PresignParams<'_>) -> PresignOutput {
     let scope = format!("{date_stamp}/{}/{SERVICE}/{TERMINATOR}", params.region);
     let credential = format!("{}/{scope}", params.access_key_id);
 
+    let mut headers: Vec<(String, String)> = Vec::with_capacity(1 + params.extra_headers.len());
+    headers.push(("host".to_string(), params.host.trim().to_string()));
+    for (name, value) in params.extra_headers {
+        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+    }
+    headers.sort_by(|a, b| a.0.cmp(&b.0));
+    let canonical_headers: String = headers
+        .iter()
+        .map(|(name, value)| format!("{name}:{value}\n"))
+        .collect();
+    let signed_headers = headers
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+
     let mut query_params: BTreeMap<String, String> = BTreeMap::new();
     query_params.insert("X-Amz-Algorithm".into(), ALGORITHM.into());
     query_params.insert("X-Amz-Credential".into(), credential);
     query_params.insert("X-Amz-Date".into(), amz_date.clone());
     query_params.insert("X-Amz-Expires".into(), params.expires_in_secs.to_string());
-    query_params.insert("X-Amz-SignedHeaders".into(), "host".into());
+    query_params.insert("X-Amz-SignedHeaders".into(), signed_headers.clone());
 
     let canonical_query = query_params
         .iter()
@@ -101,8 +131,6 @@ pub fn presign_v4(params: &PresignParams<'_>) -> PresignOutput {
         .collect::<Vec<_>>()
         .join("&");
 
-    let canonical_headers = format!("host:{}\n", params.host.trim());
-    let signed_headers = "host";
     let canonical_request = format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
         params.method,
@@ -187,14 +215,15 @@ impl S3Presigner {
         expires_in_secs: u64,
         now: DateTime<Utc>,
     ) -> AppResult<PresignedRequest> {
-        self.presign_with_endpoint(
-            &self.config.endpoint,
-            "GET",
+        self.presign_with_endpoint(EndpointPresign {
+            endpoint_url: &self.config.endpoint,
+            method: "GET",
             bucket,
             key,
             expires_in_secs,
             now,
-        )
+            extra_headers: &[],
+        })
     }
 
     /// Presigns a GET against the internal endpoint (`S3_INTERNAL_ENDPOINT`
@@ -211,7 +240,15 @@ impl S3Presigner {
             .internal_endpoint
             .as_deref()
             .unwrap_or(&self.config.endpoint);
-        self.presign_with_endpoint(endpoint, "GET", bucket, key, expires_in_secs, now)
+        self.presign_with_endpoint(EndpointPresign {
+            endpoint_url: endpoint,
+            method: "GET",
+            bucket,
+            key,
+            expires_in_secs,
+            now,
+            extra_headers: &[],
+        })
     }
 
     /// Presigns a PUT against the internal endpoint for server-side uploads.
@@ -227,7 +264,48 @@ impl S3Presigner {
             .internal_endpoint
             .as_deref()
             .unwrap_or(&self.config.endpoint);
-        self.presign_with_endpoint(endpoint, "PUT", bucket, key, expires_in_secs, now)
+        self.presign_with_endpoint(EndpointPresign {
+            endpoint_url: endpoint,
+            method: "PUT",
+            bucket,
+            key,
+            expires_in_secs,
+            now,
+            extra_headers: &[],
+        })
+    }
+
+    /// Presigns a server-side S3 CopyObject: a PUT to `dest_key` carrying the
+    /// signed `x-amz-copy-source: /bucket/source_key` header. Uses the internal
+    /// endpoint (`S3_INTERNAL_ENDPOINT` when configured).
+    pub fn presign_copy_internal_at(
+        &self,
+        bucket: &str,
+        source_key: &str,
+        dest_key: &str,
+        expires_in_secs: u64,
+        now: DateTime<Utc>,
+    ) -> AppResult<PresignedRequest> {
+        let endpoint = self
+            .config
+            .internal_endpoint
+            .as_deref()
+            .unwrap_or(&self.config.endpoint);
+        let copy_source = format!(
+            "/{}/{}",
+            uri_encode(bucket, true),
+            encode_key_path(source_key.trim_start_matches('/'))
+        );
+        let extra = [("x-amz-copy-source", copy_source.as_str())];
+        self.presign_with_endpoint(EndpointPresign {
+            endpoint_url: endpoint,
+            method: "PUT",
+            bucket,
+            key: dest_key,
+            expires_in_secs,
+            now,
+            extra_headers: &extra,
+        })
     }
 
     fn presign_internal_at(
@@ -243,7 +321,15 @@ impl S3Presigner {
             .internal_endpoint
             .as_deref()
             .unwrap_or(&self.config.endpoint);
-        self.presign_with_endpoint(endpoint, method, bucket, key, expires_in_secs, now)
+        self.presign_with_endpoint(EndpointPresign {
+            endpoint_url: endpoint,
+            method,
+            bucket,
+            key,
+            expires_in_secs,
+            now,
+            extra_headers: &[],
+        })
     }
 
     fn presign(
@@ -254,25 +340,27 @@ impl S3Presigner {
         expires_in_secs: u64,
         now: DateTime<Utc>,
     ) -> AppResult<PresignedRequest> {
-        self.presign_with_endpoint(
-            &self.config.endpoint,
+        self.presign_with_endpoint(EndpointPresign {
+            endpoint_url: &self.config.endpoint,
             method,
             bucket,
             key,
             expires_in_secs,
             now,
-        )
+            extra_headers: &[],
+        })
     }
 
-    fn presign_with_endpoint(
-        &self,
-        endpoint_url: &str,
-        method: &str,
-        bucket: &str,
-        key: &str,
-        expires_in_secs: u64,
-        now: DateTime<Utc>,
-    ) -> AppResult<PresignedRequest> {
+    fn presign_with_endpoint(&self, params: EndpointPresign<'_>) -> AppResult<PresignedRequest> {
+        let EndpointPresign {
+            endpoint_url,
+            method,
+            bucket,
+            key,
+            expires_in_secs,
+            now,
+            extra_headers,
+        } = params;
         let endpoint = Url::parse(endpoint_url)
             .map_err(|e| AppError::internal(anyhow::anyhow!("invalid S3 endpoint: {e}")))?;
         let scheme = endpoint.scheme();
@@ -303,6 +391,7 @@ impl S3Presigner {
             access_key_id: &self.config.access_key_id,
             secret_access_key: &self.config.secret_access_key,
             expires_in_secs,
+            extra_headers,
             now,
         });
 
@@ -310,6 +399,9 @@ impl S3Presigner {
         let mut headers = BTreeMap::new();
         if method == "GET" {
             headers.insert("Host".to_string(), authority);
+        }
+        for (name, value) in extra_headers {
+            headers.insert((*name).to_string(), (*value).to_string());
         }
         Ok(PresignedRequest {
             url,
@@ -402,6 +494,34 @@ impl ObjectStorage for S3Presigner {
             )));
         }
         Ok(())
+    }
+
+    async fn copy_object(&self, bucket: &str, source_key: &str, dest_key: &str) -> AppResult<bool> {
+        let req = self.presign_copy_internal_at(
+            bucket,
+            source_key,
+            dest_key,
+            INTERNAL_GET_TTL_SECS,
+            Utc::now(),
+        )?;
+        let mut builder = self.client.put(&req.url);
+        for (name, value) in &req.headers {
+            builder = builder.header(name, value);
+        }
+        let resp = builder.send().await.map_err(|e| AppError::Unavailable {
+            code: "storage_unavailable",
+            message: format!("对象存储暂时不可用: {}", e.without_url()),
+        })?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !status.is_success() {
+            return Err(AppError::internal(anyhow::anyhow!(
+                "object storage COPY returned HTTP {status} for {bucket}/{source_key}"
+            )));
+        }
+        Ok(true)
     }
 
     async fn head_object(&self, bucket: &str, key: &str) -> AppResult<Option<ObjectMeta>> {
@@ -506,6 +626,7 @@ mod tests {
             access_key_id: &access_key,
             secret_access_key: &secret_key,
             expires_in_secs: 86_400,
+            extra_headers: &[],
             now,
         });
         assert_eq!(
@@ -544,6 +665,29 @@ mod tests {
             .presign_put_at("zakchat", "attachments/message_image/u/a b.png", 900, now)
             .unwrap();
         assert_eq!(put.url, put_again.url);
+    }
+
+    #[test]
+    fn copy_object_presign_signs_copy_source_header() {
+        let mut cfg = config();
+        cfg.internal_endpoint = Some("http://minio:9000".to_string());
+        let presigner = S3Presigner::from_config(&cfg).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+        let copy = presigner
+            .presign_copy_internal_at("zakchat", "u/1/a b.png", "u/1/final/c.png", 300, now)
+            .unwrap();
+        assert_eq!(copy.method, "PUT");
+        assert!(copy
+            .url
+            .starts_with("http://minio:9000/zakchat/u/1/final/c.png?"));
+        assert!(copy
+            .url
+            .contains("X-Amz-SignedHeaders=host%3Bx-amz-copy-source"));
+        assert_eq!(
+            copy.headers.get("x-amz-copy-source").map(String::as_str),
+            Some("/zakchat/u/1/a%20b.png")
+        );
+        assert!(!copy.url.contains("x-amz-copy-source="));
     }
 
     #[test]

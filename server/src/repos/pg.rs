@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::models::ai::UserAiSetting;
-use crate::models::attachment::Attachment;
+use crate::models::attachment::{Attachment, CompleteAttachmentParams};
 use crate::models::conversation::{Conversation, ConversationMember};
 use crate::models::email_code::{EmailCode, EmailCodePurpose};
 use crate::models::friend::{Friendship, FriendshipStatus};
@@ -1163,23 +1163,16 @@ impl AttachmentRepo for PgAttachmentRepo {
         .fetch_all(&self.pool)
         .await?)
     }
-    async fn complete(
-        &self,
-        id: Uuid,
-        uploader_id: Uuid,
-        width: Option<i32>,
-        height: Option<i32>,
-        sha256: Option<String>,
-        now: DateTime<Utc>,
-    ) -> AppResult<Option<Attachment>> {
-        let sql = format!("UPDATE attachments SET status='ready', width=COALESCE($3,width), height=COALESCE($4,height), sha256=COALESCE($5,sha256), completed_at=$6 WHERE id=$1 AND uploader_id=$2 AND status='pending' RETURNING {A_COLS}");
+    async fn complete(&self, params: CompleteAttachmentParams) -> AppResult<Option<Attachment>> {
+        let sql = format!("UPDATE attachments SET status='ready', object_key=$3, width=COALESCE($4,width), height=COALESCE($5,height), sha256=COALESCE($6,sha256), completed_at=$7 WHERE id=$1 AND uploader_id=$2 AND status='pending' RETURNING {A_COLS}");
         Ok(sqlx::query_as::<_, Attachment>(&sql)
-            .bind(id)
-            .bind(uploader_id)
-            .bind(width)
-            .bind(height)
-            .bind(sha256)
-            .bind(now)
+            .bind(params.id)
+            .bind(params.uploader_id)
+            .bind(&params.object_key)
+            .bind(params.width)
+            .bind(params.height)
+            .bind(params.sha256)
+            .bind(params.now)
             .fetch_optional(&self.pool)
             .await?)
     }
@@ -1271,6 +1264,20 @@ impl AttachmentRepo for PgAttachmentRepo {
     ) -> AppResult<Vec<Attachment>> {
         Ok(sqlx::query_as::<_, Attachment>(&format!(
             "SELECT {A_COLS} FROM attachments a WHERE a.status='ready' AND a.purpose IN ('chat_image','chat_file') AND a.created_at < $1 AND NOT EXISTS (SELECT 1 FROM message_attachments ma JOIN messages m ON m.id=ma.message_id WHERE ma.attachment_id=a.id AND m.deleted_at IS NULL) ORDER BY a.created_at ASC LIMIT $2"
+        ))
+        .bind(created_before)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn list_unlinked_ready_aux_attachments(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: i64,
+    ) -> AppResult<Vec<Attachment>> {
+        Ok(sqlx::query_as::<_, Attachment>(&format!(
+            "SELECT {A_COLS} FROM attachments a WHERE a.status='ready' AND a.purpose IN ('avatar','moment_image') AND a.created_at < $1 AND NOT EXISTS (SELECT 1 FROM users u WHERE u.avatar_attachment_id=a.id OR u.avatar_url LIKE '%'||a.id::text||'%') AND NOT EXISTS (SELECT 1 FROM groups g WHERE g.avatar_attachment_id=a.id) AND NOT EXISTS (SELECT 1 FROM moments_media mm WHERE mm.attachment_id=a.id) AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id) ORDER BY a.created_at ASC LIMIT $2"
         ))
         .bind(created_before)
         .bind(limit)

@@ -63,6 +63,13 @@ impl MockS3 {
             .get(Self::key(path_and_query))
             .cloned()
     }
+
+    /// Sorted snapshot of stored object paths (for diagnostics in assertions).
+    pub fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.objects.lock().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    }
 }
 
 async fn mock_s3_handler(
@@ -75,6 +82,21 @@ async fn mock_s3_handler(
     let key = uri.path().to_string();
     match method {
         AxumMethod::PUT => {
+            // S3 CopyObject: PUT to the destination key carrying the signed
+            // `x-amz-copy-source: /bucket/source_key` header.
+            if let Some(source) = headers
+                .get("x-amz-copy-source")
+                .and_then(|v| v.to_str().ok())
+            {
+                let source_obj = store.objects.lock().unwrap().get(source).cloned();
+                return match source_obj {
+                    Some(obj) => {
+                        store.objects.lock().unwrap().insert(key, obj);
+                        (StatusCode::OK, "ok").into_response()
+                    }
+                    None => (StatusCode::NOT_FOUND, "missing").into_response(),
+                };
+            }
             let content_type = headers
                 .get(header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())

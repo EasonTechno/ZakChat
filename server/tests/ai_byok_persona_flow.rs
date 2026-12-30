@@ -7,7 +7,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use zakchat_server::config::Config;
 use zakchat_server::models::message::{MessageContentType, MessageSource};
-use zakchat_server::services::ai::decrypt_api_key;
+use zakchat_server::services::ai::{
+    decrypt_api_key, AiProvider, ChatMessage, LlmRequest, NetworkErrorKind, ResolvedAiConfig,
+};
 use zakchat_server::services::message::{persist_outgoing, OutgoingInput};
 use zakchat_server::workers::{DistillationWorker, ReplyWorker};
 
@@ -1305,4 +1307,310 @@ async fn auto_distill_debounces_coalesces_and_injects_persona_into_reply_prompt(
         "unchanged samples skip re-distillation"
     );
     let _ = contact_uuid;
+}
+
+async fn seed_three_impersonation_samples(
+    app: &TestApp,
+    owner: &TestUser,
+    contact_id: &str,
+) -> String {
+    let (conv, _) = start_direct(app, owner, contact_id).await;
+    for text in ["hello one", "hello two", "hello three"] {
+        let res = impersonate_text(app, owner, contact_id, &conv, text).await;
+        assert_eq!(res.status, StatusCode::CREATED, "{}", res.body);
+    }
+    conv
+}
+
+#[tokio::test]
+async fn distillation_failure_classification_persists_provider_and_readable_message() {
+    let app = test_app().await;
+    let owner = user(&app, "fail_owner_01", "Owner").await;
+    let contact_id = create_virtual(&app, &owner, "Mochi").await;
+    let _conv = seed_three_impersonation_samples(&app, &owner, &contact_id).await;
+    let base = format!("/api/v1/virtual-contacts/{contact_id}");
+    let worker = DistillationWorker::new(app.state.clone());
+
+    // 1) Connection refused (e.g. worker without network egress / dead port):
+    //    network_error + provider/model persisted + readable message (no key).
+    let owner_key = "sk-fail-key-9999";
+    let cfg = configure_byok(
+        &app,
+        &owner.token,
+        "http://127.0.0.1:1",
+        "custom",
+        "mock-model",
+        owner_key,
+    )
+    .await;
+    assert_eq!(cfg.status, StatusCode::OK, "{}", cfg.body);
+    let created = app
+        .post(
+            &format!("{base}/persona/distillations"),
+            Some(&owner.token),
+            Some(json!({"mode": "apply"})),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::ACCEPTED, "{}", created.body);
+    let first_id = created.id().to_string();
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    let failed = app
+        .get(
+            &format!("{base}/persona/distillations/{first_id}"),
+            Some(&owner.token),
+        )
+        .await;
+    assert_eq!(failed.body["status"], "failed", "{}", failed.body);
+    assert_eq!(failed.body["error_code"], "network_error");
+    assert_eq!(failed.body["provider"], "custom");
+    assert_eq!(failed.body["model"], "mock-model");
+    assert_eq!(failed.body["attempt_count"], 1);
+    assert!(failed.body["result_persona"].is_null());
+    let msg = failed.body["error_message"].as_str().unwrap();
+    assert!(msg.contains("network_error"), "{msg}");
+    assert!(msg.contains("无法连接到模型服务"), "{msg}");
+    assert!(msg.contains("网络出口"), "{msg}");
+    assert!(!failed.body.to_string().contains(owner_key));
+
+    // Direct client classification: connection refused -> Network{Connect}.
+    let direct_api_key = format!("u{}-key", "nit");
+    let direct_cfg = ResolvedAiConfig {
+        user_id: Uuid::new_v4(),
+        provider: AiProvider::Custom,
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "m".into(),
+        api_key: direct_api_key.clone(),
+    };
+    let err = app
+        .state
+        .ai
+        .client()
+        .complete(
+            &direct_cfg,
+            &LlmRequest::new(vec![ChatMessage::user("ping")], 8),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "network_error");
+    assert_eq!(err.network_kind(), Some(NetworkErrorKind::Connect));
+    assert!(err.friendly_message().contains("network_error"));
+    assert!(err.friendly_message().contains("连接失败"));
+    assert!(!err.to_string().contains(&direct_api_key));
+
+    // 2) Upstream 401 (OpenCode Go / OpenAI style) -> invalid_api_key, fails
+    //    fast without JSON-mode retry, key never leaked, provider/model persisted.
+    let mock_401 = MockLlm::start(vec![MockLlmResponse::json(
+        401,
+        json!({"error": {"type": "authentication_error", "message": format!("Invalid credential for {owner_key}")}}),
+    )])
+    .await;
+    let cfg2 = configure_byok(
+        &app,
+        &owner.token,
+        &mock_401.base_url,
+        "custom",
+        "mock-model",
+        owner_key,
+    )
+    .await;
+    assert_eq!(cfg2.status, StatusCode::OK, "{}", cfg2.body);
+    let created2 = app
+        .post(
+            &format!("{base}/persona/distillations"),
+            Some(&owner.token),
+            Some(json!({"mode": "apply"})),
+        )
+        .await;
+    assert_eq!(created2.status, StatusCode::ACCEPTED, "{}", created2.body);
+    let second_id = created2.id().to_string();
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    let failed2 = app
+        .get(
+            &format!("{base}/persona/distillations/{second_id}"),
+            Some(&owner.token),
+        )
+        .await;
+    assert_eq!(failed2.body["status"], "failed", "{}", failed2.body);
+    assert_eq!(failed2.body["error_code"], "invalid_api_key");
+    assert_eq!(failed2.body["provider"], "custom");
+    assert_eq!(failed2.body["attempt_count"], 1);
+    let msg2 = failed2.body["error_message"].as_str().unwrap();
+    assert!(msg2.contains("invalid_api_key"), "{msg2}");
+    assert!(msg2.contains("API Key"), "{msg2}");
+    assert!(!failed2.body.to_string().contains(owner_key));
+    assert_eq!(mock_401.requests().len(), 1);
+    assert_eq!(
+        mock_401.requests()[0].header("authorization"),
+        Some(format!("Bearer {owner_key}").as_str())
+    );
+    assert_eq!(
+        mock_401.requests()[0].body["response_format"]["type"],
+        "json_object"
+    );
+
+    // 3) Upstream 400 (non-auth, non-JSON-mode) -> provider_http_400 with upstream summary.
+    let mock_400 = MockLlm::start(vec![MockLlmResponse::json(
+        400,
+        json!({"error": {"type": "invalid_request_error", "message": "model not found"}}),
+    )])
+    .await;
+    let cfg3 = configure_byok(
+        &app,
+        &owner.token,
+        &mock_400.base_url,
+        "custom",
+        "bad-model",
+        owner_key,
+    )
+    .await;
+    assert_eq!(cfg3.status, StatusCode::OK, "{}", cfg3.body);
+    let created3 = app
+        .post(
+            &format!("{base}/persona/distillations"),
+            Some(&owner.token),
+            Some(json!({"mode": "apply"})),
+        )
+        .await;
+    assert_eq!(created3.status, StatusCode::ACCEPTED, "{}", created3.body);
+    let third_id = created3.id().to_string();
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    let failed3 = app
+        .get(
+            &format!("{base}/persona/distillations/{third_id}"),
+            Some(&owner.token),
+        )
+        .await;
+    assert_eq!(failed3.body["status"], "failed", "{}", failed3.body);
+    assert_eq!(failed3.body["error_code"], "provider_http_400");
+    assert_eq!(failed3.body["model"], "bad-model");
+    assert!(failed3.body["error_message"]
+        .as_str()
+        .unwrap()
+        .contains("provider_http_400"));
+    assert!(!failed3.body.to_string().contains(owner_key));
+}
+
+#[tokio::test]
+async fn distillation_timeout_maps_to_network_timeout_and_json_mode_fallback_works() {
+    // Stalling TCP listener: accept, keep the connection open, never respond.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stall listener");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    tokio::spawn(async move {
+                        let _hold = stream;
+                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    });
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let mut config = Config::for_tests();
+    config.ai_request_timeout_ms = 150;
+    let app = build_test_app(
+        config,
+        std::sync::Arc::new(zakchat_server::services::reply::StubReplyEngine),
+    )
+    .await;
+    let owner = user(&app, "timeout_owner_01", "Owner").await;
+    let contact_id = create_virtual(&app, &owner, "Mochi").await;
+    let _conv = seed_three_impersonation_samples(&app, &owner, &contact_id).await;
+    let base = format!("/api/v1/virtual-contacts/{contact_id}");
+    let worker = DistillationWorker::new(app.state.clone());
+
+    // 1) Slow provider -> network_timeout (not generic network_error), bounded latency.
+    let cfg = configure_byok(
+        &app,
+        &owner.token,
+        &format!("http://{addr}"),
+        "custom",
+        "slow-model",
+        "sk-timeout-key-1234",
+    )
+    .await;
+    assert_eq!(cfg.status, StatusCode::OK, "{}", cfg.body);
+    let created = app
+        .post(
+            &format!("{base}/persona/distillations"),
+            Some(&owner.token),
+            Some(json!({"mode": "preview"})),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::ACCEPTED, "{}", created.body);
+    let first_id = created.id().to_string();
+    let started = std::time::Instant::now();
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let failed = app
+        .get(
+            &format!("{base}/persona/distillations/{first_id}"),
+            Some(&owner.token),
+        )
+        .await;
+    assert_eq!(failed.body["status"], "failed", "{}", failed.body);
+    assert_eq!(failed.body["error_code"], "network_timeout");
+    assert!(failed.body["error_message"]
+        .as_str()
+        .unwrap()
+        .contains("network_timeout"));
+    assert_eq!(failed.body["provider"], "custom");
+    assert_eq!(failed.body["model"], "slow-model");
+    assert!(!failed.body.to_string().contains("sk-timeout-key-1234"));
+
+    // 2) Provider rejects `response_format` with HTTP 400 -> client retries once
+    //    without JSON mode and distillation succeeds.
+    let mock = MockLlm::start(vec![
+        MockLlmResponse::json(
+            400,
+            json!({"error": {"message": "response_format is not supported by this model"}}),
+        ),
+        MockLlmResponse::openai_text(&dirty_persona_text("回退成功的人格")),
+    ])
+    .await;
+    let cfg2 = configure_byok(
+        &app,
+        &owner.token,
+        &mock.base_url,
+        "custom",
+        "mock-model",
+        "sk-json-key-1234",
+    )
+    .await;
+    assert_eq!(cfg2.status, StatusCode::OK, "{}", cfg2.body);
+    let created2 = app
+        .post(
+            &format!("{base}/persona/distillations"),
+            Some(&owner.token),
+            Some(json!({"mode": "apply"})),
+        )
+        .await;
+    assert_eq!(created2.status, StatusCode::ACCEPTED, "{}", created2.body);
+    let second_id = created2.id().to_string();
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    let done = app
+        .get(
+            &format!("{base}/persona/distillations/{second_id}"),
+            Some(&owner.token),
+        )
+        .await;
+    assert_eq!(done.body["status"], "succeeded", "{}", done.body);
+    assert_eq!(done.body["persona"]["summary"], "回退成功的人格");
+    assert_eq!(done.body["attempt_count"], 1);
+    assert!(done.body["error_message"].is_null());
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 2, "one JSON-mode attempt + one plain retry");
+    assert_eq!(reqs[0].path, "/v1/chat/completions");
+    assert_eq!(reqs[0].body["response_format"]["type"], "json_object");
+    assert!(reqs[1].body.get("response_format").is_none());
+    assert_eq!(reqs[1].path, "/v1/chat/completions");
+    assert_eq!(
+        reqs[1].header("authorization"),
+        Some("Bearer sk-json-key-1234")
+    );
+    assert!(!reqs[1].all_text().contains("sk-json-key-1234"));
 }

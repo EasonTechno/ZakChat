@@ -18,7 +18,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use zakchat_server::config::Config;
-use zakchat_server::models::attachment::AttachmentStatus;
+use zakchat_server::models::attachment::{Attachment, AttachmentPurpose, AttachmentStatus};
 use zakchat_server::services::reply::StubReplyEngine;
 use zakchat_server::workers::{MediaCleanupWorker, ReplyWorker};
 
@@ -132,7 +132,6 @@ async fn upload_with_meta(
 ) -> (String, String, String) {
     let (id, upload_url, headers) =
         create_upload_slot(app, token, purpose, filename, mime, bytes.len() as i64).await;
-    let key = s3_key(&upload_url);
     put_object_bytes(&upload_url, &headers, bytes).await;
     let complete = app
         .post(
@@ -148,6 +147,17 @@ async fn upload_with_meta(
         complete.body
     );
     let url = complete.body["url"].as_str().unwrap().to_string();
+    // Complete moves the bytes to a new immutable key; return the current
+    // object path so mock-storage assertions track the live object.
+    let row = app
+        .state
+        .repos
+        .attachments
+        .find(Uuid::parse_str(&id).unwrap())
+        .await
+        .expect("find attachment")
+        .expect("attachment row");
+    let key = format!("/{}/{}", row.bucket, row.object_key);
     (id, url, key)
 }
 
@@ -1233,13 +1243,57 @@ async fn moments_avatars_unaffected_and_orphan_cleanup() {
         .await;
     assert_eq!(live_msg.status, StatusCode::CREATED, "{}", live_msg.body);
 
+    // Completed but never-referenced avatar / moment image uploads are also
+    // orphans (not referenced by any user/group avatar or moment media row).
+    let (loose_avatar_id, _loose_avatar_url, loose_avatar_key) = upload_with_meta(
+        &app,
+        &alice.token,
+        "avatar",
+        "loose-avatar.png",
+        "image/png",
+        PNG_HEADER,
+    )
+    .await;
+    let (loose_moment_id, _loose_moment_url, loose_moment_key) = upload_with_meta(
+        &app,
+        &alice.token,
+        "moment_image",
+        "loose-moment.png",
+        "image/png",
+        PNG_HEADER,
+    )
+    .await;
+    // An avatar referenced only through a legacy avatar_url (which embeds the
+    // attachment id in its path) must not be treated as an orphan.
+    let (legacy_avatar_id, _legacy_avatar_url, legacy_avatar_key) = upload_with_meta(
+        &app,
+        &bob.token,
+        "avatar",
+        "legacy-avatar.png",
+        "image/png",
+        PNG_HEADER,
+    )
+    .await;
+    let legacy_url = format!(
+        "https://example.com/u/{}/avatar/{}/legacy.png",
+        bob.id, legacy_avatar_id
+    );
+    let patched_bob = app
+        .patch(
+            "/api/v1/me",
+            Some(&bob.token),
+            json!({"avatar_url": legacy_url}),
+        )
+        .await;
+    assert_eq!(patched_bob.status, StatusCode::OK, "{}", patched_bob.body);
+
     let future = chrono::Utc::now()
         + chrono::Duration::seconds(app.state.config.media_orphan_ttl_secs + 3600);
     let worker = MediaCleanupWorker::new(app.state.clone());
     let cleaned = worker.run_once_at(future).await;
     assert_eq!(
-        cleaned, 2,
-        "expected pending + unlinked ready chat attachments"
+        cleaned, 4,
+        "expected pending + unlinked ready chat + unlinked avatar + unlinked moment image"
     );
     assert_eq!(
         worker.run_once_at(future).await,
@@ -1248,7 +1302,27 @@ async fn moments_avatars_unaffected_and_orphan_cleanup() {
     );
 
     assert!(!mock.contains(&orphan_key), "orphan object must be deleted");
+    assert!(
+        !mock.contains(&loose_avatar_key),
+        "unlinked avatar object must be deleted"
+    );
+    assert!(
+        !mock.contains(&loose_moment_key),
+        "unlinked moment image object must be deleted"
+    );
+    assert!(
+        mock.contains(&legacy_avatar_key),
+        "avatar referenced by legacy avatar_url must remain"
+    );
     assert!(mock.contains(&live_key), "linked live object must remain");
+    for loose_id in [&loose_avatar_id, &loose_moment_id] {
+        assert_eq!(
+            app.get(&format!("/api/v1/media/{loose_id}"), Some(&alice.token))
+                .await
+                .status,
+            StatusCode::NOT_FOUND
+        );
+    }
     assert_eq!(
         app.get(&format!("/api/v1/media/{pending_id}"), Some(&alice.token))
             .await
@@ -1829,4 +1903,376 @@ async fn virtual_contact_ai_and_impersonation_media_revoked_after_recall_delete(
     );
 
     let _ = std::fs::remove_dir_all(&app.state.config.workspace_root);
+}
+
+#[tokio::test]
+async fn complete_uses_immutable_key_and_blocks_post_complete_overwrite() {
+    let (mock_url, mock) = spawn_mock_s3().await;
+    let app =
+        build_test_app_with(app_config(&mock_url), Arc::new(StubReplyEngine), None, None).await;
+    let alice = user(&app, "f1_alice", "Alice").await;
+    let bob = user(&app, "f1_bob", "Bob").await;
+    befriend(&app, &alice, &bob).await;
+    let (conv, _) = start_direct(&app, &alice, &bob.id).await;
+
+    // ---- chat image: complete moves bytes to a server-only immutable key ----
+    let (att_id, upload_url, headers) = create_upload_slot(
+        &app,
+        &alice.token,
+        "chat_image",
+        "small.png",
+        "image/png",
+        PNG_HEADER.len() as i64,
+    )
+    .await;
+    let old_key = s3_key(&upload_url);
+    put_object_bytes(&upload_url, &headers, PNG_HEADER).await;
+    assert!(mock.contains(&old_key));
+    let complete = app
+        .post(
+            &format!("/api/v1/media/uploads/{att_id}/complete"),
+            Some(&alice.token),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(complete.status, StatusCode::OK, "{}", complete.body);
+    let stable_url = complete.body["url"].as_str().unwrap().to_string();
+    let row = app
+        .state
+        .repos
+        .attachments
+        .find(Uuid::parse_str(&att_id).unwrap())
+        .await
+        .unwrap()
+        .expect("attachment row");
+    let final_key = format!("/{}/{}", row.bucket, row.object_key);
+    assert_eq!(row.status, AttachmentStatus::Ready);
+    assert_ne!(final_key, old_key);
+    assert!(
+        row.object_key.contains("/final/"),
+        "final key must be server-only: {}",
+        row.object_key
+    );
+    assert!(
+        !mock.contains(&old_key),
+        "temporary presigned key must be deleted after complete"
+    );
+    let stored = mock.get(&final_key).expect("final object exists");
+    assert_eq!(stored.bytes, PNG_HEADER);
+    assert_eq!(stored.content_type, "image/png");
+
+    // The presigned PUT URL is still accepted by object storage, but it only
+    // targets the unreferenced temporary key and cannot touch the final key.
+    let mut inflated = vec![0x89u8, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+    inflated.resize(4096, 0x41);
+    put_object_bytes(&upload_url, &headers, &inflated).await;
+    assert!(
+        mock.contains(&old_key),
+        "overwrite attempt only lands on the unreferenced temporary key"
+    );
+    let final_after = mock.get(&final_key).expect("final object still exists");
+    assert_eq!(final_after.bytes, PNG_HEADER);
+
+    // Stable URL / Bearer / HEAD all keep serving the original validated bytes.
+    let path = path_and_query(&stable_url);
+    let (status, resp_headers, bytes) =
+        raw_request(&app, Method::GET, path, None, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        bytes, PNG_HEADER,
+        "post-complete overwrite must not be served"
+    );
+    assert_eq!(
+        resp_headers
+            .get(header::CONTENT_LENGTH)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        PNG_HEADER.len().to_string()
+    );
+    assert_eq!(resp_headers.get(header::CONTENT_TYPE).unwrap(), "image/png");
+    assert_eq!(
+        resp_headers.get(header::ETAG).unwrap().to_str().unwrap(),
+        format!("\"{att_id}\"")
+    );
+    let (status, _, bytes) = raw_request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/media/{att_id}/content"),
+        Some(&alice.token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, PNG_HEADER);
+    let (status, head_headers, _) = raw_request(&app, Method::HEAD, path, None, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        head_headers
+            .get(header::CONTENT_LENGTH)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        PNG_HEADER.len().to_string()
+    );
+
+    // Recall revokes the attachment and deletes the final object; the old
+    // presigned URL can still write only to the dead temporary key.
+    let msg = app
+        .post(
+            &format!("/api/v1/conversations/{conv}/messages"),
+            Some(&alice.token),
+            Some(json!({
+                "client_msg_id": Uuid::new_v4().to_string(),
+                "content_type": "image",
+                "attachment_ids": [att_id]
+            })),
+        )
+        .await;
+    assert_eq!(msg.status, StatusCode::CREATED, "{}", msg.body);
+    let recalled = app
+        .delete(
+            &format!("/api/v1/conversations/{conv}/messages/{}", msg.id()),
+            Some(&alice.token),
+        )
+        .await;
+    assert_eq!(recalled.status, StatusCode::OK, "{}", recalled.body);
+    assert!(
+        !mock.contains(&final_key),
+        "recalled final object must be deleted"
+    );
+    put_object_bytes(&upload_url, &headers, &inflated).await;
+    assert!(
+        mock.contains(&old_key),
+        "old presign can only recreate the dead temporary key"
+    );
+    assert!(!mock.contains(&final_key));
+    assert_eq!(
+        media_status(&app, path, None).await,
+        StatusCode::NOT_FOUND,
+        "recalled stable URL must stay 404 after re-PUT to old presign"
+    );
+    assert_eq!(
+        media_status(
+            &app,
+            &format!("/api/v1/media/{att_id}/content"),
+            Some(&alice.token)
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+
+    // ---- direct delete: same immutability guarantee ----
+    let (del_id, del_upload_url, del_headers) = create_upload_slot(
+        &app,
+        &alice.token,
+        "chat_image",
+        "delete-me.png",
+        "image/png",
+        PNG_HEADER.len() as i64,
+    )
+    .await;
+    put_object_bytes(&del_upload_url, &del_headers, PNG_HEADER).await;
+    let del_complete = app
+        .post(
+            &format!("/api/v1/media/uploads/{del_id}/complete"),
+            Some(&alice.token),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(del_complete.status, StatusCode::OK, "{}", del_complete.body);
+    let del_url = del_complete.body["url"].as_str().unwrap().to_string();
+    let del_row = app
+        .state
+        .repos
+        .attachments
+        .find(Uuid::parse_str(&del_id).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let del_final_key = format!("/{}/{}", del_row.bucket, del_row.object_key);
+    assert!(mock.contains(&del_final_key));
+    let deleted = app
+        .delete(&format!("/api/v1/media/{del_id}"), Some(&alice.token))
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert!(!mock.contains(&del_final_key));
+    put_object_bytes(&del_upload_url, &del_headers, &inflated).await;
+    assert_eq!(
+        media_status(&app, path_and_query(&del_url), None).await,
+        StatusCode::NOT_FOUND,
+        "deleted attachment must not become readable via old presign"
+    );
+    assert!(!mock.contains(&del_final_key));
+}
+
+#[tokio::test]
+async fn complete_rejections_delete_temp_and_copied_objects() {
+    let (mock_url, mock) = spawn_mock_s3().await;
+    let mut cfg = app_config(&mock_url);
+    cfg.media_orphan_ttl_secs = 1;
+    let app = build_test_app_with(cfg, Arc::new(StubReplyEngine), None, None).await;
+    let alice = user(&app, "f2_alice", "Alice").await;
+    let alice_uuid = Uuid::parse_str(&alice.id).unwrap();
+
+    // Invalid copy (size mismatch) is rejected and both the copied final key
+    // and the temporary uploaded object are deleted.
+    let (bad_id, bad_url, bad_headers) = create_upload_slot(
+        &app,
+        &alice.token,
+        "chat_image",
+        "bad.png",
+        "image/png",
+        PNG_HEADER.len() as i64,
+    )
+    .await;
+    let mut inflated = vec![0x89u8, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+    inflated.resize(4096, 0x41);
+    put_object_bytes(&bad_url, &bad_headers, &inflated).await;
+    let bad_complete = app
+        .post(
+            &format!("/api/v1/media/uploads/{bad_id}/complete"),
+            Some(&alice.token),
+            Some(json!({})),
+        )
+        .await;
+    assert_error(
+        &bad_complete,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation_error",
+    );
+    assert_eq!(bad_complete.body["error"]["details"]["field"], "size_bytes");
+    assert!(
+        mock.is_empty(),
+        "invalid copy and temp object must be deleted: {:?}",
+        mock.keys()
+    );
+    let bad_row = app
+        .state
+        .repos
+        .attachments
+        .find(Uuid::parse_str(&bad_id).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bad_row.status, AttachmentStatus::Deleted);
+
+    // Expired pending upload: completion is refused and the already-uploaded
+    // object is removed (F2).
+    let (exp_id, exp_url, exp_headers) = create_upload_slot(
+        &app,
+        &alice.token,
+        "chat_image",
+        "expired.png",
+        "image/png",
+        PNG_HEADER.len() as i64,
+    )
+    .await;
+    let exp_key = s3_key(&exp_url);
+    put_object_bytes(&exp_url, &exp_headers, PNG_HEADER).await;
+    assert!(mock.contains(&exp_key));
+    tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+    let exp_complete = app
+        .post(
+            &format!("/api/v1/media/uploads/{exp_id}/complete"),
+            Some(&alice.token),
+            Some(json!({})),
+        )
+        .await;
+    assert_error(
+        &exp_complete,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation_error",
+    );
+    assert_eq!(
+        exp_complete.body["error"]["details"]["field"],
+        "attachment_id"
+    );
+    assert!(
+        !mock.contains(&exp_key),
+        "expired pending object must be deleted"
+    );
+    assert!(
+        mock.is_empty(),
+        "no orphan objects after expired completion: {:?}",
+        mock.keys()
+    );
+    let exp_row = app
+        .state
+        .repos
+        .attachments
+        .find(Uuid::parse_str(&exp_id).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(exp_row.status, AttachmentStatus::Deleted);
+
+    // Policy recheck failure also removes an already-uploaded object (F2).
+    let policy_id = Uuid::new_v4();
+    let policy_key = format!("u/{alice_uuid}/chat_image/{policy_id}/policy.svg");
+    let bucket = app.state.config.s3.bucket.clone();
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+    app.state
+        .repos
+        .attachments
+        .create(Attachment {
+            id: policy_id,
+            uploader_id: alice_uuid,
+            purpose: AttachmentPurpose::ChatImage,
+            bucket: bucket.clone(),
+            object_key: policy_key.clone(),
+            original_filename: "policy.svg".into(),
+            mime_type: "image/svg+xml".into(),
+            size_bytes: svg.len() as i64,
+            width: None,
+            height: None,
+            sha256: None,
+            status: AttachmentStatus::Pending,
+            created_at: chrono::Utc::now(),
+            completed_at: None,
+            deleted_at: None,
+        })
+        .await
+        .unwrap();
+    let presigned = zakchat_server::storage::ObjectStorage::presign_put(
+        app.state.storage.as_ref(),
+        &bucket,
+        &policy_key,
+        300,
+    )
+    .unwrap();
+    put_object_bytes(
+        &presigned.url,
+        &[json!({"name": "Content-Type", "value": "image/svg+xml"})],
+        svg,
+    )
+    .await;
+    let policy_mock_key = format!("/{}/{}", bucket, policy_key);
+    assert!(mock.contains(&policy_mock_key));
+    let policy_complete = app
+        .post(
+            &format!("/api/v1/media/uploads/{policy_id}/complete"),
+            Some(&alice.token),
+            Some(json!({})),
+        )
+        .await;
+    assert_error(
+        &policy_complete,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation_error",
+    );
+    assert_eq!(
+        policy_complete.body["error"]["details"]["field"],
+        "mime_type"
+    );
+    assert!(
+        !mock.contains(&policy_mock_key),
+        "policy-rejected object must be deleted"
+    );
+    assert!(
+        mock.is_empty(),
+        "no orphan objects after policy rejection: {:?}",
+        mock.keys()
+    );
 }

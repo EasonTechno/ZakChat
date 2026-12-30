@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::models::ai::UserAiSetting;
-use crate::models::attachment::Attachment;
+use crate::models::attachment::{Attachment, CompleteAttachmentParams};
 use crate::models::conversation::{Conversation, ConversationMember, ConversationType};
 use crate::models::email_code::{EmailCode, EmailCodePurpose};
 use crate::models::friend::{Friendship, FriendshipStatus};
@@ -1281,29 +1281,20 @@ impl AttachmentRepo for MemoryAttachmentRepo {
                 .collect())
         })
     }
-    async fn complete(
-        &self,
-        id: Uuid,
-        uploader_id: Uuid,
-        width: Option<i32>,
-        height: Option<i32>,
-        sha256: Option<String>,
-        now: DateTime<Utc>,
-    ) -> AppResult<Option<Attachment>> {
+    async fn complete(&self, params: CompleteAttachmentParams) -> AppResult<Option<Attachment>> {
         self.0.with(|db| {
             let pending = crate::models::attachment::AttachmentStatus::Pending;
-            let Some(a) = db
-                .attachments
-                .iter_mut()
-                .find(|a| a.id == id && a.uploader_id == uploader_id && a.status == pending)
-            else {
+            let Some(a) = db.attachments.iter_mut().find(|a| {
+                a.id == params.id && a.uploader_id == params.uploader_id && a.status == pending
+            }) else {
                 return Ok(None);
             };
             a.status = crate::models::attachment::AttachmentStatus::Ready;
-            a.width = width.or(a.width);
-            a.height = height.or(a.height);
-            a.sha256 = sha256.or_else(|| a.sha256.clone());
-            a.completed_at = Some(now);
+            a.object_key = params.object_key;
+            a.width = params.width.or(a.width);
+            a.height = params.height.or(a.height);
+            a.sha256 = params.sha256.or_else(|| a.sha256.clone());
+            a.completed_at = Some(params.now);
             Ok(Some(a.clone()))
         })
     }
@@ -1437,6 +1428,47 @@ impl AttachmentRepo for MemoryAttachmentRepo {
                                     .iter()
                                     .any(|m| m.id == *mid && m.deleted_at.is_none())
                         })
+                })
+                .cloned()
+                .collect();
+            items.sort_by_key(|a| a.created_at);
+            items.truncate(limit.max(0) as usize);
+            Ok(items)
+        })
+    }
+
+    async fn list_unlinked_ready_aux_attachments(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: i64,
+    ) -> AppResult<Vec<Attachment>> {
+        self.0.with(|db| {
+            use crate::models::attachment::{AttachmentPurpose, AttachmentStatus};
+            let mut items: Vec<Attachment> = db
+                .attachments
+                .iter()
+                .filter(|a| {
+                    a.status == AttachmentStatus::Ready
+                        && matches!(
+                            a.purpose,
+                            AttachmentPurpose::Avatar | AttachmentPurpose::MomentImage
+                        )
+                        && a.created_at < created_before
+                        && !db.moments_media.iter().any(|mm| mm.attachment_id == a.id)
+                        && !db
+                            .message_attachments
+                            .iter()
+                            .any(|(_, aid, _)| *aid == a.id)
+                        && !db.users.iter().any(|u| {
+                            u.avatar_attachment_id == Some(a.id)
+                                || u.avatar_url
+                                    .as_deref()
+                                    .is_some_and(|url| url.contains(&a.id.to_string()))
+                        })
+                        && !db
+                            .groups
+                            .iter()
+                            .any(|g| g.avatar_attachment_id == Some(a.id))
                 })
                 .cloned()
                 .collect();

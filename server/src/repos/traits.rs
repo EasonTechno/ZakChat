@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::error::AppResult;
 use crate::models::ai::UserAiSetting;
-use crate::models::attachment::Attachment;
+use crate::models::attachment::{Attachment, CompleteAttachmentParams};
 use crate::models::conversation::{Conversation, ConversationMember};
 use crate::models::email_code::{EmailCode, EmailCodePurpose};
 use crate::models::friend::Friendship;
@@ -334,15 +334,7 @@ pub trait AttachmentRepo: Send + Sync {
     async fn find(&self, id: Uuid) -> AppResult<Option<Attachment>>;
     async fn find_many(&self, ids: &[Uuid]) -> AppResult<Vec<Attachment>>;
     async fn list_by_uploader(&self, uploader_id: Uuid) -> AppResult<Vec<Attachment>>;
-    async fn complete(
-        &self,
-        id: Uuid,
-        uploader_id: Uuid,
-        width: Option<i32>,
-        height: Option<i32>,
-        sha256: Option<String>,
-        now: DateTime<Utc>,
-    ) -> AppResult<Option<Attachment>>;
+    async fn complete(&self, params: CompleteAttachmentParams) -> AppResult<Option<Attachment>>;
     async fn mark_deleted(&self, id: Uuid, now: DateTime<Utc>) -> AppResult<Option<Attachment>>;
     async fn is_linked(&self, id: Uuid) -> AppResult<bool>;
     /// Whether `user_id` may read this attachment's bytes through the media
@@ -364,6 +356,14 @@ pub trait AttachmentRepo: Send + Sync {
     /// Ready `chat_image`/`chat_file` attachments created before
     /// `created_before` that are not linked to any live (non-deleted) message.
     async fn list_unlinked_ready_message_attachments(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: i64,
+    ) -> AppResult<Vec<Attachment>>;
+    /// Ready `avatar`/`moment_image` attachments created before
+    /// `created_before` that are not referenced by any user/group avatar or
+    /// any moment media row (never-linked uploads eligible for slow cleanup).
+    async fn list_unlinked_ready_aux_attachments(
         &self,
         created_before: DateTime<Utc>,
         limit: i64,

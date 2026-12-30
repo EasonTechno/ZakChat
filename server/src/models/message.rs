@@ -40,6 +40,10 @@ pub struct Message {
     pub content: Option<String>,
     pub reply_to_message_id: Option<Uuid>,
     pub mention_user_ids: Vec<Uuid>,
+    /// `@全体成员`: true only for eligible group owner/admin messages (never
+    /// system/impersonation/AI). Unlike explicit mentions, it is not part of
+    /// `mention_user_ids` and does not trigger virtual contacts directly.
+    pub mention_all: bool,
     pub meta: serde_json::Value,
     pub edited_at: Option<DateTime<Utc>>,
     pub deleted_at: Option<DateTime<Utc>>,
@@ -58,6 +62,10 @@ pub struct MessageView {
     pub seq: i64,
     pub client_msg_id: Uuid,
     pub sender: Option<UserSummary>,
+    /// Live group nickname of the sender (`group_members.group_nickname`) for
+    /// group messages; `None` for direct messages, system messages and
+    /// senders without a group nickname.
+    pub sender_group_nickname: Option<String>,
     pub sender_id: Option<Uuid>,
     pub source: MessageSource,
     pub actor_id: Option<Uuid>,
@@ -66,6 +74,7 @@ pub struct MessageView {
     pub attachments: Vec<MessageAttachmentView>,
     pub reply_to_message_id: Option<Uuid>,
     pub mentions: Vec<Uuid>,
+    pub mention_all: bool,
     pub meta: serde_json::Value,
     pub edited_at: Option<DateTime<Utc>>,
     pub deleted: bool,
@@ -93,6 +102,9 @@ pub struct SendMessageRequest {
     pub reply_to_message_id: Option<Uuid>,
     #[serde(default)]
     pub mentions: Vec<Uuid>,
+    /// `@全体成员` (group conversations only; owner/admin only).
+    #[serde(default)]
+    pub mention_all: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

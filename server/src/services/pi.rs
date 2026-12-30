@@ -553,6 +553,7 @@ mod tests {
             content: Some("hi".into()),
             reply_to_message_id: None,
             mention_user_ids: vec![],
+            mention_all: false,
             meta: serde_json::json!({}),
             edited_at: None,
             deleted_at: None,

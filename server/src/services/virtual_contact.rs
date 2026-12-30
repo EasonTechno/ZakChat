@@ -247,6 +247,7 @@ pub async fn create_virtual_contact(
         is_virtual: true,
         owner_id: Some(caller.id),
         is_elite: false,
+        token_version: 0,
         last_active_at: None,
         created_at: now,
         updated_at: now,
@@ -772,6 +773,12 @@ pub async fn impersonate(
 ) -> AppResult<(crate::models::message::MessageView, bool)> {
     let (contact_user, _vc) = owner_guard(state, caller, contact_id).await?;
     ensure_not_deleted(&contact_user)?;
+    if req.mention_all {
+        return Err(AppError::forbidden(
+            "mention_all_forbidden",
+            "该账号不可使用 @全体成员",
+        ));
+    }
     if !matches!(
         req.content_type,
         MessageContentType::Text | MessageContentType::Image | MessageContentType::File
@@ -789,6 +796,20 @@ pub async fn impersonate(
     else {
         return Err(AppError::not_found());
     };
+    if conversation.conversation_type == crate::models::conversation::ConversationType::Group {
+        if let Some(gid) = conversation.group_id {
+            if state
+                .repos
+                .groups
+                .find_group(gid)
+                .await?
+                .map(|g| g.deleted_at.is_some())
+                .unwrap_or(true)
+            {
+                return Err(AppError::forbidden("group_dissolved", "群已解散"));
+            }
+        }
+    }
     // Impersonation is allowed in any conversation the virtual contact itself
     // belongs to (POV), including direct chats between the contact and a friend
     // where the owner is not a conversation member.
@@ -887,6 +908,7 @@ pub async fn impersonate(
         attachment_ids: req.attachment_ids,
         reply_to_message_id: req.reply_to_message_id,
         mentions: vec![],
+        mention_all: false,
         meta: serde_json::json!({"impersonated_by": caller.id}),
         now,
     };

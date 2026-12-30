@@ -42,6 +42,7 @@ pub struct OutgoingInput {
     pub attachment_ids: Vec<Uuid>,
     pub reply_to_message_id: Option<Uuid>,
     pub mentions: Vec<Uuid>,
+    pub mention_all: bool,
     pub meta: Value,
     pub now: DateTime<Utc>,
 }
@@ -83,10 +84,28 @@ pub async fn build_message_views(
             .or_default()
             .push(attachment_view(state, &att));
     }
+    let mut group_nick_cache: HashMap<(Uuid, Uuid), Option<String>> = HashMap::new();
     let mut views = Vec::with_capacity(messages.len());
     for m in messages {
         let deleted = m.deleted_at.is_some();
         let sender = m.sender_id.and_then(|id| summaries.get(&id).cloned());
+        let sender_group_nickname = match (m.group_id, m.sender_id) {
+            (Some(gid), Some(sid)) => {
+                if let Some(cached) = group_nick_cache.get(&(gid, sid)) {
+                    cached.clone()
+                } else {
+                    let nick = state
+                        .repos
+                        .groups
+                        .find_member(gid, sid)
+                        .await?
+                        .and_then(|gm| gm.group_nickname);
+                    group_nick_cache.insert((gid, sid), nick.clone());
+                    nick
+                }
+            }
+            _ => None,
+        };
         views.push(MessageView {
             id: m.id,
             conversation_id: m.conversation_id,
@@ -94,6 +113,7 @@ pub async fn build_message_views(
             seq: m.seq,
             client_msg_id: m.client_msg_id,
             sender,
+            sender_group_nickname,
             sender_id: m.sender_id,
             source: m.source,
             actor_id: m.actor_id,
@@ -110,6 +130,7 @@ pub async fn build_message_views(
             } else {
                 m.mention_user_ids.clone()
             },
+            mention_all: if deleted { false } else { m.mention_all },
             meta: if deleted {
                 serde_json::json!({})
             } else {
@@ -169,6 +190,41 @@ async fn ensure_outgoing_not_muted(state: &AppState, input: &OutgoingInput) -> A
     Ok(())
 }
 
+/// `@全体成员` policy: only group owner/admin `user` messages may set it.
+/// Direct conversations → 422; impersonation/AI/virtual identities → 403.
+async fn ensure_mention_all_allowed(state: &AppState, input: &OutgoingInput) -> AppResult<()> {
+    if !input.mention_all {
+        return Ok(());
+    }
+    if input.source != MessageSource::User {
+        return Err(AppError::forbidden(
+            "mention_all_forbidden",
+            "该账号不可使用 @全体成员",
+        ));
+    }
+    if input.conversation.conversation_type != ConversationType::Group {
+        return Err(AppError::validation("mention_all", "仅群聊支持 @全体成员"));
+    }
+    let Some(group_id) = input.conversation.group_id else {
+        return Err(AppError::validation("mention_all", "仅群聊支持 @全体成员"));
+    };
+    let member = state
+        .repos
+        .groups
+        .find_member(group_id, input.sender_id)
+        .await?;
+    let Some(member) = member.filter(|m| m.left_at.is_none()) else {
+        return Err(AppError::forbidden("not_group_member", "不是该群成员"));
+    };
+    if !member.role.is_manager() {
+        return Err(AppError::forbidden(
+            "mention_all_forbidden",
+            "只有群主或管理员可以使用 @全体成员",
+        ));
+    }
+    Ok(())
+}
+
 async fn validate_message_body(
     state: &AppState,
     input: &OutgoingInput,
@@ -178,6 +234,9 @@ async fn validate_message_body(
             "content_type",
             "不能通过该接口发送 system 消息",
         ));
+    }
+    if input.mention_all && input.conversation.conversation_type != ConversationType::Group {
+        return Err(AppError::validation("mention_all", "仅群聊支持 @全体成员"));
     }
     let attachments_empty = input.attachment_ids.is_empty();
     let mut attachment_rows: Vec<Attachment> = Vec::new();
@@ -308,6 +367,7 @@ pub async fn persist_outgoing(
         let recipients = input.active_members.iter().map(|m| m.user_id).collect();
         return Ok((existing, view, false, recipients));
     }
+    ensure_mention_all_allowed(state, &input).await?;
     ensure_outgoing_not_muted(state, &input).await?;
     let (content, attachments, mentions) = validate_message_body(state, &input).await?;
     let message = Message {
@@ -323,6 +383,7 @@ pub async fn persist_outgoing(
         content,
         reply_to_message_id: input.reply_to_message_id,
         mention_user_ids: mentions,
+        mention_all: input.mention_all,
         meta: input.meta,
         edited_at: None,
         deleted_at: None,
@@ -499,15 +560,31 @@ pub async fn send_message(
     else {
         return Err(AppError::not_found());
     };
-    let Some(member) = state
+    let member = state
         .repos
         .conversations
         .find_member(conversation_id, caller.id)
-        .await?
-    else {
+        .await?;
+    let Some(member) = member else {
         return Err(AppError::forbidden("not_in_conversation", "不是该会话成员"));
     };
     if member.left_at.is_some() {
+        // Dissolved group history stays readable for former members; sending
+        // still reports `group_dissolved` (contract) instead of not_in_conversation.
+        if conversation.conversation_type == ConversationType::Group {
+            if let Some(gid) = conversation.group_id {
+                if state
+                    .repos
+                    .groups
+                    .find_group(gid)
+                    .await?
+                    .map(|g| g.deleted_at.is_some())
+                    .unwrap_or(false)
+                {
+                    return Err(AppError::forbidden("group_dissolved", "群已解散"));
+                }
+            }
+        }
         return Err(AppError::forbidden("not_in_conversation", "不是该会话成员"));
     }
     let active_members = state
@@ -589,6 +666,7 @@ pub async fn send_message(
         attachment_ids: req.attachment_ids,
         reply_to_message_id: req.reply_to_message_id,
         mentions: req.mentions,
+        mention_all: req.mention_all,
         meta: serde_json::json!({}),
         now,
     };
@@ -633,7 +711,20 @@ pub async fn list_messages(
         return Err(AppError::forbidden("not_in_conversation", "不是该会话成员"));
     };
     if member.left_at.is_some() {
-        return Err(AppError::forbidden("not_in_conversation", "不是该会话成员"));
+        let dissolved = conversation.conversation_type == ConversationType::Group
+            && match conversation.group_id {
+                Some(gid) => state
+                    .repos
+                    .groups
+                    .find_group(gid)
+                    .await?
+                    .map(|g| g.deleted_at.is_some())
+                    .unwrap_or(false),
+                None => false,
+            };
+        if !dissolved {
+            return Err(AppError::forbidden("not_in_conversation", "不是该会话成员"));
+        }
     }
     let limit = crate::validation::normalize_limit(query.limit, 50, 100)?;
     if let (Some(before), Some(after)) = (query.before_seq, query.after_seq) {
@@ -706,7 +797,7 @@ pub async fn get_message(
     conversation_id: Uuid,
     message_id: Uuid,
 ) -> AppResult<MessageView> {
-    let Some(_conv) = state
+    let Some(conv) = state
         .repos
         .conversations
         .find_conversation(conversation_id)
@@ -723,7 +814,20 @@ pub async fn get_message(
         return Err(AppError::forbidden("not_in_conversation", "不是该会话成员"));
     };
     if member.left_at.is_some() {
-        return Err(AppError::forbidden("not_in_conversation", "不是该会话成员"));
+        let dissolved = conv.conversation_type == ConversationType::Group
+            && match conv.group_id {
+                Some(gid) => state
+                    .repos
+                    .groups
+                    .find_group(gid)
+                    .await?
+                    .map(|g| g.deleted_at.is_some())
+                    .unwrap_or(false),
+                None => false,
+            };
+        if !dissolved {
+            return Err(AppError::forbidden("not_in_conversation", "不是该会话成员"));
+        }
     }
     let message = state
         .repos
@@ -766,7 +870,7 @@ pub async fn recall_message(
     conversation_id: Uuid,
     message_id: Uuid,
 ) -> AppResult<MessageView> {
-    let Some(_conv) = state
+    let Some(conv) = state
         .repos
         .conversations
         .find_conversation(conversation_id)
@@ -774,6 +878,20 @@ pub async fn recall_message(
     else {
         return Err(AppError::not_found());
     };
+    if conv.conversation_type == ConversationType::Group {
+        if let Some(gid) = conv.group_id {
+            if state
+                .repos
+                .groups
+                .find_group(gid)
+                .await?
+                .map(|g| g.deleted_at.is_some())
+                .unwrap_or(false)
+            {
+                return Err(AppError::forbidden("group_dissolved", "群已解散"));
+            }
+        }
+    }
     let member_active = match state
         .repos
         .conversations
@@ -847,6 +965,20 @@ pub async fn delete_message(
     else {
         return Err(AppError::not_found());
     };
+    if conversation.conversation_type == ConversationType::Group {
+        if let Some(gid) = conversation.group_id {
+            if state
+                .repos
+                .groups
+                .find_group(gid)
+                .await?
+                .map(|g| g.deleted_at.is_some())
+                .unwrap_or(false)
+            {
+                return Err(AppError::forbidden("group_dissolved", "群已解散"));
+            }
+        }
+    }
     let member_active = match state
         .repos
         .conversations

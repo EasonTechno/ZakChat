@@ -1,12 +1,21 @@
 openapi: 3.1.0
 info:
   title: ZakChat API
-  version: 0.1.8
+  version: 0.1.10
   description: |
     ZakChat REST 契约（P0）。字段名、枚举值、错误码与 `docs/spec.md`、`docs/data-model.md`、`docs/architecture.md` 保持一致。
 
     ## 约定
     - 认证：`Authorization: Bearer <access_token>`（JWT，15 分钟）。刷新令牌通过 `POST /api/v1/auth/refresh` 轮换。
+    - **0.1.10 WP-1（群运营 / 账号安全 / 契约补齐）**：
+      - 群主转让在同一事务内先降级原 owner 再提升新 owner（不再触发 `group_members_one_owner_idx` 500）；并发转让仅一个成功（其余 409 `owner_changed` 或 403 `forbidden`）。
+      - `mention_all`（`@全体成员`）：`SendMessageRequest` / `ImpersonateRequest` 新增 `mention_all: bool=false`；仅群聊且发送者为 active owner/admin 的 `user` 消息可用；普通成员 403 `mention_all_forbidden`；虚拟联系人/代发/AI 一律 403 `mention_all_forbidden`；direct 会话 422；不受 `MENTIONS_MAX=20` 约束且不进入 `mention_user_ids`，不触发 `group_reply_mode=mention_only` 的虚拟联系人；`MessageView.mention_all`（撤回/删除后 false）、`LastMessagePreview.mention_all` 同步返回。
+      - 全员禁言 `mute_all`：`PATCH /groups/{group_id}` 支持 `mute_all: bool` 与 `mute_all_until`（可空时间；null/过去时间关闭）；`POST /groups/{group_id}/mute-all` 等价便捷入口；`GroupView` 返回有效 `mute_all` 与 `mute_all_until`；生效期间普通成员（含新入群成员、虚拟联系人）发送/代发/AI 回复按 403 `muted`（`message="全员禁言中"`）或 trigger skipped(muted) 拦截，群主/管理员豁免；`conversation.can_send` 与 `GroupMember.is_muted` 反映该状态。
+      - 群系统消息全事件：`messages(source=system, content_type=system, meta.event)`，中性文案（无专属称谓）：`group_created` / `group_member_joined` / `group_member_left` / `group_member_removed` / `group_name_changed` / `group_avatar_changed` / `group_announcement_changed` / `group_admin_set` / `group_admin_unset` / `group_member_muted` / `group_member_unmuted` / `group_owner_transferred` / `group_mute_all_enabled` / `group_mute_all_disabled` / `group_welcome` / `group_dissolved`。
+      - 群公告已读：`GET /groups/{group_id}/announcements`（历史列表，含每版本已读/未读计数）、`POST .../announcements/{announcement_id}/ack`（幂等）、`GET .../announcements/{announcement_id}/acks`（owner/admin 看成员已读明细）；`GroupView` 增加 `announcement_id` / `announcement_updated_at` / `announcement_acked`。
+      - 群号/搜索/加群：`groups` 新增唯一 9 位 `group_no`、`join_mode`（`invite_only|approval|open`）、`searchable`（视图 `is_public` 同值）与 `welcome`；`GET /groups/search?q=` 仅命中 `searchable=true` 且未解散的群；`POST /groups/{group_id}/join`（open 直接入群 201；approval 创建 pending 201；已入群/已有 pending 幂等 200）；`GET /groups/{group_id}/join-requests?status=pending|approved|rejected|all`、`POST .../join-requests/{request_id}/approve|reject`（owner/admin）；入群成功（拉人/审批通过/open 加群）写 `group_member_joined` 与 `group_welcome`（若配置欢迎语，`source=system` 不冒充成员）。
+      - 账号安全：`GET /me/devices`（设备名/IP/UA/最近活跃/session id/当前设备/是否有效）；`DELETE /me/devices/{id}` 支持 device_id 或 session_id，吊销该设备全部 refresh sessions 并踢下线（access 立即失效）；`DELETE /me/account` 软删墓碑 + 吊销全部 refresh sessions/设备（旧 access 立即 401 `token_revoked`；后续登录 403 `account_disabled`；OD-10 30 天物理清理为后续任务占位）；改密/重置密码、注销均递增 `users.token_version`，旧 access（含 15min 内）立即 401 `token_revoked`。
+      - 消息撤回/删除后媒体不可读：见媒体章节（token/Bearer/HEAD/ETag 全部 404）。
     - 错误统一结构 `ErrorEnvelope`：`{"error":{"code":"...","message":"...","details":{},"request_id":"..."}}`；HTTP 状态见各响应，`error.code` 为稳定契约值。
     - **虚拟联系人控制面与 POV**（编辑/删除/策略/代发/记忆/蒸馏/Runs/沙箱、好友申请审批、POV 好友/会话/申请、`POST /virtual-contacts` 外的所有 `/virtual-contacts/{contact_id}/…`）仅创建者（owner）可访问；其他已登录用户一律返回 **403 `not_virtual_owner`**（响应体示例见 `components/responses/NotVirtualOwner`）。创建虚拟联系人本身对所有已登录用户开放（0.1.2 起不再需要 Elite）。
     - 虚拟联系人账号不可登录：`POST /auth/login` 命中虚拟账号返回 403 `virtual_login_forbidden`；`/auth/refresh` 同理拒绝。
@@ -480,6 +489,36 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '422': {$ref: '#/components/responses/ValidationError'}
         '429': {$ref: '#/components/responses/RateLimited'}
+  /api/v1/me/devices:
+    get:
+      tags: [Me]
+      operationId: listMyDevices
+      summary: 登录设备/会话列表（当前设备、设备名、IP/UA、最近活跃、session id）
+      parameters:
+        - name: include_revoked
+          in: query
+          schema: {type: boolean, default: false}
+          description: true 时同时返回已吊销设备（`is_active=false`）
+      responses:
+        '200':
+          description: 设备会话列表（当前设备排首位）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeviceSessionListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/me/account:
+    delete:
+      tags: [Me]
+      operationId: deleteMyAccount
+      summary: 注销账号（软删墓碑；吊销全部会话/设备；旧 access 立即失效）
+      description: |
+        软删 `users.deleted_at` 并递增 `users.token_version`、吊销全部 refresh sessions 与设备（sidecar 踢下线）。
+        旧 access token 立即返回 401 `token_revoked`；后续登录/刷新被拒绝（403 `account_disabled` / 401 `refresh_token_invalid`）；
+        同一 username/email 重新注册返回 409。按 OD-10 墓碑保留 30 天后再物理清理（清理任务为后续占位）。
+      responses:
+        '204':
+          description: 已注销
+        '401': {$ref: '#/components/responses/Unauthorized'}
   /api/v1/me/devices/{device_id}:
     put:
       tags: [Me]
@@ -503,7 +542,8 @@ paths:
     delete:
       tags: [Me]
       operationId: deleteDevice
-      summary: 移除设备（吊销会话并踢下线）
+      summary: 移除设备/踢设备（吊销会话与设备并踢下线；access 立即失效）
+      description: '路径参数接受 `device_id`，也兼容 `GET /me/devices` 返回的 `session_id`（UUID）。吊销该设备全部 refresh sessions 与设备行。'
       parameters:
         - {$ref: '#/components/parameters/DeviceIdPath'}
       responses:
@@ -1085,6 +1125,27 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/GroupListResponse'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/groups/search:
+    get:
+      tags: [Groups]
+      operationId: searchGroups
+      summary: 搜索可公开发现的群（群号精确或群名模糊；仅 searchable=true 且未解散）
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 64}
+          description: 群号（精确）或群名关键字（忽略大小写）
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 群搜索结果（基本信息 + 成员数，非成员可见）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GroupSearchResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '422': {$ref: '#/components/responses/ValidationError'}
   /api/v1/groups/{group_id}:
     get:
       tags: [Groups]
@@ -1104,7 +1165,12 @@ paths:
     patch:
       tags: [Groups]
       operationId: updateGroup
-      summary: 修改群资料（owner/admin）
+      summary: 修改群资料/公告/加群设置/全员禁言（owner/admin）
+      description: |
+        - 名称/头像/公告变更分别写系统消息（`group_name_changed` / `group_avatar_changed` / `group_announcement_changed`）；非空公告发布新版本（`group_announcements`）并广播 `group.announcement.updated`，发布者自动已读。
+        - `mute_all` / `mute_all_until` 控制全员禁言（见 info 0.1.10 说明）；生效状态变化写 `group_mute_all_enabled` / `group_mute_all_disabled`。
+        - `avatar_attachment_id`: 省略=不变；`null`=清除头像；UUID=设置本人已完成的 avatar 附件。
+        - `searchable` 与 `is_public` 为同一开关的别名（同时提供时 `searchable` 优先）。
       parameters:
         - {$ref: '#/components/parameters/GroupIdPath'}
       requestBody:
@@ -1125,7 +1191,7 @@ paths:
     delete:
       tags: [Groups]
       operationId: dissolveGroup
-      summary: 解散群（仅 owner；软删，历史只读）
+      summary: 解散群（仅 owner；软删，批量置成员 left_at + 写解散系统消息，历史只读）
       parameters:
         - {$ref: '#/components/parameters/GroupIdPath'}
       responses:
@@ -1134,6 +1200,28 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/groups/{group_id}/mute-all:
+    post:
+      tags: [Groups]
+      operationId: setGroupMuteAll
+      summary: 开启/关闭全员禁言（owner/admin；等价 PATCH /groups/{id} 的 mute_all 字段）
+      parameters:
+        - {$ref: '#/components/parameters/GroupIdPath'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MuteAllRequest'}
+      responses:
+        '200':
+          description: 更新后的群（`mute_all`/`mute_all_until` 生效值）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Group'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationError'}
   /api/v1/groups/{group_id}/members:
     get:
       tags: [Groups]
@@ -1240,6 +1328,183 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+  /api/v1/groups/{group_id}/join:
+    post:
+      tags: [Groups]
+      operationId: joinGroup
+      summary: 主动加群（open 直接入群；approval 创建待审批申请；invite_only 403）
+      description: |
+        - 已是活跃成员 → 200 `status="already_member"`；
+        - `join_mode=open` → 直接加入（201 `status="joined"`, `group` 为最新 GroupView），写 `group_member_joined` 系统消息与已配置的 `group_welcome`；
+        - `join_mode=approval` → 创建 pending 申请（201；已存在 pending 时 200 幂等返回同一 `join_request`），通知 owner/admin（`group.join_request.created`）；
+        - `join_mode=invite_only` → 403 `join_forbidden`；群满 409 `group_full`。
+      parameters:
+        - {$ref: '#/components/parameters/GroupIdPath'}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/JoinGroupRequest'}
+      responses:
+        '200':
+          description: 幂等（已入群或已有 pending 申请）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GroupJoinResponse'}
+        '201':
+          description: 已入群或已创建待审批申请
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GroupJoinResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          description: 仅邀请加入（`join_forbidden`）或群已解散（`group_dissolved`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 群成员数量已达上限（`group_full`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /api/v1/groups/{group_id}/join-requests:
+    get:
+      tags: [Groups]
+      operationId: listGroupJoinRequests
+      summary: 加群申请列表（owner/admin；默认 pending）
+      parameters:
+        - {$ref: '#/components/parameters/GroupIdPath'}
+        - name: status
+          in: query
+          schema: {type: string, enum: [pending, approved, rejected, all], default: pending}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 加群申请列表（按创建时间倒序）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GroupJoinRequestListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+  /api/v1/groups/{group_id}/join-requests/{request_id}/approve:
+    post:
+      tags: [Groups]
+      operationId: approveGroupJoinRequest
+      summary: 同意加群申请（owner/admin；加入成员 + 系统消息 + 欢迎语 + 通知申请人）
+      parameters:
+        - {$ref: '#/components/parameters/GroupIdPath'}
+        - name: request_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: 已通过的申请（重复调用幂等）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GroupJoinRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 已拒绝（`join_request_not_pending`）、申请人不可用（`join_request_invalid`）或群满（`group_full`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+  /api/v1/groups/{group_id}/join-requests/{request_id}/reject:
+    post:
+      tags: [Groups]
+      operationId: rejectGroupJoinRequest
+      summary: 拒绝加群申请（owner/admin；通知申请人）
+      parameters:
+        - {$ref: '#/components/parameters/GroupIdPath'}
+        - name: request_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: 已拒绝的申请（重复调用幂等）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GroupJoinRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 已通过（`join_request_not_pending`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+  /api/v1/groups/{group_id}/announcements:
+    get:
+      tags: [Groups]
+      operationId: listGroupAnnouncements
+      summary: 群公告历史列表（按版本倒序，含已读/未读计数）
+      parameters:
+        - {$ref: '#/components/parameters/GroupIdPath'}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 公告历史
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GroupAnnouncementListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/NotGroupMember'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/groups/{group_id}/announcements/{announcement_id}/ack:
+    post:
+      tags: [Groups]
+      operationId: ackGroupAnnouncement
+      summary: 确认已读群公告（幂等；写 group.announcement.acked 同步事件）
+      parameters:
+        - {$ref: '#/components/parameters/GroupIdPath'}
+        - name: announcement_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: 已读确认结果与最新计数
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GroupAnnouncementAck'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          description: 非群成员（`not_group_member`）或群已解散（`group_dissolved`）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorEnvelope'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/groups/{group_id}/announcements/{announcement_id}/acks:
+    get:
+      tags: [Groups]
+      operationId: listGroupAnnouncementAcks
+      summary: 群公告已读明细（owner/admin；含已读/未读计数）
+      parameters:
+        - {$ref: '#/components/parameters/GroupIdPath'}
+        - name: announcement_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 活跃成员已读状态（未读者在前）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GroupAnnouncementAcks'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
 
   # ───────────────────────────── Moments ─────────────────────────────
   /api/v1/moments:
@@ -3078,17 +3343,52 @@ components:
       enum: [text, image, file, system]
     GroupSummary:
       type: object
-      required: [id, name, member_count, owner_id]
+      required: [id, name, member_count, owner_id, group_no, join_mode, is_public]
       properties:
         id: {type: string, format: uuid}
         name: {type: string}
         avatar_url: {type: [string, 'null'], format: uri}
         member_count: {type: integer}
         owner_id: {type: string, format: uuid}
+        group_no: {type: string, description: 群号（唯一 9 位数字）}
+        join_mode: {$ref: '#/components/schemas/GroupJoinMode'}
+        is_public: {type: boolean, description: 是否公开可搜索（与 searchable 同值）}
         deleted_at: {type: [string, 'null'], format: date-time}
+    GroupJoinMode:
+      type: string
+      enum: [invite_only, approval, open]
+    GroupJoinRequestStatus:
+      type: string
+      enum: [pending, approved, rejected]
+    DeviceSession:
+      type: object
+      required: [device_id, current, platform, name, app_version, is_active]
+      properties:
+        session_id: {type: [string, 'null'], format: uuid, description: 该设备最近活跃 refresh session 的 id（无会话时 null）}
+        device_id: {type: string}
+        current: {type: boolean, description: 是否当前调用 access token 所在设备}
+        platform: {type: string, enum: [android, ios, web]}
+        name: {type: string}
+        app_version: {type: string}
+        ip: {type: [string, 'null'], description: 最近登录/刷新的来源 IP（X-Forwarded-For 首跳 / X-Real-IP）}
+        user_agent: {type: [string, 'null'], description: 最近登录/刷新的 User-Agent（≤512 字符）}
+        last_seen_at: {type: [string, 'null'], format: date-time}
+        issued_at: {type: [string, 'null'], format: date-time}
+        expires_at: {type: [string, 'null'], format: date-time}
+        revoked_at: {type: [string, 'null'], format: date-time}
+        is_active: {type: boolean, description: 设备未吊销（可继续使用 access/refresh）}
+    DeviceSessionListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/DeviceSession'}
+        next_cursor: {type: [string, 'null']}
+        has_more: {type: boolean}
     LastMessagePreview:
       type: object
-      required: [id, seq, sender_id, content_type, source, deleted, created_at]
+      required: [id, seq, sender_id, content_type, source, mention_all, deleted, created_at]
       properties:
         id: {type: string, format: uuid}
         seq: {type: integer, format: int64}
@@ -3097,6 +3397,7 @@ components:
         content_type: {$ref: '#/components/schemas/MessageContentType'}
         source: {$ref: '#/components/schemas/MessageSource'}
         content_preview: {type: [string, 'null'], description: 文本截断（≤ 100 字符）；图片/文件为占位描述；撤回/删除为 null}
+        mention_all: {type: boolean, description: 该消息是否为 @全体成员（撤回/删除后 false）}
         deleted: {type: boolean}
         delete_kind: {type: [string, 'null'], enum: [recall, delete, null], description: 墓碑类型（撤回/删除）；未删除为 null}
         created_at: {type: string, format: date-time}
@@ -3185,7 +3486,7 @@ components:
         url_expires_at: {type: [string, 'null'], format: date-time, description: '稳定地址恒为 null（兼容保留）'}
     Message:
       type: object
-      required: [id, conversation_id, seq, client_msg_id, sender, source, content_type, attachments, mentions, meta, deleted, created_at]
+      required: [id, conversation_id, seq, client_msg_id, sender, sender_group_nickname, source, content_type, attachments, mentions, mention_all, meta, deleted, created_at]
       properties:
         id: {type: string, format: uuid}
         conversation_id: {type: string, format: uuid}
@@ -3197,6 +3498,7 @@ components:
           oneOf:
             - {$ref: '#/components/schemas/UserSummary'}
             - {type: 'null'}
+        sender_group_nickname: {type: [string, 'null'], description: 群消息发送者的群昵称（实时取 group_members.group_nickname）；私聊/系统消息/未设置时为 null}
         sender_id: {type: [string, 'null'], format: uuid}
         source: {$ref: '#/components/schemas/MessageSource'}
         actor_id: {type: [string, 'null'], format: uuid, description: 'impersonation=创建者；user=发送者；ai/system=null'}
@@ -3211,10 +3513,11 @@ components:
         mentions:
           type: array
           items: {type: string, format: uuid}
+        mention_all: {type: boolean, description: '@全体成员（仅群主/管理员群聊消息可为 true；撤回/删除后 false）'}
         meta:
           type: object
           additionalProperties: true
-          description: 'AI: {run_id, model, latency_ms}；impersonation: {impersonated_by}；system: {event, ...}。AI 媒体消息（0.1.8）仅体现在 content_type=image|file 与 attachments，无额外字段'
+          description: 'AI: {run_id, model, latency_ms}；impersonation: {impersonated_by}；system: {event, group_id, ...}。AI 媒体消息（0.1.8）仅体现在 content_type=image|file 与 attachments，无额外字段'
         edited_at: {type: [string, 'null'], format: date-time}
         deleted: {type: boolean}
         deleted_at: {type: [string, 'null'], format: date-time}
@@ -3248,7 +3551,10 @@ components:
           type: array
           maxItems: 20
           items: {type: string, format: uuid}
-
+        mention_all:
+          type: boolean
+          default: false
+          description: '@全体成员（仅群聊 owner/admin 可用；不受 mentions 20 上限约束，virtual contact 触发不受影响；direct 会话 422；非管理员 403 mention_all_forbidden）'
     # ───────────── Groups ─────────────
     CreateGroupRequest:
       type: object
@@ -3257,20 +3563,36 @@ components:
         name: {type: string, minLength: 1, maxLength: 64}
         member_ids:
           type: array
-          minItems: 1
+          minItems: 0
           maxItems: 499
           uniqueItems: true
           items: {type: string, format: uuid}
         avatar_attachment_id: {type: [string, 'null'], format: uuid}
+        join_mode: {$ref: '#/components/schemas/GroupJoinMode'}
+        searchable: {type: boolean, default: false}
+        is_public: {type: boolean, description: searchable 的别名}
+        welcome: {type: string, maxLength: 500, description: 入群欢迎语（系统消息发送，不冒充成员）}
     UpdateGroupRequest:
       type: object
       properties:
         name: {type: string, minLength: 1, maxLength: 64}
-        avatar_attachment_id: {type: [string, 'null'], format: uuid}
-        announcement: {type: string, maxLength: 500}
+        avatar_attachment_id: {type: [string, 'null'], format: uuid, description: '省略=不变；null=清除头像；UUID=设置本人已完成的 avatar 附件'}
+        announcement: {type: string, maxLength: 500, description: 非空内容发布新版本到 group_announcements 历史；空串清除公告'}
+        mute_all: {type: boolean, description: '全员禁言开关（true 开启；false 关闭并清空截止时间）；开启时普通成员/虚拟联系人受拦截，owner/admin 豁免'}
+        mute_all_until: {type: [string, 'null'], format: date-time, description: '限时全员禁言截止时间（未来时间开启；null/过去时间关闭）；省略=不变'}
+        join_mode: {$ref: '#/components/schemas/GroupJoinMode'}
+        searchable: {type: boolean}
+        is_public: {type: boolean, description: searchable 的别名}
+        welcome: {type: string, maxLength: 500}
+    MuteAllRequest:
+      type: object
+      description: 'mute_all 与 mute_all_until 至少提供其一（否则 422 validation_error）'
+      properties:
+        mute_all: {type: boolean}
+        mute_all_until: {type: [string, 'null'], format: date-time}
     Group:
       type: object
-      required: [id, conversation_id, name, owner_id, announcement, max_members, member_count, my_role, created_at, updated_at]
+      required: [id, conversation_id, name, owner_id, announcement, announcement_id, announcement_updated_at, announcement_acked, max_members, member_count, my_role, group_no, join_mode, is_public, searchable, welcome, mute_all, mute_all_until, created_at, updated_at]
       properties:
         id: {type: string, format: uuid}
         conversation_id: {type: string, format: uuid}
@@ -3278,9 +3600,19 @@ components:
         avatar_url: {type: [string, 'null'], format: uri}
         owner_id: {type: string, format: uuid}
         announcement: {type: string}
+        announcement_id: {type: [string, 'null'], format: uuid, description: 当前生效公告（最新非空版本）的 id；清空公告后为 null}
+        announcement_updated_at: {type: [string, 'null'], format: date-time}
+        announcement_acked: {type: boolean, description: 当前调用者是否已读最新公告（无公告时为 true）}
         max_members: {type: integer}
         member_count: {type: integer}
         my_role: {type: string, enum: [owner, admin, member]}
+        group_no: {type: string, description: 唯一 9 位群号}
+        join_mode: {$ref: '#/components/schemas/GroupJoinMode'}
+        is_public: {type: boolean, description: 是否可被搜索发现（与 searchable 同值）}
+        searchable: {type: boolean}
+        welcome: {type: string, description: 入群欢迎语（≤500，可为空）}
+        mute_all: {type: boolean, description: 全员禁言当前是否生效}
+        mute_all_until: {type: [string, 'null'], format: date-time, description: 全员禁言截止时间；未开启/永久开启时为 null（永久开启时 mute_all=true 且 until=null 仅当通过 mute_all:true）'}
         created_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
         deleted_at: {type: [string, 'null'], format: date-time}
@@ -3293,17 +3625,143 @@ components:
           items: {$ref: '#/components/schemas/Group'}
         next_cursor: {type: [string, 'null']}
         has_more: {type: boolean}
+    GroupSearchItem:
+      type: object
+      required: [id, group_no, name, member_count, max_members, join_mode, is_public, owner_id]
+      properties:
+        id: {type: string, format: uuid}
+        group_no: {type: string}
+        name: {type: string}
+        avatar_url: {type: [string, 'null'], format: uri}
+        member_count: {type: integer}
+        max_members: {type: integer}
+        join_mode: {$ref: '#/components/schemas/GroupJoinMode'}
+        is_public: {type: boolean}
+        owner_id: {type: string, format: uuid}
+    GroupSearchResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/GroupSearchItem'}
+        next_cursor: {type: [string, 'null']}
+        has_more: {type: boolean}
     GroupMember:
       type: object
-      required: [group_id, user, role, joined_at]
+      required: [group_id, user, role, group_nickname, muted_until, is_muted, invited_by, joined_at]
       properties:
         group_id: {type: string, format: uuid}
         user: {$ref: '#/components/schemas/UserSummary'}
         role: {type: string, enum: [owner, admin, member]}
         group_nickname: {type: [string, 'null']}
         muted_until: {type: [string, 'null'], format: date-time}
+        is_muted: {type: boolean, description: 当前有效禁言（个人禁言或全员禁言且角色为 member；owner/admin 不受全员禁言影响）}
+        invited_by: {type: [string, 'null'], format: uuid}
         joined_at: {type: string, format: date-time}
         left_at: {type: [string, 'null'], format: date-time}
+    JoinGroupRequest:
+      type: object
+      properties:
+        message: {type: [string, 'null'], maxLength: 100, description: 加群申请留言（approval 模式）}
+    GroupJoinRequest:
+      type: object
+      required: [id, group_id, user, status, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        group_id: {type: string, format: uuid}
+        user: {$ref: '#/components/schemas/UserSummary'}
+        status: {$ref: '#/components/schemas/GroupJoinRequestStatus'}
+        message: {type: [string, 'null']}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        reviewed_at: {type: [string, 'null'], format: date-time}
+        reviewed_by: {type: [string, 'null'], format: uuid}
+    GroupJoinRequestListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/GroupJoinRequest'}
+        next_cursor: {type: [string, 'null']}
+        has_more: {type: boolean}
+    GroupJoinResponse:
+      type: object
+      required: [group_id, status, joined, join_request, group]
+      properties:
+        group_id: {type: string, format: uuid}
+        status: {type: string, enum: [joined, pending, already_member]}
+        joined: {type: boolean}
+        join_request:
+          oneOf:
+            - {$ref: '#/components/schemas/GroupJoinRequest'}
+            - {type: 'null'}
+        group:
+          oneOf:
+            - {$ref: '#/components/schemas/Group'}
+            - {type: 'null'}
+    GroupAnnouncement:
+      type: object
+      required: [id, group_id, version, content, published_by, published_by_id, created_at, acked, acked_at, acked_count, member_count, unacked_count]
+      properties:
+        id: {type: string, format: uuid}
+        group_id: {type: string, format: uuid}
+        version: {type: integer, minimum: 1}
+        content: {type: string, maxLength: 500}
+        published_by:
+          oneOf:
+            - {$ref: '#/components/schemas/UserSummary'}
+            - {type: 'null'}
+        published_by_id: {type: [string, 'null'], format: uuid}
+        created_at: {type: string, format: date-time}
+        acked: {type: boolean, description: 当前调用者是否已确认该版本}
+        acked_at: {type: [string, 'null'], format: date-time}
+        acked_count: {type: integer, minimum: 0}
+        member_count: {type: integer, minimum: 0}
+        unacked_count: {type: integer, minimum: 0}
+    GroupAnnouncementListResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/GroupAnnouncement'}
+        next_cursor: {type: [string, 'null']}
+        has_more: {type: boolean}
+    GroupAnnouncementAck:
+      type: object
+      required: [announcement_id, group_id, user_id, acked, acked_at, acked_count, member_count, unacked_count]
+      properties:
+        announcement_id: {type: string, format: uuid}
+        group_id: {type: string, format: uuid}
+        user_id: {type: string, format: uuid}
+        acked: {type: boolean}
+        acked_at: {type: string, format: date-time}
+        acked_count: {type: integer, minimum: 0}
+        member_count: {type: integer, minimum: 0}
+        unacked_count: {type: integer, minimum: 0}
+    GroupAnnouncementAckMember:
+      type: object
+      required: [user, acked]
+      properties:
+        user: {$ref: '#/components/schemas/UserSummary'}
+        acked: {type: boolean}
+        acked_at: {type: [string, 'null'], format: date-time}
+    GroupAnnouncementAcks:
+      type: object
+      required: [announcement_id, group_id, member_count, acked_count, unacked_count, items, has_more]
+      properties:
+        announcement_id: {type: string, format: uuid}
+        group_id: {type: string, format: uuid}
+        member_count: {type: integer, minimum: 0}
+        acked_count: {type: integer, minimum: 0}
+        unacked_count: {type: integer, minimum: 0}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/GroupAnnouncementAckMember'}
+        next_cursor: {type: [string, 'null']}
+        has_more: {type: boolean}
     GroupMemberListResponse:
       type: object
       required: [items, has_more]
@@ -3612,6 +4070,10 @@ components:
           maxItems: 9
           items: {type: string, format: uuid}
         reply_to_message_id: {type: [string, 'null'], format: uuid}
+        mention_all:
+          type: boolean
+          default: false
+          description: 虚拟联系人/代发一律不支持；为 true 时返回 403 `mention_all_forbidden`
     MemorySource:
       type: string
       enum: [manual, impersonation, ai]
@@ -3969,6 +4431,11 @@ components:
         - group.member.joined
         - group.member.left
         - group.member.updated
+        - group.announcement.updated
+        - group.announcement.acked
+        - group.join_request.created
+        - group.join_request.approved
+        - group.join_request.rejected
         - moment.new
         - moment.deleted
         - moment.liked

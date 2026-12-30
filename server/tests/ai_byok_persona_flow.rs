@@ -906,6 +906,7 @@ async fn persona_distillation_seven_dimensions_source_isolation_and_apply() {
             attachment_ids: vec![],
             reply_to_message_id: None,
             mentions: vec![],
+            mention_all: false,
             meta: json!({}),
             now: Utc::now(),
         },

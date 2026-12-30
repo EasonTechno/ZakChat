@@ -67,6 +67,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/me/ai-config/test", post(handlers::test_ai_config))
         .route("/ai/suggestions", post(handlers::ai_suggestions))
+        .route("/me/devices", get(handlers::list_devices))
+        .route("/me/account", delete(handlers::delete_account))
         .route(
             "/me/devices/{device_id}",
             put(handlers::update_device).delete(handlers::delete_device),
@@ -142,12 +144,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/groups",
             post(handlers::create_group).get(handlers::list_groups),
         )
+        .route("/groups/search", get(handlers::search_groups))
         .route(
             "/groups/{group_id}",
             get(handlers::get_group)
                 .patch(handlers::update_group)
                 .delete(handlers::dissolve_group),
         )
+        .route("/groups/{group_id}/mute-all", post(handlers::set_mute_all))
         .route(
             "/groups/{group_id}/members",
             get(handlers::list_group_members).post(handlers::add_group_members),
@@ -157,6 +161,31 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             patch(handlers::update_group_member).delete(handlers::remove_group_member),
         )
         .route("/groups/{group_id}/leave", post(handlers::leave_group))
+        .route("/groups/{group_id}/join", post(handlers::join_group))
+        .route(
+            "/groups/{group_id}/join-requests",
+            get(handlers::list_join_requests),
+        )
+        .route(
+            "/groups/{group_id}/join-requests/{request_id}/approve",
+            post(handlers::approve_join_request),
+        )
+        .route(
+            "/groups/{group_id}/join-requests/{request_id}/reject",
+            post(handlers::reject_join_request),
+        )
+        .route(
+            "/groups/{group_id}/announcements",
+            get(handlers::list_announcements),
+        )
+        .route(
+            "/groups/{group_id}/announcements/{announcement_id}/ack",
+            post(handlers::ack_announcement),
+        )
+        .route(
+            "/groups/{group_id}/announcements/{announcement_id}/acks",
+            get(handlers::announcement_acks),
+        )
         // Moments
         .route("/moments", post(handlers::create_moment))
         .route("/moments/feed", get(handlers::moments_feed))

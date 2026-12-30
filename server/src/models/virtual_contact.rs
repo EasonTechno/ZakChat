@@ -390,6 +390,9 @@ pub struct ImpersonateRequest {
     #[serde(default)]
     pub attachment_ids: Vec<Uuid>,
     pub reply_to_message_id: Option<Uuid>,
+    /// Impersonation never supports `@全体成员` (always rejected with 403).
+    #[serde(default)]
+    pub mention_all: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
